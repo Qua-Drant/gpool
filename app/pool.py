@@ -21,6 +21,22 @@ FAILOVER_ELIGIBLE_CODES = frozenset({
     "session_circuit_open",
 })
 
+UPSTREAM_ERROR_1155_CODE = 1155
+UPSTREAM_1155_COOLDOWN_THRESHOLD = 2
+UPSTREAM_GENERIC_COOLDOWN_THRESHOLD = 3
+UPSTREAM_1155_COOLDOWN_S = 120.0
+UPSTREAM_GENERIC_COOLDOWN_S = 90.0
+RENEW_TRIGGER_CODES = frozenset({"session_expired", "auth_error"})
+
+
+def format_safe_upstream_error(error_code: int | None = None, http_status: int | None = None) -> str:
+    """Format a safe, numeric-only upstream error summary (never raw upstream text, cookies, or prompts)."""
+    if type(error_code) is int:
+        return f"upstream_error({error_code})"
+    if type(http_status) is int:
+        return f"upstream_error(http_{http_status})"
+    return "upstream_error"
+
 
 @dataclass
 class AccountSlot:
@@ -31,6 +47,27 @@ class AccountSlot:
     service: GeminiService
     auth_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_error: str = ""
+    consecutive_upstream_errors: int = 0
+    consecutive_error_1155: int = 0
+    last_error_code: int | None = None
+    needs_renew: bool = False
+    renew_reason: str = ""
+
+    def clear_error_state(self) -> None:
+        self.last_error = ""
+        self.consecutive_upstream_errors = 0
+        self.consecutive_error_1155 = 0
+        self.last_error_code = None
+        self.needs_renew = False
+        self.renew_reason = ""
+
+    def effective_renew_state(self, badge: str | None = None) -> tuple[bool, str]:
+        st = badge if badge is not None else self.status_badge()
+        if self.needs_renew:
+            return True, self.renew_reason or "建议续期"
+        if st == "EXPIRED" or self.last_error in RENEW_TRIGGER_CODES:
+            return True, self.renew_reason or "会话已失效"
+        return False, ""
 
     def status_badge(self) -> str:
         if self.service.state is SessionState.AUTHENTICATING:
@@ -135,11 +172,14 @@ class AccountPool:
                 self.last_notice = f"正在激活账号 {slot.alias}..."
             status = await slot.service.authorize(slot.psid, slot.psidts, extra_cookies=slot.jar)
             if status == "active":
-                slot.last_error = ""
+                slot.clear_error_state()
                 if self.fixture_port is None:
                     slot.service.schedule_idle_quota_refresh(delay_s=5.0)
                 return "active"
             slot.last_error = status
+            if status in RENEW_TRIGGER_CODES:
+                slot.needs_renew = True
+                slot.renew_reason = "会话已失效"
             return status
 
     @staticmethod
@@ -336,7 +376,7 @@ class AccountPool:
             cur = self.active_slot
             if cur is not None and healthy(cur) and serves(cur):
                 return cur.alias
-            if model and len(self.slots) > 1:
+            if model and len(self.slots) > 1 and (self.auto_failover or cur is None or not serves(cur)):
                 other = next((s for s in self.slots if healthy(s) and serves(s)), None)
                 if other is None:
                     other = await self._wake_standby_for(model)
@@ -404,6 +444,51 @@ class AccountPool:
             self.last_notice = f"{svc.alias} 额度已同步 (5h: {p5} · 周: {pw})"
         return res
 
+    def record_upstream_success(self, alias: str) -> None:
+        """Reset consecutive error counters and clear any renew hint once an account serves a request."""
+        slot = self.get_slot(alias)
+        if slot is None:
+            return
+        slot.clear_error_state()
+
+    def record_upstream_error(
+        self,
+        alias: str,
+        *,
+        error_code: int | None = None,
+        http_status: int | None = None,
+    ) -> bool:
+        """Record a safe upstream_error summary and return True when consecutive failures trigger cooldown."""
+        slot = self.get_slot(alias)
+        if slot is None or slot.service.state is not SessionState.ACTIVE:
+            return False
+        err_code = error_code if type(error_code) is int else None
+        http_code = http_status if type(http_status) is int else None
+        slot.consecutive_upstream_errors += 1
+        slot.last_error_code = err_code
+        slot.last_error = format_safe_upstream_error(err_code, http_code)
+        if err_code == UPSTREAM_ERROR_1155_CODE:
+            slot.consecutive_error_1155 += 1
+        else:
+            slot.consecutive_error_1155 = 0
+
+        now = time.monotonic()
+        if slot.consecutive_error_1155 >= UPSTREAM_1155_COOLDOWN_THRESHOLD:
+            slot.service.cooldown_until = now + UPSTREAM_1155_COOLDOWN_S
+            slot.service.cooldown_reason = "连续1155·需续期"
+            slot.needs_renew = True
+            slot.renew_reason = "连续1155报错"
+            self.last_notice = f"{slot.alias} 连续1155报错已冷却，建议续期: {slot.alias} (↑/↓选中按 F2)"
+            return True
+
+        if slot.consecutive_upstream_errors >= UPSTREAM_GENERIC_COOLDOWN_THRESHOLD:
+            slot.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
+            slot.service.cooldown_reason = "连续上游报错"
+            self.last_notice = f"{slot.alias} 连续上游报错已冷却 {int(UPSTREAM_GENERIC_COOLDOWN_S)}s"
+            return True
+
+        return False
+
     async def try_failover(self, failed_alias: str, error_code: str, model: str = "") -> str | None:
         """Mark failed slot cooling/expired and lazily activate the next healthy account if Auto-Failover is ON."""
         failed = self.get_slot(failed_alias)
@@ -415,6 +500,16 @@ class AccountPool:
             elif error_code == "usage_limit":
                 failed.service.cooldown_until = now + 300.0
                 failed.service.cooldown_reason = "额度耗尽"
+            elif error_code in RENEW_TRIGGER_CODES:
+                failed.last_error = error_code
+                failed.needs_renew = True
+                failed.renew_reason = "会话已失效"
+            elif error_code == "upstream_error":
+                if failed.service.cooldown_remaining_s() == 0:
+                    failed.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
+                    failed.service.cooldown_reason = "连续上游报错"
+                if not failed.last_error:
+                    failed.last_error = "upstream_error"
             else:
                 failed.last_error = error_code
 
@@ -425,7 +520,12 @@ class AccountPool:
             # Another concurrent request may have already switched away from failed_alias.
             if self.active_alias != failed_alias:
                 cur = self.active_slot
-                if cur is not None and cur.service.state is SessionState.ACTIVE and cur.service.cooldown_remaining_s() == 0:
+                if (
+                    cur is not None
+                    and cur.service.state is SessionState.ACTIVE
+                    and cur.service.cooldown_remaining_s() == 0
+                    and (not model or cur.service.supports_model(model) is not False)
+                ):
                     return cur.alias
 
             start_idx = 0
@@ -435,6 +535,8 @@ class AccountPool:
                     break
 
             ordered = [self.slots[(start_idx + offset) % len(self.slots)] for offset in range(1, len(self.slots))]
+            # Prefer clean accounts before accounts already flagged as needing renewal.
+            ordered.sort(key=lambda s: 1 if s.effective_renew_state()[0] else 0)
             for cand in ordered:
                 if cand.service.state is SessionState.TRIPPED or cand.service.state is SessionState.CLOSED:
                     continue
@@ -446,17 +548,30 @@ class AccountPool:
                 if status == "active":
                     self.active_alias = cand.alias
                     self.failover_count += 1
+                    status_code_log = (
+                        429
+                        if error_code in ("rate_limited", "usage_limit")
+                        else (502 if error_code == "upstream_error" else 403)
+                    )
+                    err_label = (
+                        failed.last_error
+                        if (failed is not None and error_code == "upstream_error" and failed.last_error)
+                        else error_code
+                    )
                     self.append_log(
                         method="FAIL",
                         path="/v1/chat/completions",
                         account=failed_alias,
                         model="-",
-                        status_code=429 if error_code in ("rate_limited", "usage_limit") else 403,
-                        status_text=error_code.upper(),
+                        status_code=status_code_log,
+                        status_text=err_label.upper(),
                         latency_s=0.0,
                         note=f"自动切换 -> {cand.alias} 重试中",
                     )
-                    self.last_notice = f"{failed_alias} ({error_code}) -> 已自动切换至 {cand.alias}"
+                    if failed is not None and failed.effective_renew_state()[0]:
+                        self.last_notice = f"{failed_alias} ({err_label}) -> 已切至 {cand.alias}；建议续期: {failed_alias} (↑/↓选中按 F2)"
+                    else:
+                        self.last_notice = f"{failed_alias} ({err_label}) -> 已自动切换至 {cand.alias}"
                     return cand.alias
         return None
 
@@ -556,8 +671,10 @@ class AccountPool:
         slot = self.get_slot(account)
         if slot is not None and not is_local_title:
             slot.service.record_outcome(total_s, ok)
-            if ok and self.fixture_port is None and slot.service.state is SessionState.ACTIVE:
-                slot.service.schedule_idle_quota_refresh(delay_s=5.0)
+            if ok:
+                slot.clear_error_state()
+                if self.fixture_port is None and slot.service.state is SessionState.ACTIVE:
+                    slot.service.schedule_idle_quota_refresh(delay_s=5.0)
         self.append_log(
             method=method,
             path=path,
@@ -650,8 +767,12 @@ class AccountPool:
         active_healthy_n = max(1, active_count)
 
         accounts_out = []
+        renew_aliases: list[str] = []
         for idx, (slot, badge) in enumerate(zip(self.slots, slot_badges), 1):
             svc = slot.service
+            needs_renew, renew_reason = slot.effective_renew_state(badge)
+            if needs_renew:
+                renew_aliases.append(slot.alias)
             if total_slot_reqs > 0:
                 share_pct = int(round((svc.total_requests / total_slot_reqs) * 100))
             elif badge == "ACTIVE":
@@ -680,6 +801,10 @@ class AccountPool:
                 "cooldown_s": svc.cooldown_remaining_s(),
                 "cooldown_reason": svc.cooldown_reason,
                 "last_error": slot.last_error,
+                "consecutive_upstream_errors": slot.consecutive_upstream_errors,
+                "last_error_code": slot.last_error_code,
+                "needs_renew": needs_renew,
+                "renew_reason": renew_reason,
             })
 
         total_model_hits = sum(self.model_counts.values())
@@ -711,6 +836,8 @@ class AccountPool:
             "authenticating_accounts": auth_count,
             "closed_accounts": closed_count,
             "total_accounts": len(self.slots),
+            "renew_accounts": renew_aliases,
+            "renew_needed_count": len(renew_aliases),
             "pool_health_pct": pool_health_pct,
             "auto_failover": self.auto_failover,
             "load_balance": self.load_balance,

@@ -21,7 +21,7 @@ from .errors import UpstreamError, classify_upstream, error_numbers, error_type_
 from .gemini_service import GeminiService
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
-from .pool import FAILOVER_ELIGIBLE_CODES
+from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1155_CODE
 from .tools import ParsedToolCall, ToolChoice, ToolSpec, build_tool_instructions, parse_tool_calls
 from .translation import PromptBundle, _mask_sys_paths, _turn_digest
 
@@ -473,7 +473,10 @@ _NO_SAME_ACCOUNT_RETRY = frozenset({
 
 def _stale_chat_retryable(exc: BaseException) -> bool:
     code = exc.code if isinstance(exc, UpstreamError) else classify_upstream(exc).code
-    return code not in _NO_SAME_ACCOUNT_RETRY
+    if code in _NO_SAME_ACCOUNT_RETRY:
+        return False
+    err_code, _ = error_numbers(exc)
+    return err_code != UPSTREAM_ERROR_1155_CODE
 
 
 def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
@@ -677,8 +680,9 @@ async def run_generation(
     used_alias = await _pick_account(service, requested, prefix_key, allow_balance=True)
     if diag is not None and hasattr(service, "accounts_without_model"):
         diag["model_skipped"] = service.accounts_without_model(requested)
-    # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
+    # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
     extra_used = False
+    upstream_failover_used = False
     for _ in range(max_attempts):
         if diag is not None:
             diag["account"] = used_alias
@@ -747,9 +751,33 @@ async def run_generation(
                 final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
                 _note_stream_end(diag, chat_obj)
                 _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
+                if hasattr(service, "record_upstream_success"):
+                    service.record_upstream_success(used_alias)
                 return final_res
         except UpstreamError as exc:
-            if exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
+            if exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
+                err_code, http_status = error_numbers(exc)
+                should_failover = service.record_upstream_error(
+                    used_alias,
+                    error_code=err_code,
+                    http_status=http_status,
+                )
+                if (
+                    should_failover
+                    and not extra_used
+                    and not upstream_failover_used
+                    and hasattr(service, "try_failover")
+                ):
+                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    if next_alias:
+                        extra_used = True
+                        upstream_failover_used = True
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = next_alias
+                        used_alias = next_alias
+                        continue
+            elif exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
                 next_alias = await service.try_failover(used_alias, exc.code, model=requested)
                 if next_alias:
                     if diag is not None:
@@ -778,8 +806,9 @@ async def stream_generation(
     used_alias = await _pick_account(service, requested, prefix_key, allow_balance=True)
     if diag is not None and hasattr(service, "accounts_without_model"):
         diag["model_skipped"] = service.accounts_without_model(requested)
-    # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
+    # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
     extra_used = False
+    upstream_failover_used = False
     for _ in range(max_attempts):
         if diag is not None:
             diag["account"] = used_alias
@@ -902,11 +931,36 @@ async def stream_generation(
                     final_res = finalize_tools(result, tools)
                     _note_stream_end(diag, chat_obj)
                     _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
+                    if hasattr(service, "record_upstream_success"):
+                        service.record_upstream_success(used_alias)
                     yielded_any = True
                     yield (final_res, True)
                     return
         except UpstreamError as exc:
-            if not yielded_any and exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
+            if exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
+                err_code, http_status = error_numbers(exc)
+                should_failover = service.record_upstream_error(
+                    used_alias,
+                    error_code=err_code,
+                    http_status=http_status,
+                )
+                if (
+                    should_failover
+                    and not yielded_any
+                    and not extra_used
+                    and not upstream_failover_used
+                    and hasattr(service, "try_failover")
+                ):
+                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    if next_alias:
+                        extra_used = True
+                        upstream_failover_used = True
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = next_alias
+                        used_alias = next_alias
+                        continue
+            elif not yielded_any and exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
                 next_alias = await service.try_failover(used_alias, exc.code, model=requested)
                 if next_alias:
                     if diag is not None:
