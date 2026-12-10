@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any
 
 from .theme import (
@@ -47,6 +48,11 @@ class UIState:
     tick: int = 0              # incremented every 120ms for smooth animations
     account_scroll: int = 0    # top visible index for account list viewport
     last_log_page_size: int = 10
+    pending_exit_action: str | None = None
+    pending_exit_until: float = 0.0
+    pending_exit_notice: str = ""
+    interactive_notice: str = ""
+    interactive_notice_until: float = 0.0
 
     def clamp(self, snap: dict[str, Any]) -> None:
         n_acc = len(snap.get("accounts") or [])
@@ -100,6 +106,30 @@ def _is_routing_now(snap: dict[str, Any]) -> bool:
     if snap.get("in_flight"):
         return True
     return any(acc.get("active_generations", 0) > 0 for acc in (snap.get("accounts") or []))
+
+
+def _renew_needed_accounts(snap: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        acc
+        for acc in (snap.get("accounts") or [])
+        if bool(acc.get("needs_renew")) or acc.get("status") == "EXPIRED"
+    ]
+
+
+def _format_renew_names(renew_accounts: list[dict[str, Any]]) -> str:
+    aliases = [str(acc.get("alias") or "-") for acc in renew_accounts]
+    if len(aliases) <= 2:
+        return ", ".join(aliases)
+    return f"{aliases[0]}, {aliases[1]} 等{len(aliases)}个"
+
+
+def _format_renew_hint(renew_accounts: list[dict[str, Any]], *, compact: bool = False) -> str:
+    if not renew_accounts:
+        return ""
+    names = _format_renew_names(renew_accounts)
+    if compact:
+        return f"建议续期: {names} (↑/↓选中按F2)"
+    return f"建议续期: {names} (↑/↓选中按 F2)"
 
 
 def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: int) -> list[str]:
@@ -182,15 +212,22 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
 
 def _status_cell(pal: Palette, acc: dict[str, Any], tick: int) -> str:
     st = acc.get("status", "IDLE")
+    needs_renew = bool(acc.get("needs_renew")) or st == "EXPIRED"
     spin = SPINNER_FRAMES[tick % len(SPINNER_FRAMES)]
     if st == "ACTIVE":
+        if needs_renew:
+            return f"{pal.CORAL}! 需续期{pal.RESET}"
         return f"{pal.MINT}• ACTIVE{pal.RESET}"
     if st == "COOL":
+        if needs_renew:
+            return f"{pal.CORAL}冷却·需续期{pal.RESET}"
         return f"{pal.AMBER}{spin} COOL {acc.get('cooldown_s', 0)}s{pal.RESET}"
     if st == "AUTH":
         return f"{pal.CYAN}{spin} 激活中{pal.RESET}"
     if st == "EXPIRED":
-        return f"{pal.CORAL}! EXPIRED{pal.RESET}"
+        return f"{pal.CORAL}! 需续期{pal.RESET}"
+    if needs_renew:
+        return f"{pal.CORAL}! 需续期{pal.RESET}"
     return f"{pal.ICE}~ 待命{pal.RESET}"
 
 
@@ -216,20 +253,31 @@ def _quota_cell(pal: Palette, acc: dict[str, Any], bar_len: int) -> str:
 
 def _route_cell(pal: Palette, acc: dict[str, Any], tick: int) -> str:
     st = acc.get("status", "IDLE")
+    needs_renew = bool(acc.get("needs_renew")) or st == "EXPIRED"
     if st == "ACTIVE":
         pct = int(acc.get("route_share_pct") or 0)
         if acc.get("active_generations", 0) > 0:
             # Play live Braille particle spinner ONLY when this account is actively routing a conversation
             spin = SPINNER_FRAMES[(tick + int(acc.get("index", 0)) * 2) % len(SPINNER_FRAMES)]
             return f"{pal.CYAN}{spin}{pal.RESET} {pal.CYAN}路由中{pal.RESET}"
+        if needs_renew:
+            return f"{pal.CORAL}需续期{pal.RESET}"
         dot_col = pal.MINT if acc.get("is_active") else pal.DIM
         return f"{dot_col}•{pal.RESET} {pal.TEXT}{pct:>3}%{pal.RESET}"
     if st == "COOL":
-        return f"{pal.CORAL}429 限流{pal.RESET}"
+        if needs_renew:
+            rem_s = int(acc.get("cooldown_s") or 0)
+            return f"{pal.CORAL}{rem_s}s续期{pal.RESET}" if rem_s >= 100 else f"{pal.CORAL}{rem_s}s 续期{pal.RESET}"
+        reason = str(acc.get("cooldown_reason") or "429 限流")
+        if reason == "连续上游报错":
+            reason = "连续报错"
+        return f"{pal.CORAL if '限流' in reason else pal.AMBER}{reason}{pal.RESET}"
     if st == "EXPIRED":
         return f"{pal.CORAL}需续期{pal.RESET}"
     if st == "AUTH":
         return f"{pal.CYAN}{SPINNER_FRAMES[tick % len(SPINNER_FRAMES)]} 连接{pal.RESET}"
+    if needs_renew:
+        return f"{pal.CORAL}需续期{pal.RESET}"
     return f"{pal.DIM}待激活{pal.RESET}"
 
 
@@ -242,12 +290,12 @@ def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, wi
 
     lines = [box_top(pal, "账号池 | WEB ACCOUNT POOL", width, right_tag=right_tag)]
     inner = max(24, width - 4)
-    show_idx = width >= 66
-    show_lat = width >= 62
+    show_idx = width >= 69
+    show_lat = width >= 64
 
     c_idx = 3 if show_idx else 0
     c_tier = 5
-    c_stat = 10
+    c_stat = 11
     c_lat = 5 if show_lat else 0
     c_route = 8
     # Account column includes "> " indicator
@@ -325,6 +373,10 @@ def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, wi
     if closed_n > 0:
         parts.append(f"{pal.DIM}{closed_n} 关闭")
     summary_txt = f"{pal.DIM}共 {pal.TEXT}{snap.get('total_accounts', 0)}{pal.DIM} 个账号 ({', '.join(parts)}){pal.RESET}"
+    renew_accounts = _renew_needed_accounts(snap)
+    if renew_accounts:
+        renew_names = _format_renew_names(renew_accounts)
+        summary_txt += f" {pal.BORDER}|{pal.RESET} {pal.CORAL}{pal.BOLD}! 建议续期: {renew_names}{pal.RESET}"
     lines.append(box_row(pal, summary_txt, width))
     lines.append(box_bottom(pal, width))
     return lines
@@ -558,7 +610,7 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
 
     c_name = 12
     c_tier = 6
-    c_stat = 10
+    c_stat = 11
     # 4 column separators ("│ "), exact width = 8 columns
     rem = max(36, inner - c_name - c_tier - c_stat - 8)
     c_5h = rem // 2
@@ -621,13 +673,39 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
     if accounts:
         sel = accounts[min(ui.selected_account, len(accounts) - 1)]
         upd = (sel.get("quota") or {}).get("updated_at") or "待同步"
-        det = (
-            f"{pal.CYAN}选中槽位 [{sel.get('alias')}]:{pal.RESET} "
-            f"{pal.DIM}总请求 {pal.TEXT}{sel.get('total_requests', 0)}{pal.DIM} | "
-            f"平均延迟 {pal.AMBER}{fmt_latency(sel.get('avg_latency_s'))}{pal.DIM} | "
-            f"成功率 {pal.MINT}{sel.get('success_rate') if sel.get('success_rate') is not None else '-'}%{pal.DIM} | "
-            f"最近同步 {pal.TEXT}{upd}{pal.RESET}"
-        )
+        renew_accounts = _renew_needed_accounts(snap)
+        sel_needs_renew = bool(sel.get("needs_renew")) or sel.get("status") == "EXPIRED"
+        if sel_needs_renew:
+            reason_s = f"({sel.get('renew_reason')})" if sel.get("renew_reason") else ""
+            cool_s = f" 冷却{sel.get('cooldown_s', 0)}s" if sel.get("status") == "COOL" else ""
+            det = (
+                f"{pal.CORAL}{pal.BOLD}! 建议续期: {sel.get('alias')}{reason_s}{cool_s} (按 F2 续期){pal.RESET} "
+                f"{pal.BORDER}|{pal.RESET} "
+                f"{pal.DIM}总请求 {pal.TEXT}{sel.get('total_requests', 0)}{pal.DIM} | "
+                f"成功率 {pal.MINT}{sel.get('success_rate') if sel.get('success_rate') is not None else '-'}%{pal.RESET}"
+            )
+        elif renew_accounts:
+            hint_s = _format_renew_hint(renew_accounts, compact=(w < 104))
+            if w >= 104:
+                det = (
+                    f"{pal.CYAN}选中槽位 [{sel.get('alias')}]:{pal.RESET} "
+                    f"{pal.DIM}总请求 {pal.TEXT}{sel.get('total_requests', 0)}{pal.DIM} | "
+                    f"成功率 {pal.MINT}{sel.get('success_rate') if sel.get('success_rate') is not None else '-'}%{pal.RESET} "
+                    f"{pal.BORDER}|{pal.RESET} {pal.CORAL}{pal.BOLD}! {hint_s}{pal.RESET}"
+                )
+            else:
+                det = (
+                    f"{pal.CORAL}{pal.BOLD}! {hint_s}{pal.RESET} "
+                    f"{pal.BORDER}|{pal.RESET} {pal.DIM}选中[{sel.get('alias')}] 同步:{upd}{pal.RESET}"
+                )
+        else:
+            det = (
+                f"{pal.CYAN}选中槽位 [{sel.get('alias')}]:{pal.RESET} "
+                f"{pal.DIM}总请求 {pal.TEXT}{sel.get('total_requests', 0)}{pal.DIM} | "
+                f"平均延迟 {pal.AMBER}{fmt_latency(sel.get('avg_latency_s'))}{pal.DIM} | "
+                f"成功率 {pal.MINT}{sel.get('success_rate') if sel.get('success_rate') is not None else '-'}%{pal.DIM} | "
+                f"最近同步 {pal.TEXT}{upd}{pal.RESET}"
+            )
         lines.append(box_row(pal, det, w))
     else:
         lines.append(box_row(pal, f"{pal.DIM}暂无账号，按 F2 添加第一个 Google 账号{pal.RESET}", w))
@@ -711,8 +789,28 @@ def _render_footer(pal: Palette, snap: dict[str, Any], ui: UIState, w: int) -> l
 
     routing = _is_routing_now(snap)
     cursor = f"{pal.CYAN}█{pal.RESET}" if (not routing or (ui.tick // 4) % 2 == 0) else " "
-    notice = snap.get("notice") or f"正在监听 :{snap.get('port', 48963)} (↑/↓ 选号, Enter 切换, F2/A 续期)"
-    cmd = f"{pal.MINT}{pal.BOLD}gpool{pal.RESET} {pal.CYAN}>{pal.RESET} {pal.TEXT}{notice}{pal.RESET} {cursor}"
+    notice = str(snap.get("notice") or f"正在监听 :{snap.get('port', 48963)} (↑/↓ 选号, Enter 切换, F2/A 续期)")
+    now = time.monotonic()
+    has_pending_exit = bool(
+        ui.pending_exit_action and (ui.pending_exit_until <= 0.0 or now <= ui.pending_exit_until)
+    )
+    has_fresh_feedback = bool(ui.interactive_notice and now <= ui.interactive_notice_until)
+    renew_accounts = _renew_needed_accounts(snap)
+    if has_pending_exit:
+        confirm_msg = ui.pending_exit_notice or notice
+        cmd = f"{pal.MINT}{pal.BOLD}gpool{pal.RESET} {pal.CYAN}>{pal.RESET} {pal.AMBER}{pal.BOLD}{confirm_msg}{pal.RESET} {cursor}"
+    elif renew_accounts:
+        hint = _format_renew_hint(renew_accounts, compact=(w < 100))
+        if w < 108 and has_fresh_feedback:
+            names = _format_renew_names(renew_accounts)
+            status_line = f"{pal.TEXT}{ui.interactive_notice}{pal.RESET} {pal.BORDER}|{pal.RESET} {pal.CORAL}! 续期:{names}{pal.RESET}"
+        elif w >= 108 and notice and notice != "就绪" and "建议续期" not in notice:
+            status_line = f"{pal.CORAL}{pal.BOLD}! {hint}{pal.RESET} {pal.BORDER}|{pal.RESET} {pal.DIM}{notice}{pal.RESET}"
+        else:
+            status_line = f"{pal.CORAL}{pal.BOLD}! {hint}{pal.RESET}"
+        cmd = f"{pal.MINT}{pal.BOLD}gpool{pal.RESET} {pal.CYAN}>{pal.RESET} {status_line} {cursor}"
+    else:
+        cmd = f"{pal.MINT}{pal.BOLD}gpool{pal.RESET} {pal.CYAN}>{pal.RESET} {pal.TEXT}{notice}{pal.RESET} {cursor}"
     return [fit_ansi(hotkeys, w), fit_ansi(cmd, w)]
 
 

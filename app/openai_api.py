@@ -460,6 +460,7 @@ async def chat_frames(
                 total_s=diag.get("total_s"),
                 note=" ".join(note_parts),
                 tokens_est=tokens_est,
+                expected_error_epoch=diag.get("error_epoch"),
             )
     yield b"data: [DONE]\n\n"
 
@@ -473,7 +474,7 @@ async def chat_completions(request: Request):
             service.check()
         except UpstreamError as exc:
             if exc.code in ("session_expired", "server_verification_required", "session_circuit_open"):
-                await service.try_failover(getattr(service, "active_alias", "main"), exc.code)
+                await service.try_failover(getattr(service, "active_alias", "main"), exc.code, model=body["model"])
     service.check()
     tools = ToolContext(
         tools_from_openai(body.get("tools")),
@@ -617,6 +618,7 @@ async def chat_completions(request: Request):
                     total_s=diag.get("total_s"),
                     note=note,
                     tokens_est=tokens_est,
+                    expected_error_epoch=diag.get("error_epoch"),
                 )
 
     published = [False]
