@@ -173,11 +173,31 @@ class GeminiService:
             return None
         return supports_model(client, requested)
 
-    def model_names(self) -> list[str]:
+    def _models(self) -> list:
         client = self.client
         if self.state is not SessionState.ACTIVE or client is None:
             return []
-        return [m.model_name for m in (client.list_models() or [])]
+        return list(client.list_models() or [])
+
+    def model_names(self) -> list[str]:
+        """Models this account can select: the discovered list minus models its plan only offers as an upgrade."""
+        return [m.model_name for m in self._models() if getattr(m, "is_available", True)]
+
+    def locked_model_names(self) -> list[str]:
+        return [m.model_name for m in self._models() if getattr(m, "locked", False)]
+
+    def model_fields(self) -> dict[str, dict[str, Any]]:
+        """Raw per-model plan signals (numbers, booleans, short codes only) for comparing accounts."""
+        return {
+            m.model_name: {
+                "available": bool(getattr(m, "is_available", True)),
+                "locked": bool(getattr(m, "locked", False)),
+                "mode": getattr(m, "model_number", None),
+                "row": dict(getattr(m, "row_flags", {}) or {}),
+                "policy": dict(getattr(m, "policy_flags", {}) or {}),
+            }
+            for m in self._models()
+        }
 
     async def authorize(
         self,

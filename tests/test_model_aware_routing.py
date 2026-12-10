@@ -23,15 +23,23 @@ from app.translation import PromptBundle
 
 PRO_MODELS = ("gemini-4-hydrogen", "gemini-neon", "gemini-carbon")
 PLUS_MODELS = ("gemini-4-hydrogen",)
-CAPACITY = {"PRO": 2, "PLUS": 4}
+CAPACITY = {"PRO": 2, "PLUS": 4, "PLUS_LISTED": 4}
+# A plan whose list names models its model policy only offers as an upgrade.
+LOCKED_ON_LISTED = ("gemini-neon", "gemini-carbon")
 
 
 class RegistryClient:
     """Fake account client: it serves only the models its plan discovered."""
 
-    def __init__(self, alias: str, models: tuple[str, ...], capacity: int, calls: list) -> None:
+    def __init__(
+        self, alias: str, models: tuple[str, ...], capacity: int, calls: list, locked: tuple[str, ...] = ()
+    ) -> None:
         self.alias = alias
-        self.models = [SimpleNamespace(model_name=m, is_available=True, capacity=capacity) for m in models]
+        self.models = [
+            SimpleNamespace(model_name=m, is_available=m not in locked, locked=m in locked, capacity=capacity,
+                            model_number=i + 1, row_flags={"7": False}, policy_flags={"locked": m in locked})
+            for i, m in enumerate(models)
+        ]
         self.calls = calls
         self.access_token = f"fake-token-{alias}"
         self.cookies = httpx.Cookies()
@@ -76,7 +84,8 @@ def _pool(plans: dict[str, str], *, load_balance: bool = True, idle: tuple[str, 
     now = time.monotonic()
     for offset, (alias, plan) in enumerate(plans.items()):
         slot = pool.add_slot(alias, f"psid-{alias}", f"ts-{alias}", {})
-        client = RegistryClient(alias, PRO_MODELS if plan == "PRO" else PLUS_MODELS, CAPACITY[plan], calls)
+        models = PLUS_MODELS if plan == "PLUS" else PRO_MODELS
+        client = RegistryClient(alias, models, CAPACITY[plan], calls, LOCKED_ON_LISTED if plan == "PLUS_LISTED" else ())
         slot.client_for_wake = client
         if alias not in idle:
             _activate(slot.service, client, now - 20.0 * offset)
@@ -241,3 +250,35 @@ def test_snapshot_shows_plan_signals_and_models_per_account():
     assert accounts["alt2"]["tier_capacity"] == 4
     assert accounts["alt2"]["models"] == list(PLUS_MODELS)
     assert accounts["main"]["models"] == list(PRO_MODELS)
+
+
+# ---- listed models the plan only offers as an upgrade ----
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_listed_but_locked_model_is_never_sent_to_that_account(stream):
+    # alt2 is least recently used and lists neon, but its model policy only offers neon as an upgrade.
+    pool, calls = _pool({"main": "PRO", "alt2": "PLUS_LISTED"})
+    diag: dict = {}
+
+    if stream:
+        async for _result, _final in stream_generation(pool, "gemini-neon", _bundle(), _tools(), [False], diag=diag):
+            pass
+    else:
+        await run_generation(pool, "gemini-neon", _bundle(), _tools(), diag=diag)
+
+    assert calls == ["main"]
+    assert diag["model_skipped"] == ["alt2"]
+    assert await pool.select_account_for_request(model="gemini-4-hydrogen") == "alt2"
+
+
+def test_snapshot_lists_only_selectable_models_and_shows_locked_ones():
+    pool, _ = _pool({"main": "PRO", "alt2": "PLUS_LISTED"})
+
+    accounts = {a["alias"]: a for a in pool.snapshot()["accounts"]}
+
+    assert accounts["alt2"]["models"] == ["gemini-4-hydrogen"]
+    assert accounts["alt2"]["models_locked"] == list(LOCKED_ON_LISTED)
+    neon = accounts["alt2"]["model_fields"]["gemini-neon"]
+    assert (neon["available"], neon["locked"], neon["policy"]) == (False, True, {"locked": True})
+    assert accounts["main"]["models_locked"] == []
+    assert accounts["main"]["model_fields"]["gemini-neon"]["available"] is True

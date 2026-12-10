@@ -515,6 +515,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 capacity, capacity_field = AvailableModel.compute_capacity(
                     tier_flags, capability_flags
                 )
+                policy = AvailableModel.parse_policy(part_body)
 
                 for model_data in models_list:
                     if isinstance(model_data, list) and (
@@ -522,6 +523,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             model_data,
                             capacity=capacity,
                             capacity_field=capacity_field,
+                            policy=policy,
                         )
                     ):
                         self._model_registry[model.model_id] = model

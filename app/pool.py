@@ -578,6 +578,8 @@ class AccountPool:
                 "tier_id": svc.tier_id,
                 "tier_capacity": svc.tier_capacity,
                 "models": svc.model_names(),
+                "models_locked": svc.locked_model_names(),
+                "model_fields": svc.model_fields(),
                 "quota": svc.quota_summary(),
                 "rpm": svc.rpm(),
                 "avg_latency_s": svc.avg_latency_s(),

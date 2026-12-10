@@ -9,6 +9,13 @@ from gemini_webapi.constants import GRPC, MODEL_HEADER_KEY, build_model_header
 from gemini_webapi.utils.parsing import extract_json_from_response, get_nested_value
 
 _VERSION_RE = re.compile(r"(\d+)(?:\.\d+)?")
+_SHORT_ENUM_RE = re.compile(r"[A-Za-z0-9_.-]{1,24}")
+# Model row slots that hold the id, names or descriptions; every other slot is a flag kept for diagnostics.
+_ROW_TEXT_SLOTS = frozenset({0, 1, 2, 10, 11, 12, 19})
+# Model policy (user status `part_body[24]`): `[name, [entry, ...]]`, each entry `[HEADER, LEVELS, TASK, [SURFACE]]`.
+# HEADER[1] is the model mode (a model row's slot 17), HEADER[3] a variant key and HEADER[14] an upgrade entry
+# `[1, "<model id>"]`: the web app shows that model with an upgrade prompt because the account's plan lacks it.
+POLICY_SURFACE_CHAT = 1
 
 
 class AvailableModel(BaseModel):
@@ -36,8 +43,14 @@ class AvailableModel(BaseModel):
     model_number: `int`
         Internal model number mirrored into generation request payloads.
     is_available: `bool`, optional
-        Whether this session may select the model. True for every model an account is shown;
-        false for all but the default model of a guest session. Defaults to `True`.
+        Whether this session may select the model. False for all but the default model of a guest
+        session, and for a model the account's model policy only offers as an upgrade. Defaults to `True`.
+    locked: `bool`, optional
+        True when the model policy only offers this model as an upgrade for the account's plan.
+    row_flags: `dict[str, Any]`, optional
+        Short non-text slots of the raw model row, by slot index, for diagnostics.
+    policy_flags: `dict[str, Any]`, optional
+        What the chat model policy says about this model's mode, for diagnostics.
     aliases: `list[str]`, optional
         Alternative names and identifiers matching this model.
 
@@ -52,6 +65,9 @@ class AvailableModel(BaseModel):
     model_number: int = 1
     is_available: bool = True
     aliases: list[str] = []
+    locked: bool = False
+    row_flags: dict[str, Any] = {}
+    policy_flags: dict[str, Any] = {}
 
     def __str__(self) -> str:
         return self.model_name or self.display_name
@@ -159,6 +175,72 @@ class AvailableModel(BaseModel):
         aliases_set.add(primary_name)
         return primary_name, sorted(aliases_set)
 
+    @staticmethod
+    def parse_policy(part_body: Any) -> list[dict[str, Any]]:
+        """Read the model policy entries from a user status body (`part_body[24]`)."""
+        entries: list[dict[str, Any]] = []
+        raw_entries = get_nested_value(part_body, [24, 1], [])
+        if not isinstance(raw_entries, list):
+            return entries
+        for raw in raw_entries:
+            header = get_nested_value(raw, [0])
+            mode = get_nested_value(header, [1])
+            if not isinstance(header, list) or not isinstance(mode, int) or isinstance(mode, bool):
+                continue
+            surface = get_nested_value(raw, [3, 0])
+            levels = get_nested_value(raw, [1], [])
+            entries.append(
+                {
+                    "mode": mode,
+                    "variant": get_nested_value(header, [3]) or "",
+                    "surface": surface if isinstance(surface, int) else None,
+                    "upgrade": isinstance(get_nested_value(header, [14]), list),
+                    "levels": [
+                        lv[0] for lv in (levels if isinstance(levels, list) else [])
+                        if isinstance(lv, list) and lv and isinstance(lv[0], int)
+                    ],
+                }
+            )
+        return entries
+
+    @staticmethod
+    def policy_flags_for(policy: list[dict[str, Any]], mode: int) -> dict[str, Any]:
+        """Summarise the chat policy entries for a model mode; `locked` when every one is an upgrade entry."""
+        chat = [
+            e for e in policy
+            if e["mode"] == mode and e["surface"] == POLICY_SURFACE_CHAT and not e["variant"]
+        ]
+        return {
+            "chat_entries": len(chat),
+            "upgrade_entries": sum(1 for e in chat if e["upgrade"]),
+            "levels": sorted({lv for e in chat for lv in e["levels"]}),
+            "locked": bool(chat) and all(e["upgrade"] for e in chat),
+        }
+
+    @staticmethod
+    def row_flags_of(model_data: list) -> dict[str, Any]:
+        """Non-text slots of a model row, reduced to numbers, booleans and short codes."""
+        flags: dict[str, Any] = {}
+        for idx, value in enumerate(model_data):
+            if idx in _ROW_TEXT_SLOTS or value is None:
+                continue
+            if isinstance(value, (bool, int, float)):
+                flags[str(idx)] = value
+            elif isinstance(value, str):
+                if value == "" or _SHORT_ENUM_RE.fullmatch(value):
+                    flags[str(idx)] = value
+                else:
+                    flags[str(idx)] = f"str[{len(value)}]"
+            elif isinstance(value, list):
+                scalars = [v for v in value if isinstance(v, (bool, int, float))]
+                if len(scalars) == len(value) and len(value) <= 12:
+                    flags[str(idx)] = value
+                else:
+                    flags[str(idx)] = {"len": len(value), "scalars": scalars[:12]}
+            else:
+                flags[str(idx)] = type(value).__name__
+        return flags
+
     @classmethod
     def from_rpc(
         cls,
@@ -166,11 +248,13 @@ class AvailableModel(BaseModel):
         capacity: int = 1,
         capacity_field: int = 12,
         unavailable: bool = False,
+        policy: list[dict[str, Any]] | None = None,
     ) -> "AvailableModel | None":
         """Dynamically construct an :class:`AvailableModel` instance from a single model list item in RPC part_body[15].
 
         Pass `unavailable` for a model this session may not select - every model but the first
-        for a guest. It is the only thing that clears `is_available`.
+        for a guest. Pass the account's `policy` (see :meth:`parse_policy`) so a model the policy
+        only offers as an upgrade is marked `locked` and not available.
         """
         if not isinstance(model_data, list) or not model_data:
             return None
@@ -198,9 +282,11 @@ class AvailableModel(BaseModel):
             raw_secondary = get_nested_value(model_data, [9])
             model_number = raw_secondary if isinstance(raw_secondary, int) else 1
 
-        # Only the session decides - an account may use every model it is shown, a guest may
-        # only use the default one.
-        is_available = not unavailable
+        # A guest may only use the default model; an account may use every model it is shown unless
+        # its model policy only offers that model as an upgrade.
+        policy_flags = cls.policy_flags_for(policy, model_number) if policy else {}
+        locked = bool(policy_flags.get("locked"))
+        is_available = not unavailable and not locked
 
         model_name, aliases = cls._derive_name_and_aliases(
             model_id=model_id,
@@ -218,6 +304,9 @@ class AvailableModel(BaseModel):
             model_number=model_number,
             is_available=is_available,
             aliases=aliases,
+            locked=locked,
+            row_flags=cls.row_flags_of(model_data),
+            policy_flags=policy_flags,
         )
 
     @classmethod
@@ -301,6 +390,7 @@ class AvailableModel(BaseModel):
                         capability_flags if isinstance(capability_flags, list) else []
                     )
                     capacity, capacity_field = cls.compute_capacity(tier_flags, capability_flags)
+                    policy = cls.parse_policy(part_body)
 
                     for m_data in models_list:
                         if m_instance := cls.from_rpc(
@@ -309,6 +399,7 @@ class AvailableModel(BaseModel):
                             capacity_field=capacity_field,
                             # Guest sessions may only use the default model, listed first
                             unavailable=unauthenticated and bool(models),
+                            policy=policy,
                         ):
                             models.append(m_instance)
                     if models:
