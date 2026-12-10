@@ -16,7 +16,7 @@ from gemini_webapi.utils import extract_cookie_value
 from gemini_webapi.utils.local_transport import get_extra_cookies, set_extra_cookies
 
 from .errors import BLOCKED, FAILED, MISSING, UpstreamError, circuit_open, classify_upstream, detached
-from .model_selection import served_name, supports_model
+from .model_selection import supports_model
 
 
 class SessionState(Enum):
@@ -60,8 +60,6 @@ class GeminiService:
         self.tier_id: int | None = None
         self.tier_capacity: int | None = None
         self.tier_source = ""
-        # Listed models this session's upstream answers only with its canned error reply (see mark_model_unserved).
-        self.unserved_models: set[str] = set()
         self.usage_info: dict[str, Any] = {}
         self.quotas: dict[str, Any] = {}
         self.quota_updated_str = ""
@@ -173,29 +171,13 @@ class GeminiService:
         client = self.client
         if self.state is not SessionState.ACTIVE or client is None or not requested:
             return None
-        if not supports_model(client, requested):
-            return False
-        return served_name(client, requested) not in self.unserved_models
+        return supports_model(client, requested)
 
     def model_names(self) -> list[str]:
-        """Models this account can serve: the discovered list minus the ones its upstream proved it does not serve."""
         client = self.client
         if self.state is not SessionState.ACTIVE or client is None:
             return []
-        return [m.model_name for m in (client.list_models() or []) if m.model_name not in self.unserved_models]
-
-    def mark_model_unserved(self, requested: str) -> str | None:
-        """Stop routing a model here after the upstream answered it only with its canned error reply.
-
-        Google's model list can include a model the account's plan cannot use, with no flag the client reads; the
-        upstream then replies with a short canned error instead of an answer. The mark lasts until the next
-        authorization, which discovers the models again.
-        """
-        client = self.client
-        name = served_name(client, requested) if client is not None else None
-        if name:
-            self.unserved_models.add(name)
-        return name
+        return [m.model_name for m in (client.list_models() or [])]
 
     async def authorize(
         self,
@@ -215,7 +197,6 @@ class GeminiService:
             self.cooldown_reason = ""
             # A new session may belong to a different plan: never carry the previous plan signals over.
             self.usage_info = {}
-            self.unserved_models = set()
             self._detect_tier()
             if extra_cookies is not None:
                 self._extra_cookies = {

@@ -23,20 +23,14 @@ from app.translation import PromptBundle
 
 PRO_MODELS = ("gemini-4-hydrogen", "gemini-neon", "gemini-carbon")
 PLUS_MODELS = ("gemini-4-hydrogen",)
-CAPACITY = {"PRO": 2, "PLUS": 4, "LISTED": 4}
-# A plan whose model list names models it cannot use: the upstream answers those with a canned error reply.
-LISTED_CANNED = ("gemini-neon", "gemini-carbon")
-CANNED = "I seem to be encountering an error. Can I try something else for you?"
+CAPACITY = {"PRO": 2, "PLUS": 4}
 
 
 class RegistryClient:
     """Fake account client: it serves only the models its plan discovered."""
 
-    def __init__(
-        self, alias: str, models: tuple[str, ...], capacity: int, calls: list, canned: tuple[str, ...] = ()
-    ) -> None:
+    def __init__(self, alias: str, models: tuple[str, ...], capacity: int, calls: list) -> None:
         self.alias = alias
-        self.canned = canned
         self.models = [SimpleNamespace(model_name=m, is_available=True, capacity=capacity) for m in models]
         self.calls = calls
         self.access_token = f"fake-token-{alias}"
@@ -58,19 +52,13 @@ class RegistryClient:
     async def close(self) -> None:
         return None
 
-    def _reply(self, model) -> str:
-        return CANNED if model.model_name in self.canned else f"from {self.alias}"
-
     async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
         self.calls.append(self.alias)
-        return SimpleNamespace(text=self._reply(model), thoughts="", images=[], videos=[], media=[])
+        return SimpleNamespace(text=f"from {self.alias}", thoughts="", images=[], videos=[], media=[])
 
     async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
         self.calls.append(self.alias)
-        text = self._reply(model)
-        # Cumulative chunks, as the upstream streams them.
-        for end in (len(text) // 2, len(text)):
-            yield SimpleNamespace(text=text[:end], thoughts="", images=[], videos=[], media=[])
+        yield SimpleNamespace(text=f"from {self.alias}", thoughts="", images=[], videos=[], media=[])
 
 
 def _activate(service: GeminiService, client: RegistryClient, last_used: float) -> None:
@@ -88,8 +76,7 @@ def _pool(plans: dict[str, str], *, load_balance: bool = True, idle: tuple[str, 
     now = time.monotonic()
     for offset, (alias, plan) in enumerate(plans.items()):
         slot = pool.add_slot(alias, f"psid-{alias}", f"ts-{alias}", {})
-        models = PLUS_MODELS if plan == "PLUS" else PRO_MODELS
-        client = RegistryClient(alias, models, CAPACITY[plan], calls, LISTED_CANNED if plan == "LISTED" else ())
+        client = RegistryClient(alias, PRO_MODELS if plan == "PRO" else PLUS_MODELS, CAPACITY[plan], calls)
         slot.client_for_wake = client
         if alias not in idle:
             _activate(slot.service, client, now - 20.0 * offset)
@@ -238,10 +225,8 @@ async def test_reauthorize_drops_the_previous_plan_signals(monkeypatch):
         raise RuntimeError("no network in tests")
 
     monkeypatch.setattr("app.gemini_service.GeminiClient.init", refuse)
-    service.unserved_models = {"gemini-neon"}
     await service.authorize("psid", "ts")
 
-    assert service.unserved_models == set()
     assert service.usage_info == {}
     assert (service.tier_label, service.tier_source, service.tier_id) == ("", "", None)
 
@@ -256,71 +241,3 @@ def test_snapshot_shows_plan_signals_and_models_per_account():
     assert accounts["alt2"]["tier_capacity"] == 4
     assert accounts["alt2"]["models"] == list(PLUS_MODELS)
     assert accounts["main"]["models"] == list(PRO_MODELS)
-
-
-# ---- listed models the plan cannot use ----
-
-async def _ask(pool, model: str, stream: bool, diag: dict) -> list[str]:
-    if stream:
-        return [r.text async for r, _final in stream_generation(pool, model, _bundle(), _tools(), [False], diag=diag)]
-    return [(await run_generation(pool, model, _bundle(), _tools(), diag=diag)).text]
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_canned_reply_is_answered_by_another_account_and_marks_the_model(stream):
-    # alt2 is least recently used, so the first neon request goes there; its upstream lists neon but cannot serve it.
-    pool, calls = _pool({"main": "PRO", "alt2": "LISTED"})
-    diag: dict = {}
-
-    texts = await _ask(pool, "gemini-neon", stream, diag)
-
-    assert texts[-1] == "from main"
-    assert not any("encountering" in t for t in texts)  # the canned reply never reaches the caller
-    assert calls == ["alt2", "main"]
-    assert (diag["account"], diag["failover_from"], diag["model_unserved"]) == ("main", "alt2", "alt2")
-
-    diag = {}
-    await _ask(pool, "gemini-neon", stream, diag)
-    assert diag["model_skipped"] == ["alt2"]
-    assert calls == ["alt2", "main", "main"]
-
-    accounts = {a["alias"]: a for a in pool.snapshot()["accounts"]}
-    assert "gemini-neon" not in accounts["alt2"]["models"]
-    assert accounts["alt2"]["models_unserved"] == ["gemini-neon"]
-    # Models the account does serve stay routed to it.
-    assert pool.get_slot("alt2").service.supports_model("gemini-4-hydrogen") is True
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_canned_reply_on_every_account_marks_nothing(stream):
-    # The same stock reply everywhere means the prompt was refused, not that one plan lacks the model.
-    pool, calls = _pool({"main": "LISTED", "alt2": "LISTED"})
-    diag: dict = {}
-
-    texts = await _ask(pool, "gemini-neon", stream, diag)
-
-    assert texts[-1] == CANNED
-    assert calls == ["alt2", "main"]
-    assert diag.get("model_unserved", "") == ""
-    assert all(not slot.service.unserved_models for slot in pool.slots)
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_single_account_canned_reply_passes_through(stream):
-    pool, calls = _pool({"alt2": "LISTED"})
-
-    texts = await _ask(pool, "gemini-neon", stream, {})
-
-    assert texts[-1] == CANNED
-    assert calls == ["alt2"]
-    assert not pool.get_slot("alt2").service.unserved_models
-
-
-def test_canned_reply_detection_is_narrow():
-    assert generation._is_canned_reply(CANNED)
-    assert generation._is_canned_reply("I'm having a hard time fulfilling your request. Can I help with something else?")
-    assert not generation._is_canned_reply(CANNED, thoughts="Working through the arithmetic.")
-    assert not generation._is_canned_reply(CANNED + " " + "x" * 300)
-    assert not generation._is_canned_reply("The answer is 1.15.")
-    assert generation._might_become_canned("I seem")
-    assert not generation._might_become_canned("I think the answer is 1.15.")

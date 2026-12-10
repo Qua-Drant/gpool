@@ -63,14 +63,6 @@ def supports_model(client: GeminiClient, requested: str) -> bool:
     return bool(resolved.model.is_available)
 
 
-def served_name(client: GeminiClient, requested: str) -> str | None:
-    """The discovered model the request resolves to on this account, or None when it resolves to none."""
-    try:
-        return resolve(client, requested).served_name
-    except ModelNotAvailable:
-        return None
-
-
 def resolve(
     client: GeminiClient,
     requested: str,
