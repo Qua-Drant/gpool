@@ -621,7 +621,7 @@ class AccountPool:
         idx = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
         return round(ordered[idx], 2)
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, include_model_fields: bool = True) -> dict[str, Any]:
         now = time.monotonic()
         uptime_s = max(0, int(now - self.started_at))
         cutoff = now - 60.0
@@ -630,11 +630,14 @@ class AccountPool:
         tokens_per_sec = round(recent_tokens / 60.0, 1) if recent_tokens > 0 else 0.0
 
         active_svc = self.active_service
-        active_count = sum(1 for s in self.slots if s.service.state is SessionState.ACTIVE)
-        cooling_count = sum(1 for s in self.slots if s.status_badge() == "COOL")
-        expired_count = sum(1 for s in self.slots if s.status_badge() == "EXPIRED")
-        idle_count = sum(1 for s in self.slots if s.status_badge() == "IDLE")
-        healthy_count = sum(1 for s in self.slots if s.status_badge() in ("ACTIVE", "IDLE"))
+        slot_badges = [s.status_badge() for s in self.slots]
+        active_count = sum(1 for b in slot_badges if b == "ACTIVE")
+        cooling_count = sum(1 for b in slot_badges if b == "COOL")
+        expired_count = sum(1 for b in slot_badges if b == "EXPIRED")
+        idle_count = sum(1 for b in slot_badges if b == "IDLE")
+        auth_count = sum(1 for b in slot_badges if b == "AUTH")
+        closed_count = sum(1 for b in slot_badges if b == "CLOSED")
+        healthy_count = active_count + idle_count
         pool_health_pct = round((healthy_count / len(self.slots)) * 100.0, 1) if self.slots else 0.0
 
         all_lat = list(self.global_latencies) or [lat for s in self.slots for lat in s.service.latencies]
@@ -644,12 +647,11 @@ class AccountPool:
         succ_rate = round(100.0 - err_rate, 2) if self.total_requests > 0 else 100.0
 
         total_slot_reqs = sum(s.service.total_requests for s in self.slots)
-        active_healthy_n = max(1, sum(1 for s in self.slots if s.status_badge() == "ACTIVE"))
+        active_healthy_n = max(1, active_count)
 
         accounts_out = []
-        for idx, slot in enumerate(self.slots, 1):
+        for idx, (slot, badge) in enumerate(zip(self.slots, slot_badges), 1):
             svc = slot.service
-            badge = slot.status_badge()
             if total_slot_reqs > 0:
                 share_pct = int(round((svc.total_requests / total_slot_reqs) * 100))
             elif badge == "ACTIVE":
@@ -667,7 +669,7 @@ class AccountPool:
                 "tier_capacity": svc.tier_capacity,
                 "models": svc.model_names(),
                 "models_locked": svc.locked_model_names(),
-                "model_fields": svc.model_fields(),
+                "model_fields": svc.model_fields() if include_model_fields else {},
                 "quota": svc.quota_summary(),
                 "rpm": svc.rpm(),
                 "avg_latency_s": svc.avg_latency_s(),
@@ -706,6 +708,8 @@ class AccountPool:
             "cooling_accounts": cooling_count,
             "expired_accounts": expired_count,
             "idle_accounts": idle_count,
+            "authenticating_accounts": auth_count,
+            "closed_accounts": closed_count,
             "total_accounts": len(self.slots),
             "pool_health_pct": pool_health_pct,
             "auto_failover": self.auto_failover,

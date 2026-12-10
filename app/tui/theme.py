@@ -13,6 +13,8 @@ MAX_ROWS = 46
 WIDE_SPLIT_COLS = 104
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+_CTRL_WS_RE = re.compile(r"\r\n|[\r\n\t]")
+_CTRL_DROP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Replace glyphs that fall back to double-wide CJK fonts on Chinese Windows with strict 1-col safe chars.
 _AMBIGUOUS_SAFE_MAP = str.maketrans({
     "·": "|",
@@ -95,8 +97,29 @@ class Palette:
         return f"\x1b[38;2;{r};{g};{b}m"
 
 
+def _sanitize_plain(segment: str) -> str:
+    if not segment:
+        return ""
+    s = segment.translate(_AMBIGUOUS_SAFE_MAP)
+    s = _CTRL_WS_RE.sub(" ", s)
+    return _CTRL_DROP_RE.sub("", s)
+
+
 def sanitize_glyphs(text: str) -> str:
-    return text.translate(_AMBIGUOUS_SAFE_MAP) if text else ""
+    if not text:
+        return ""
+    if "\x1b" not in text:
+        return _sanitize_plain(text)
+    out: list[str] = []
+    pos = 0
+    for m in _ANSI_RE.finditer(text):
+        if m.start() > pos:
+            out.append(_sanitize_plain(text[pos : m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(text):
+        out.append(_sanitize_plain(text[pos:]))
+    return "".join(out)
 
 
 def _ch_width(ch: str) -> int:
@@ -106,7 +129,9 @@ def _ch_width(ch: str) -> int:
 
 
 def vis_width(text: str) -> int:
-    plain = _ANSI_RE.sub("", text)
+    if not text:
+        return 0
+    plain = _sanitize_plain(_ANSI_RE.sub("", text))
     return sum(_ch_width(ch) for ch in plain)
 
 
@@ -115,37 +140,47 @@ def fit_ansi(text: str, width: int, *, bg: str = "") -> str:
     if width <= 0:
         return ""
     clean = sanitize_glyphs(text)
-    out: list[str] = [bg] if bg else []
+    tokens: list[tuple[str, int]] = [(bg, -1)] if bg else []
     used = 0
     i = 0
     n = len(clean)
     has_ansi = bool(bg)
+    overflow = False
     while i < n:
         if clean[i] == "\x1b":
             m = _ANSI_RE.match(clean, i)
             if m:
                 seq = m.group(0)
-                out.append(seq)
+                tokens.append((seq, -1))
                 if bg and seq == "\x1b[0m":
-                    out.append(bg)
+                    tokens.append((bg, -1))
                 has_ansi = True
                 i = m.end()
                 continue
         ch = clean[i]
         cw = _ch_width(ch)
         if used + cw > width:
-            if width >= 2 and used <= width - 2:
-                out.append("..")
-                used += 2
-            elif used < width:
-                out.append(".")
-                used += 1
+            overflow = True
             break
-        out.append(ch)
+        tokens.append((ch, cw))
         used += cw
         i += 1
-    if used < width:
-        out.append(" " * (width - used))
+
+    if overflow:
+        ell_min = 2 if width >= 2 else 1
+        target = width - ell_min
+        while tokens and used > target:
+            _, tw = tokens.pop()
+            if tw > 0:
+                used -= tw
+        rem = width - used
+        if rem > 0:
+            tokens.append(("." * rem, rem))
+            used = width
+    elif used < width:
+        tokens.append((" " * (width - used), width - used))
+
+    out = [part for part, _ in tokens]
     if has_ansi:
         out.append("\x1b[0m")
     return "".join(out)

@@ -25,6 +25,7 @@ from .widgets import (
     fmt_reset,
     fmt_uptime,
     progress_bar,
+    quantize_usage_pct,
     render_3d_logo,
     render_braille_waveform,
 )
@@ -44,16 +45,36 @@ class UIState:
     selected_setting: int = 0  # 0..3 inside Settings view
     log_scroll: int = 0        # 0 = newest at top
     tick: int = 0              # incremented every 120ms for smooth animations
+    account_scroll: int = 0    # top visible index for account list viewport
+    last_log_page_size: int = 10
 
     def clamp(self, snap: dict[str, Any]) -> None:
         n_acc = len(snap.get("accounts") or [])
         if n_acc <= 0:
             self.selected_account = 0
+            self.account_scroll = 0
         else:
             self.selected_account = max(0, min(n_acc - 1, self.selected_account))
+            self.account_scroll = max(0, min(n_acc - 1, self.account_scroll))
         self.selected_setting = max(0, min(3, self.selected_setting))
         n_logs = len(snap.get("recent_logs") or [])
         self.log_scroll = max(0, min(max(0, n_logs - 1), self.log_scroll))
+
+
+def _sync_account_scroll(ui: UIState, total: int, visible_rows: int) -> tuple[int, int]:
+    """Ensure ui.selected_account stays inside the visible [start, end) slice."""
+    if total <= 0 or visible_rows <= 0:
+        ui.account_scroll = 0
+        return 0, 0
+    max_scroll = max(0, total - visible_rows)
+    scroll = max(0, min(max_scroll, ui.account_scroll))
+    if ui.selected_account < scroll:
+        scroll = ui.selected_account
+    elif ui.selected_account >= scroll + visible_rows:
+        scroll = ui.selected_account - visible_rows + 1
+    scroll = max(0, min(max_scroll, scroll))
+    ui.account_scroll = scroll
+    return scroll, min(total, scroll + visible_rows)
 
 
 def _render_tabs_pair(pal: Palette, active_tab: int, compact: bool = False) -> tuple[str, str]:
@@ -132,7 +153,7 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
     q = snap.get("active_quota") or {}
     c5 = q.get("current_5h") or {}
     p5_used = c5.get("usage_percentage")
-    q_used_s = f"{int(p5_used)}%" if p5_used is not None else "-"
+    q_used_s = quantize_usage_pct(p5_used)[1] if p5_used is not None else "-"
     cr5 = fmt_credits(c5.get("remaining_credits"))
     q_pill = f"{q_used_s} (余{cr5})" if (cr5 and w >= 108) else q_used_s
     p95 = fmt_latency(snap.get("p95_latency_s") or snap.get("avg_latency_s"))
@@ -179,9 +200,9 @@ def _quota_cell(pal: Palette, acc: dict[str, Any], bar_len: int) -> str:
     c5 = q.get("current_5h") or {}
     p5 = c5.get("usage_percentage")
     if p5 is not None:
-        used_pct = max(0, min(100, int(p5)))
-        bar = progress_bar(pal, used_pct, bar_len)
-        return f"{bar} {pal.TEXT}{used_pct:>3}%{pal.RESET}"
+        _, pct_lbl, _ = quantize_usage_pct(p5, bar_len)
+        bar = progress_bar(pal, p5, bar_len)
+        return f"{bar} {pal.TEXT}{pct_lbl:>3}{pal.RESET}"
     fb = q.get("fallback") or []
     if fb:
         rem, tot = fb[0].get("remaining"), fb[0].get("total")
@@ -213,7 +234,13 @@ def _route_cell(pal: Palette, acc: dict[str, Any], tick: int) -> str:
 
 
 def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int, body_rows: int) -> list[str]:
-    lines = [box_top(pal, "账号池 | WEB ACCOUNT POOL", width)]
+    accounts = snap.get("accounts") or []
+    # Reserve 2 rows at bottom of left panel: divider + total summary
+    list_rows = max(1, body_rows - 4)
+    start, end = _sync_account_scroll(ui, len(accounts), list_rows)
+    right_tag = f"{pal.DIM}第 {start + 1}-{end} / {len(accounts)} 个{pal.RESET}" if len(accounts) > list_rows else ""
+
+    lines = [box_top(pal, "账号池 | WEB ACCOUNT POOL", width, right_tag=right_tag)]
     inner = max(24, width - 4)
     show_idx = width >= 66
     show_lat = width >= 62
@@ -259,10 +286,8 @@ def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, wi
     lines.append(box_row(pal, hdr, width))
     lines.append(box_row(pal, sep_line, width))
 
-    accounts = snap.get("accounts") or []
-    # Reserve 2 rows at bottom of left panel: divider + total summary
-    list_rows = max(1, body_rows - 4)
-    for pos, acc in enumerate(accounts[:list_rows]):
+    for pos in range(start, end):
+        acc = accounts[pos]
         is_sel = pos == ui.selected_account
         bg = pal.BG_SELECT if is_sel else ""
         ptr = f"{pal.CYAN}{pal.BOLD}>{pal.RESET} " if is_sel else ("* " if acc.get("is_active") else "  ")
@@ -287,13 +312,19 @@ def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, wi
 
     # Bottom summary row inside left box (matching design mockup)
     lines.append(box_row(pal, f"{pal.BORDER}{'─' * inner}{pal.RESET}", width))
-    summary_txt = (
-        f"{pal.DIM}共 {pal.TEXT}{snap.get('total_accounts', 0)}{pal.DIM} 个账号 "
-        f"({pal.MINT}{snap.get('active_accounts', 0)} 活跃{pal.DIM}, "
-        f"{pal.AMBER}{snap.get('cooling_accounts', 0)} 冷却{pal.DIM}, "
-        f"{pal.ICE}{snap.get('idle_accounts', 0)} 待命{pal.DIM}, "
-        f"{pal.CORAL}{snap.get('expired_accounts', 0)} 失效{pal.DIM}){pal.RESET}"
-    )
+    parts = [
+        f"{pal.MINT}{snap.get('active_accounts', 0)} 活跃{pal.DIM}",
+        f"{pal.AMBER}{snap.get('cooling_accounts', 0)} 冷却{pal.DIM}",
+        f"{pal.ICE}{snap.get('idle_accounts', 0)} 待命{pal.DIM}",
+        f"{pal.CORAL}{snap.get('expired_accounts', 0)} 失效{pal.DIM}",
+    ]
+    auth_n = int(snap.get("authenticating_accounts") or 0)
+    if auth_n > 0:
+        parts.append(f"{pal.CYAN}{auth_n} 激活中{pal.DIM}")
+    closed_n = int(snap.get("closed_accounts") or 0)
+    if closed_n > 0:
+        parts.append(f"{pal.DIM}{closed_n} 关闭")
+    summary_txt = f"{pal.DIM}共 {pal.TEXT}{snap.get('total_accounts', 0)}{pal.DIM} 个账号 ({', '.join(parts)}){pal.RESET}"
     lines.append(box_row(pal, summary_txt, width))
     lines.append(box_bottom(pal, width))
     return lines
@@ -379,9 +410,9 @@ def _render_telemetry_box(pal: Palette, snap: dict[str, Any], ui: UIState, width
 
 
 def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
-    ts = entry.get("time", "--:--:--")
-    method = entry.get("method", "POST")
-    path = entry.get("path", "/v1/chat/completions")
+    ts = str(entry.get("time", "--:--:--"))
+    method = str(entry.get("method", "POST"))
+    path = str(entry.get("path", "/v1/chat/completions"))
     acc = str(entry.get("account", "-"))
     model = str(entry.get("model", "-"))
     code = int(entry.get("status_code") or 200)
@@ -392,7 +423,14 @@ def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
 
     if method == "FAIL" or code >= 400:
         st_s = f"{pal.CORAL}{code} ERR{pal.RESET}"
-        tail_s = f"{pal.CORAL}{st_txt} -> 自动切号{pal.RESET}" if note else f"{pal.CORAL}{st_txt}{pal.RESET}"
+        if note:
+            tail_s = (
+                f"{pal.CORAL}{note}{pal.RESET}"
+                if st_txt.lower() in note.lower()
+                else f"{pal.CORAL}{st_txt} | {note}{pal.RESET}"
+            )
+        else:
+            tail_s = f"{pal.CORAL}{st_txt}{pal.RESET}"
     elif method == "SYS":
         st_s = f"{pal.CYAN}SYS OK {pal.RESET}"
         tail_s = f"{pal.CYAN}{note or st_txt}{pal.RESET}"
@@ -404,35 +442,64 @@ def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
         tail_s = f"{lat_s} {pal.BORDER}|{pal.RESET} {tkn_s}{extra}"
 
     if width >= 106:
+        m_col = fit_ansi(f"{pal.TEXT}{method}{pal.RESET}", 4)
+        p_col = fit_ansi(f"{pal.DIM}{path}{pal.RESET}", 20)
+        a_col = fit_ansi(f"{pal.WHITE}{acc}{pal.RESET}", 7)
+        md_col = fit_ansi(f"{pal.TEXT}{model}{pal.RESET}", 17)
         return (
-            f"{pal.DIM}[{ts}]{pal.RESET} {pal.TEXT}{method:<4}{pal.RESET} {pal.DIM}{path:<20}{pal.RESET} -> "
-            f"{pal.WHITE}{acc:<7}{pal.RESET} {pal.BORDER}|{pal.RESET} "
-            f"{pal.TEXT}{model:<17}{pal.RESET} {pal.BORDER}|{pal.RESET} {st_s} {pal.BORDER}|{pal.RESET} {tail_s}"
+            f"{pal.DIM}[{ts}]{pal.RESET} {m_col} {p_col} -> "
+            f"{a_col} {pal.BORDER}|{pal.RESET} "
+            f"{md_col} {pal.BORDER}|{pal.RESET} {st_s} {pal.BORDER}|{pal.RESET} {tail_s}"
         )
+    a_col = fit_ansi(f"{pal.WHITE}{acc}{pal.RESET}", 6)
+    md_col = fit_ansi(f"{pal.TEXT}{model}{pal.RESET}", 14)
     return (
-        f"{pal.DIM}[{ts}]{pal.RESET} {pal.WHITE}{acc:<5}{pal.RESET} {pal.BORDER}|{pal.RESET} "
-        f"{pal.TEXT}{model:<14}{pal.RESET} {pal.BORDER}|{pal.RESET} {st_s} {pal.BORDER}|{pal.RESET} {tail_s}"
+        f"{pal.DIM}[{ts}]{pal.RESET} {a_col} {pal.BORDER}|{pal.RESET} "
+        f"{md_col} {pal.BORDER}|{pal.RESET} {st_s} {pal.BORDER}|{pal.RESET} {tail_s}"
     )
 
 
 def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int, max_rows: int, *, scrollable: bool = False) -> list[str]:
     logs = list(reversed(snap.get("recent_logs") or []))
     in_flights = snap.get("in_flight") or []
+    live_shown = min(len(in_flights), max_rows)
+    hist_capacity = max(0, max_rows - live_shown)
+    if scrollable:
+        ui.last_log_page_size = max(1, hist_capacity)
+
     right_tag = ""
     if scrollable and logs:
         start = min(ui.log_scroll, max(0, len(logs) - 1))
-        end = min(len(logs), start + max_rows)
-        right_tag = f"{pal.DIM}显示 {start + 1}-{end} / {len(logs)} (↑/↓ 滚动, C 清空){pal.RESET}"
+        if hist_capacity <= 0:
+            right_tag = f"{pal.DIM}实时 {live_shown} | 历史 0 / {len(logs)} (↑/↓ 滚动, C 清空){pal.RESET}"
+        else:
+            end = min(len(logs), start + hist_capacity)
+            right_tag = f"{pal.DIM}显示 {start + 1}-{end} / {len(logs)} (↑/↓ 滚动, C 清空){pal.RESET}"
 
     lines = [box_top(pal, "实时请求流 | LIVE REQUEST STREAM", width, right_tag=right_tag)]
     rows: list[str] = []
     spin = SPINNER_FRAMES[ui.tick % len(SPINNER_FRAMES)]
-    for inf in in_flights:
-        rows.append(
-            f"{pal.DIM}[{inf['time']}]{pal.RESET} {pal.CYAN}{spin} LIVE{pal.RESET} /v1/chat/completions -> "
-            f"{pal.WHITE}{inf['account']}{pal.RESET} {pal.BORDER}|{pal.RESET} {pal.CYAN}{inf['model']}{pal.RESET} "
-            f"{pal.BORDER}|{pal.RESET} {pal.AMBER}流式生成中 {inf['elapsed_s']:.1f}s{pal.RESET}"
-        )
+    for inf in in_flights[:max_rows]:
+        inf_acc = str(inf.get("account", "-"))
+        inf_model = str(inf.get("model", "-"))
+        elapsed_s = float(inf.get("elapsed_s") or 0.0)
+        if width >= 106:
+            a_col = fit_ansi(f"{pal.WHITE}{inf_acc}{pal.RESET}", 7)
+            md_col = fit_ansi(f"{pal.CYAN}{inf_model}{pal.RESET}", 17)
+            rows.append(
+                f"{pal.DIM}[{inf['time']}]{pal.RESET} {pal.CYAN}{spin} LIVE{pal.RESET} "
+                f"{pal.DIM}{'/v1/chat/completions':<20}{pal.RESET} -> "
+                f"{a_col} {pal.BORDER}|{pal.RESET} {md_col} "
+                f"{pal.BORDER}|{pal.RESET} {pal.AMBER}流式生成中 {elapsed_s:.1f}s{pal.RESET}"
+            )
+        else:
+            a_col = fit_ansi(f"{pal.WHITE}{inf_acc}{pal.RESET}", 6)
+            md_col = fit_ansi(f"{pal.CYAN}{inf_model}{pal.RESET}", 14)
+            rows.append(
+                f"{pal.DIM}[{inf['time']}]{pal.RESET} {pal.CYAN}{spin} LIVE{pal.RESET} "
+                f"{a_col} {pal.BORDER}|{pal.RESET} {md_col} "
+                f"{pal.BORDER}|{pal.RESET} {pal.AMBER}流式生成中 {elapsed_s:.1f}s{pal.RESET}"
+            )
 
     offset = ui.log_scroll if scrollable else 0
     for entry in logs[offset:]:
@@ -449,18 +516,53 @@ def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int
     return lines
 
 
+def _format_detail_quota(
+    pal: Palette,
+    used_pct: float | None,
+    credits: str,
+    reset_str: str,
+    col_w: int,
+) -> str:
+    if col_w >= 30:
+        bar_len = 8
+    elif col_w >= 26:
+        bar_len = 6
+    else:
+        bar_len = 5
+    _, pct_lbl, _ = quantize_usage_pct(used_pct, bar_len)
+    bar = progress_bar(pal, used_pct, bar_len)
+    pct_part = f"{pct_lbl:>3}"
+    full = f"{bar} {pct_part} {pal.DIM}余{credits or '-'} @{reset_str}{pal.RESET}"
+    if col_w >= 28 or vis_width(full) <= col_w:
+        return full
+    return f"{bar} {pct_part} {pal.DIM}@{reset_str}{pal.RESET}"
+
+
 def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, avail_h: int) -> list[str]:
     """Tab [2] Expanded Accounts & Dual-Window Quota Detail View."""
     body_rows = max(6, avail_h - 2)
-    lines = [box_top(pal, "账号池详情与双窗口额度 | ACCOUNTS DETAIL", w, right_tag=f"{pal.DIM}↑/↓ 选号 | Enter 设为当前 | R 同步额度 | F2 续期{pal.RESET}")]
-    inner = max(30, w - 4)
     accounts = snap.get("accounts") or []
+    list_rows = max(1, body_rows - 4)
+    start, end = _sync_account_scroll(ui, len(accounts), list_rows)
+
+    title = "账号池详情与双窗口额度 | ACCOUNTS DETAIL"
+    if len(accounts) > list_rows:
+        range_tag = f"{pal.CYAN}第 {start + 1}-{end} / {len(accounts)} 个{pal.RESET}"
+        full_tag = f"{range_tag} {pal.BORDER}|{pal.RESET} {pal.DIM}↑/↓ 选号 | Enter 设为当前 | F2 续期{pal.RESET}"
+        right_tag = full_tag if (vis_width(f"─ {title} ") + vis_width(f" {full_tag} ─") <= max(2, w - 2)) else range_tag
+    else:
+        right_tag = f"{pal.DIM}↑/↓ 选号 | Enter 设为当前 | R 同步额度 | F2 续期{pal.RESET}"
+
+    lines = [box_top(pal, title, w, right_tag=right_tag)]
+    inner = max(30, w - 4)
 
     c_name = 12
     c_tier = 6
     c_stat = 10
-    c_5h = max(18, (inner - c_name - c_tier - c_stat - 16) // 2)
-    c_wk = max(18, inner - c_name - c_tier - c_stat - c_5h - 14)
+    # 4 column separators ("│ "), exact width = 8 columns
+    rem = max(36, inner - c_name - c_tier - c_stat - 8)
+    c_5h = rem // 2
+    c_wk = rem - c_5h
 
     def _drow(a, b, c, d, e) -> str:
         return (
@@ -471,12 +573,19 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
             f"{fit_ansi(e, c_wk)}"
         )
 
-    hdr = _drow(f"{pal.DIM}  账号别名{pal.RESET}", f"{pal.DIM}等级{pal.RESET}", f"{pal.DIM}状态{pal.RESET}", f"{pal.DIM}5小时已用 (余量/复位){pal.RESET}", f"{pal.DIM}本周已用 (余量/复位){pal.RESET}")
+    hdr = _drow(
+        f"{pal.DIM}  账号别名{pal.RESET}",
+        f"{pal.DIM}等级{pal.RESET}",
+        f"{pal.DIM}状态{pal.RESET}",
+        f"{pal.DIM}5小时已用 (余量/复位){pal.RESET}",
+        f"{pal.DIM}本周已用 (余量/复位){pal.RESET}",
+    )
     sep = f"{pal.BORDER}{'─' * c_name}┼{'─' * (c_tier + 1)}┼{'─' * (c_stat + 1)}┼{'─' * (c_5h + 1)}┼{'─' * (c_wk + 1)}{pal.RESET}"
     lines.append(box_row(pal, hdr, w))
     lines.append(box_row(pal, sep, w))
 
-    for pos, acc in enumerate(accounts[: max(1, body_rows - 4)]):
+    for pos in range(start, end):
+        acc = accounts[pos]
         is_sel = pos == ui.selected_account
         bg = pal.BG_SELECT if is_sel else ""
         ptr = f"{pal.CYAN}{pal.BOLD}>{pal.RESET} " if is_sel else ("* " if acc.get("is_active") else "  ")
@@ -487,12 +596,12 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
         p5 = c5.get("usage_percentage")
         cr5 = fmt_credits(c5.get("remaining_credits"))
         r5 = fmt_reset(c5.get("reset_at"), short_5h=True)
-        txt5 = f"{progress_bar(pal, p5, 8)} {f'{int(p5):>2}%' if p5 is not None else '--%'} {pal.DIM}余{cr5 or '-'} @{r5}{pal.RESET}"
+        txt5 = _format_detail_quota(pal, p5, cr5, r5, c_5h)
 
         pw = wk.get("usage_percentage")
         crw = fmt_credits(wk.get("remaining_credits"))
         rw = fmt_reset(wk.get("reset_at"), compact=True)
-        txtw = f"{progress_bar(pal, pw, 8)} {f'{int(pw):>2}%' if pw is not None else '--%'} {pal.DIM}余{crw or '-'} @{rw}{pal.RESET}"
+        txtw = _format_detail_quota(pal, pw, crw, rw, c_wk)
 
         tier_raw = (acc.get("tier") or q.get("tier") or "-").upper()
         tier_col = pal.PURPLE if tier_raw == "ULTRA" else (pal.CYAN if tier_raw == "PRO" else pal.DIM)
@@ -506,7 +615,7 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
         lines.append(box_row(pal, row_s, w, bg=bg))
 
     # Show selected account detail card at bottom
-    while len(lines) < body_rows - 2:
+    while len(lines) < body_rows - 1:
         lines.append(box_row(pal, "", w))
     lines.append(box_row(pal, f"{pal.BORDER}{'─' * inner}{pal.RESET}", w))
     if accounts:
@@ -614,7 +723,7 @@ def _render_too_small(pal: Palette, snap: dict[str, Any], ui: UIState, cols: int
     spin = f" {pal.CYAN}{SPINNER_FRAMES[ui.tick % len(SPINNER_FRAMES)]}{pal.RESET}" if _is_routing_now(snap) else ""
     q = snap.get("active_quota") or {}
     p5 = (q.get("current_5h") or {}).get("usage_percentage")
-    used_txt = f"{int(p5)}%" if p5 is not None else "-"
+    used_txt = quantize_usage_pct(p5)[1] if p5 is not None else "-"
 
     box = [
         box_top(pal, "GPOOL | 终端尺寸过小", w),

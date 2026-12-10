@@ -6,8 +6,9 @@ import asyncio
 import os
 import shutil
 import sys
+import time
 
-from .theme import Palette
+from .theme import Palette, sanitize_glyphs
 from .views import UIState, render_frame
 
 # Windows Virtual-Key Codes (immune to VT escape sequences & RedirectStandardInput pipes)
@@ -15,6 +16,10 @@ VK_TAB = 0x09
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_PRIOR = 0x21
+VK_NEXT = 0x22
+VK_END = 0x23
+VK_HOME = 0x24
 VK_LEFT = 0x25
 VK_UP = 0x26
 VK_RIGHT = 0x27
@@ -26,6 +31,14 @@ VK_F4 = 0x73
 VK_F5 = 0x74
 VK_F6 = 0x75
 VK_F9 = 0x78
+
+RECENT_LOGS_LIMIT = 40
+_ENABLE_EXTENDED_FLAGS = 0x0080
+_CONIN_CLEAR_MASK = 0x0246  # LINE_INPUT(0x02) | ECHO_INPUT(0x04) | QUICK_EDIT(0x40) | VT_INPUT(0x200)
+_CONIN_SET_MASK = 0x0088    # WINDOW_INPUT(0x08) | EXTENDED_FLAGS(0x80)
+_CTRL_ALT_MASK = 0x000F     # RIGHT_ALT(0x01) | LEFT_ALT(0x02) | RIGHT_CTRL(0x04) | LEFT_CTRL(0x08)
+_SYNC_BEGIN = "\x1b[?2026h"
+_SYNC_END = "\x1b[?2026l"
 
 
 def _enable_windows_vt() -> bool:
@@ -48,7 +61,8 @@ def _enable_windows_vt() -> bool:
 class _Win32ConsoleReader:
     """Reads native Win32 KEY_EVENT records directly from CONIN$, completely unaffected by redirected stdin."""
 
-    def __init__(self):
+    def __init__(self, *, kernel32=None):
+        self._k32_override = kernel32
         self._k32 = None
         self._handle = None
         self._orig_mode = None
@@ -57,95 +71,118 @@ class _Win32ConsoleReader:
         self._vt_buf = ""
 
     def open(self) -> bool:
-        if os.name != "nt":
+        if os.name != "nt" and self._k32_override is None:
             return False
         try:
             import ctypes
-            from ctypes import wintypes
+            if os.name == "nt":
+                from ctypes import wintypes
+                DWORD = wintypes.DWORD
+                WORD = wintypes.WORD
+                BOOL = wintypes.BOOL
+                WCHAR = wintypes.WCHAR
+                HANDLE = wintypes.HANDLE
+                LPCWSTR = wintypes.LPCWSTR
+                LPVOID = wintypes.LPVOID
+            else:
+                DWORD = ctypes.c_uint32
+                WORD = ctypes.c_uint16
+                BOOL = ctypes.c_int
+                WCHAR = ctypes.c_wchar
+                HANDLE = ctypes.c_void_p
+                LPCWSTR = ctypes.c_wchar_p
+                LPVOID = ctypes.c_void_p
 
             class _UChar(ctypes.Union):
-                _fields_ = [("UnicodeChar", wintypes.WCHAR), ("AsciiChar", ctypes.c_char)]
+                _fields_ = [("UnicodeChar", WCHAR), ("AsciiChar", ctypes.c_char)]
 
             class _KeyEventRecord(ctypes.Structure):
                 _fields_ = [
-                    ("bKeyDown", wintypes.BOOL),
-                    ("wRepeatCount", wintypes.WORD),
-                    ("wVirtualKeyCode", wintypes.WORD),
-                    ("wVirtualScanCode", wintypes.WORD),
+                    ("bKeyDown", BOOL),
+                    ("wRepeatCount", WORD),
+                    ("wVirtualKeyCode", WORD),
+                    ("wVirtualScanCode", WORD),
                     ("uChar", _UChar),
-                    ("dwControlKeyState", wintypes.DWORD),
+                    ("dwControlKeyState", DWORD),
                 ]
 
             class _EventUnion(ctypes.Union):
                 _fields_ = [("KeyEvent", _KeyEventRecord), ("_pad", ctypes.c_byte * 16)]
 
             class _InputRecord(ctypes.Structure):
-                _fields_ = [("EventType", wintypes.WORD), ("Event", _EventUnion)]
+                _fields_ = [("EventType", WORD), ("Event", _EventUnion)]
 
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.CreateFileW.argtypes = (
-                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-            )
-            k32.CreateFileW.restype = wintypes.HANDLE
-            k32.GetConsoleMode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
-            k32.GetConsoleMode.restype = wintypes.BOOL
-            k32.SetConsoleMode.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-            k32.SetConsoleMode.restype = wintypes.BOOL
-            k32.PeekConsoleInputW.argtypes = (
-                wintypes.HANDLE, ctypes.POINTER(_InputRecord), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
-            )
-            k32.PeekConsoleInputW.restype = wintypes.BOOL
-            k32.ReadConsoleInputW.argtypes = (
-                wintypes.HANDLE, ctypes.POINTER(_InputRecord), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
-            )
-            k32.ReadConsoleInputW.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-            k32.CloseHandle.restype = wintypes.BOOL
+            k32 = self._k32_override if self._k32_override is not None else ctypes.WinDLL("kernel32", use_last_error=True)
+            if isinstance(k32, ctypes.CDLL):
+                k32.CreateFileW.argtypes = (
+                    LPCWSTR, DWORD, DWORD,
+                    LPVOID, DWORD, DWORD, HANDLE,
+                )
+                k32.CreateFileW.restype = HANDLE
+                k32.GetConsoleMode.argtypes = (HANDLE, ctypes.POINTER(DWORD))
+                k32.GetConsoleMode.restype = BOOL
+                k32.SetConsoleMode.argtypes = (HANDLE, DWORD)
+                k32.SetConsoleMode.restype = BOOL
+                k32.PeekConsoleInputW.argtypes = (
+                    HANDLE, ctypes.POINTER(_InputRecord), DWORD, ctypes.POINTER(DWORD),
+                )
+                k32.PeekConsoleInputW.restype = BOOL
+                k32.ReadConsoleInputW.argtypes = (
+                    HANDLE, ctypes.POINTER(_InputRecord), DWORD, ctypes.POINTER(DWORD),
+                )
+                k32.ReadConsoleInputW.restype = BOOL
+                k32.CloseHandle.argtypes = (HANDLE,)
+                k32.CloseHandle.restype = BOOL
 
             GENERIC_READ = 0x80000000
             GENERIC_WRITE = 0x40000000
             FILE_SHARE_RW = 0x00000003
             OPEN_EXISTING = 3
-            INVALID_HANDLE = wintypes.HANDLE(-1).value
+            INVALID_HANDLE = HANDLE(-1).value
 
             h = k32.CreateFileW("CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_RW, None, OPEN_EXISTING, 0, None)
             if not h or h == INVALID_HANDLE:
                 return False
 
-            mode = wintypes.DWORD()
+            mode = DWORD()
             if not k32.GetConsoleMode(h, ctypes.byref(mode)):
                 k32.CloseHandle(h)
                 return False
 
-            # Clear ENABLE_LINE_INPUT(0x2), ENABLE_ECHO_INPUT(0x4), ENABLE_VIRTUAL_TERMINAL_INPUT(0x200)
-            # so Windows Terminal translates arrows & F1-F12 into clean Win32 wVirtualKeyCode events.
-            new_mode = (mode.value & ~0x0206) | 0x0008  # keep WINDOW_BUFFER_SIZE_EVENT
+            # Clear LINE_INPUT(0x2), ECHO_INPUT(0x4), QUICK_EDIT(0x40), VIRTUAL_TERMINAL_INPUT(0x200),
+            # and set WINDOW_INPUT(0x8) | EXTENDED_FLAGS(0x80) so clicking the terminal cannot freeze stdout.
+            new_mode = (mode.value & ~_CONIN_CLEAR_MASK) | _CONIN_SET_MASK
             k32.SetConsoleMode(h, new_mode)
 
             self._k32 = k32
             self._handle = h
-            self._orig_mode = mode.value
+            self._orig_mode = int(mode.value)
             self._InputRecord = _InputRecord
-            self._c_uint32 = wintypes.DWORD
+            self._c_uint32 = DWORD
             return True
         except Exception:
             self.close()
             return False
 
     def close(self) -> None:
-        if self._k32 is not None and self._handle is not None:
-            try:
-                if self._orig_mode is not None:
-                    self._k32.SetConsoleMode(self._handle, self._orig_mode)
-            except Exception:
-                pass
-            try:
-                self._k32.CloseHandle(self._handle)
-            except Exception:
-                pass
+        k32 = self._k32
+        handle = self._handle
+        orig_mode = self._orig_mode
         self._handle = None
         self._orig_mode = None
+        if k32 is not None and handle is not None:
+            try:
+                if orig_mode is not None:
+                    # Win32 requires ENABLE_EXTENDED_FLAGS (0x0080) when restoring ENABLE_QUICK_EDIT_MODE (0x0040).
+                    k32.SetConsoleMode(handle, orig_mode | _ENABLE_EXTENDED_FLAGS)
+                    if (orig_mode & _ENABLE_EXTENDED_FLAGS) == 0:
+                        k32.SetConsoleMode(handle, orig_mode)
+            except Exception:
+                pass
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
 
     def poll_events(self) -> tuple[list[tuple[int, str, int]], bool]:
         """Return ([(vk, ch, ctrl_state), ...], resized_flag) without blocking."""
@@ -183,13 +220,21 @@ class DashboardTUI:
         self.pool = pool
         self.server = server
         self.exit_action: str = "quit"  # "quit" | "add_refresh"
+        self.exit_target_alias: str = ""
         self.ui = UIState()
         self.pal = Palette()
         self._stop = asyncio.Event()
         self._dirty = asyncio.Event()
+        self._pending_exit_action: str | None = None
+        self._pending_exit_until: float = 0.0
+        self._reader: _Win32ConsoleReader | None = None
+        self._last_size: tuple[int, int] = (0, 0)
+        self._last_alias: str = ""
+        self._last_frame: str | None = None
+        self._last_animating: bool = False
 
     def _title_seq(self) -> str:
-        alias = self.pool.active_alias or "main"
+        alias = sanitize_glyphs(self.pool.active_alias or "main")
         return f"\x1b]0;GPool - Gemini Web Pool [{alias}] (127.0.0.1:{self.pool.port})\x07"
 
     @staticmethod
@@ -200,6 +245,34 @@ class DashboardTUI:
             if acc.get("active_generations", 0) > 0 or acc.get("status") in ("COOL", "AUTH"):
                 return True
         return False
+
+    def render_step(self, cols: int, rows: int, *, stream=None) -> bool:
+        """Render one frame and write via DEC 2026 sync output only when content/size/title changed."""
+        cur_size = (cols, rows)
+        size_changed = cur_size != self._last_size
+        cur_alias = self.pool.active_alias or "main"
+        title_upd = self._title_seq() if cur_alias != self._last_alias else ""
+
+        snap = self.pool.snapshot(include_model_fields=False)
+        animating = self._has_active_animation(snap)
+        if animating:
+            self.ui.tick = (self.ui.tick + 1) % 100000
+
+        frame = render_frame(snap, cols, rows, ui=self.ui, pal=self.pal)
+        if not size_changed and not title_upd and frame == self._last_frame:
+            self._last_animating = animating
+            return False
+
+        prefix = "\x1b[2J\x1b[H" if size_changed else "\x1b[H"
+        payload = f"{_SYNC_BEGIN}{title_upd}{prefix}{frame}\x1b[J{_SYNC_END}"
+        target = sys.stdout if stream is None else stream
+        target.write(payload)
+        target.flush()
+        self._last_size = cur_size
+        self._last_alias = cur_alias
+        self._last_frame = frame
+        self._last_animating = animating
+        return True
 
     async def run(self) -> None:
         if not sys.stdout.isatty():
@@ -213,34 +286,22 @@ class DashboardTUI:
 
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H" + self._title_seq())
         sys.stdout.flush()
-        last_size = (0, 0)
-        last_alias = ""
-        input_task = asyncio.create_task(self._input_and_resize_loop())
+        self._last_size = (0, 0)
+        self._last_alias = ""
+        self._last_frame = None
+        self._last_animating = False
+        self._reader = _Win32ConsoleReader()
+        input_task = asyncio.create_task(self._input_and_resize_loop(self._reader))
         try:
             while not self._stop.is_set() and not self.server.should_exit:
                 size = shutil.get_terminal_size((124, 34))
-                cur_size = (size.columns, size.lines)
-                prefix = "\x1b[2J\x1b[H" if cur_size != last_size else "\x1b[H"
-                last_size = cur_size
-
-                cur_alias = self.pool.active_alias or "main"
-                title_upd = self._title_seq() if cur_alias != last_alias else ""
-                last_alias = cur_alias
-
-                snap = self.pool.snapshot()
-                animating = self._has_active_animation(snap)
-                if animating:
-                    self.ui.tick = (self.ui.tick + 1) % 100000
-
-                frame = render_frame(snap, size.columns, size.lines, ui=self.ui, pal=self.pal)
-                sys.stdout.write(title_upd + prefix + frame + "\x1b[J")
-                sys.stdout.flush()
+                self.render_step(size.columns, size.lines)
 
                 self._dirty.clear()
                 dirty_wait = asyncio.create_task(self._dirty.wait())
                 stop_wait = asyncio.create_task(self._stop.wait())
                 # Fast 120ms tick ONLY while routing/cooling/activating; calm 500ms tick when idle!
-                interval = 0.12 if animating else 0.50
+                interval = 0.12 if self._last_animating else 0.50
                 try:
                     await asyncio.wait({dirty_wait, stop_wait}, timeout=interval, return_when=asyncio.FIRST_COMPLETED)
                 finally:
@@ -252,83 +313,160 @@ class DashboardTUI:
                 await input_task
             except BaseException:
                 pass
+            if self._reader is not None:
+                self._reader.close()
+                self._reader = None
             sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
 
     def stop(self) -> None:
         self._stop.set()
 
+    def _clear_pending_exit(self) -> bool:
+        had = self._pending_exit_action is not None
+        self._pending_exit_action = None
+        self._pending_exit_until = 0.0
+        return had
+
+    def _request_exit(self, action: str) -> None:
+        in_flight_n = len(getattr(self.pool, "in_flight", None) or {})
+        if in_flight_n > 0:
+            now = time.monotonic()
+            if self._pending_exit_action == action and now <= self._pending_exit_until:
+                self._clear_pending_exit()
+            else:
+                self._pending_exit_action = action
+                self._pending_exit_until = now + 3.0
+                if action == "add_refresh":
+                    self.pool.last_notice = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 F2/A 确认中断并续期 (按 ESC 取消)"
+                else:
+                    self.pool.last_notice = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 Q 确认退出 (按 ESC 取消)"
+                self._dirty.set()
+                return
+        else:
+            self._clear_pending_exit()
+        if action == "add_refresh":
+            self._trigger_add_refresh()
+        else:
+            self._trigger_quit()
+
     def _trigger_add_refresh(self) -> None:
+        self._clear_pending_exit()
         self.exit_action = "add_refresh"
+        if 0 <= self.ui.selected_account < len(self.pool.slots):
+            self.exit_target_alias = self.pool.slots[self.ui.selected_account].alias
+        else:
+            self.exit_target_alias = ""
         self.server.should_exit = True
         self._stop.set()
 
     def _trigger_quit(self) -> None:
+        self._clear_pending_exit()
         self.exit_action = "quit"
+        self.exit_target_alias = ""
         self.server.should_exit = True
         self._stop.set()
+
+    def _switch_tab(self, tab: int, notice: str | None = None) -> None:
+        self._clear_pending_exit()
+        self.ui.active_tab = max(1, min(4, tab))
+        if self.ui.active_tab == 3:
+            self.ui.log_scroll = 0
+        if notice is not None:
+            self.pool.last_notice = notice
+        self._dirty.set()
+
+    def _max_log_scroll(self) -> int:
+        n = min(len(self.pool.event_log), RECENT_LOGS_LIMIT)
+        return max(0, n - 1)
 
     def handle_vk(self, vk: int, ch: str = "", ctrl_state: int = 0) -> None:
         """Handle native Win32 Virtual-Key event cleanly (zero VT escape ambiguity)."""
         ctrl_pressed = bool(ctrl_state & 0x000C)  # LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED
-        if ctrl_pressed and (vk == 0x43 or ch == "\x03"):
+        alt_pressed = bool(ctrl_state & 0x0003)   # LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED
+        if ctrl_pressed and not alt_pressed and (vk == 0x43 or ch == "\x03"):
             self._trigger_quit()
+            return
+        if ctrl_state & _CTRL_ALT_MASK:
+            return
+
+        if vk == VK_ESCAPE:
+            was_pending = self._pending_exit_action is not None
+            still_valid = was_pending and time.monotonic() <= self._pending_exit_until
+            self._clear_pending_exit()
+            if still_valid:
+                self.pool.last_notice = "已取消退出操作"
+                self._dirty.set()
+                return
+            if self.ui.active_tab != 1:
+                self._switch_tab(1)
+            return
+
+        if vk == VK_F2:
+            self._request_exit("add_refresh")
             return
 
         if vk == VK_UP:
+            self._clear_pending_exit()
             self._move_cursor(-1)
             self._dirty.set()
             return
         if vk == VK_DOWN:
+            self._clear_pending_exit()
             self._move_cursor(1)
             self._dirty.set()
             return
+        if vk in (VK_PRIOR, VK_NEXT, VK_HOME, VK_END):
+            self._clear_pending_exit()
+            if self.ui.active_tab == 3:
+                max_scroll = self._max_log_scroll()
+                page = max(1, getattr(self.ui, "last_log_page_size", 10))
+                if vk == VK_PRIOR:
+                    self.ui.log_scroll = max(0, self.ui.log_scroll - page)
+                elif vk == VK_NEXT:
+                    self.ui.log_scroll = min(max_scroll, self.ui.log_scroll + page)
+                elif vk == VK_HOME:
+                    self.ui.log_scroll = 0
+                else:
+                    self.ui.log_scroll = max_scroll
+                self._dirty.set()
+            return
         if vk == VK_LEFT:
-            self.ui.active_tab = ((self.ui.active_tab - 2) % 4) + 1
-            self._dirty.set()
+            self._switch_tab(((self.ui.active_tab - 2) % 4) + 1)
             return
         if vk == VK_RIGHT or vk == VK_TAB:
-            self.ui.active_tab = (self.ui.active_tab % 4) + 1
-            if self.ui.active_tab == 3:
-                self.ui.log_scroll = 0
+            self._switch_tab((self.ui.active_tab % 4) + 1)
+            return
+        if vk == VK_RETURN:
+            self._activate_selected(from_space=False)
             self._dirty.set()
             return
-        if vk in (VK_RETURN, VK_SPACE):
-            self._activate_selected()
-            self._dirty.set()
-            return
-        if vk == VK_ESCAPE:
-            self.ui.active_tab = 1 if self.ui.active_tab != 1 else 4
+        if vk == VK_SPACE:
+            self._clear_pending_exit()
+            self._activate_selected(from_space=True)
             self._dirty.set()
             return
         if vk == VK_F1:
-            self.ui.active_tab = 4
-            self.pool.last_notice = "已打开设置与快捷键帮助 (按 1 或 ESC 返回总览)"
-            self._dirty.set()
-            return
-        if vk == VK_F2:
-            self._trigger_add_refresh()
+            self._switch_tab(4, "已打开设置与快捷键帮助 (按 1 或 ESC 返回总览)")
             return
         if vk == VK_F3:
-            self.ui.active_tab = 2
-            self.pool.last_notice = "已切换到账号池详情页"
-            self._dirty.set()
+            self._switch_tab(2, "已切换到账号池详情页")
             return
         if vk == VK_F4:
-            self.ui.active_tab = 3
-            self.ui.log_scroll = 0
-            self.pool.last_notice = "已切换到完整请求日志页"
-            self._dirty.set()
+            self._switch_tab(3, "已切换到完整请求日志页")
             return
         if vk == VK_F5:
+            self._clear_pending_exit()
             self.pool.toggle_load_balance()
             self._dirty.set()
             return
         if vk == VK_F6:
+            self._clear_pending_exit()
             self.pool.toggle_auto_failover()
             self._dirty.set()
             return
         if vk == VK_F9:
+            self._clear_pending_exit()
             self._schedule_quota_refresh()
             self._dirty.set()
             return
@@ -343,22 +481,23 @@ class DashboardTUI:
                 ";": VK_F1, "<": VK_F2, "=": VK_F3, ">": VK_F4,
                 "?": VK_F5, "@": VK_F6, "C": VK_F9,
                 "H": VK_UP, "P": VK_DOWN, "K": VK_LEFT, "M": VK_RIGHT,
+                "I": VK_PRIOR, "Q": VK_NEXT, "G": VK_HOME, "O": VK_END,
             }
             if ext in ext_to_vk:
                 self.handle_vk(ext_to_vk[ext])
             return
 
-        if ch in ("q", "Q", "\x03"):
+        if ch == "\x03":
             self._trigger_quit()
             return
+        if ch in ("q", "Q"):
+            self._request_exit("quit")
+            return
         if ch in ("a", "A"):
-            self._trigger_add_refresh()
+            self._request_exit("add_refresh")
             return
         if ch in ("1", "2", "3", "4"):
-            self.ui.active_tab = int(ch)
-            if self.ui.active_tab == 3:
-                self.ui.log_scroll = 0
-            self._dirty.set()
+            self._switch_tab(int(ch))
             return
         if ch == "\t":
             self.handle_vk(VK_TAB)
@@ -372,22 +511,29 @@ class DashboardTUI:
         if ch in ("j", "J"):
             self.handle_vk(VK_DOWN)
             return
-        if ch in ("\r", "\n", " "):
+        if ch in ("\r", "\n"):
             self.handle_vk(VK_RETURN)
             return
+        if ch == " ":
+            self.handle_vk(VK_SPACE)
+            return
         if ch in ("r", "R"):
+            self._clear_pending_exit()
             self._schedule_quota_refresh()
             self._dirty.set()
             return
         if ch in ("l", "L"):
+            self._clear_pending_exit()
             self.pool.toggle_load_balance()
             self._dirty.set()
             return
         if ch in ("f", "F"):
+            self._clear_pending_exit()
             self.pool.toggle_auto_failover()
             self._dirty.set()
             return
         if ch in ("c", "C"):
+            self._clear_pending_exit()
             self.pool.clear_logs()
             self.ui.log_scroll = 0
             self._dirty.set()
@@ -408,13 +554,13 @@ class DashboardTUI:
                 alias = self.pool.slots[self.ui.selected_account].alias
                 self.pool.last_notice = f"已选中账号 [{alias}] (按 Enter 设为当前活跃账号, 按 F2/A 续期)"
         elif self.ui.active_tab == 3:
-            n = len(self.pool.event_log)
-            self.ui.log_scroll = max(0, min(max(0, n - 1), self.ui.log_scroll + delta))
+            self.ui.log_scroll = max(0, min(self._max_log_scroll(), self.ui.log_scroll + delta))
         elif self.ui.active_tab == 4:
             self.ui.selected_setting = (self.ui.selected_setting + delta) % 4
 
-    def _activate_selected(self) -> None:
+    def _activate_selected(self, *, from_space: bool = False) -> None:
         if self.ui.active_tab in (1, 2):
+            self._clear_pending_exit()
             if 0 <= self.ui.selected_account < len(self.pool.slots):
                 alias = self.pool.slots[self.ui.selected_account].alias
                 try:
@@ -424,13 +570,20 @@ class DashboardTUI:
         elif self.ui.active_tab == 4:
             idx = self.ui.selected_setting
             if idx == 0:
+                self._clear_pending_exit()
                 self.pool.toggle_load_balance()
             elif idx == 1:
+                self._clear_pending_exit()
                 self.pool.toggle_auto_failover()
             elif idx == 2:
+                self._clear_pending_exit()
                 self._schedule_quota_refresh()
             elif idx == 3:
-                self._trigger_add_refresh()
+                if from_space:
+                    self._clear_pending_exit()
+                    self.pool.last_notice = "添加或续期账号请按 Enter 确认 (Space 仅用于切换开关)"
+                    return
+                self._request_exit("add_refresh")
 
     def _dispatch_vt_seq(self, seq: str) -> bool:
         """Fallback parser if a terminal emits ANSI VT escape sequences instead of Win32 VK codes."""
@@ -439,6 +592,9 @@ class DashboardTUI:
             "\x1b[B": VK_DOWN, "\x1bOB": VK_DOWN,
             "\x1b[C": VK_RIGHT, "\x1bOC": VK_RIGHT,
             "\x1b[D": VK_LEFT, "\x1bOD": VK_LEFT,
+            "\x1b[5~": VK_PRIOR, "\x1b[6~": VK_NEXT,
+            "\x1b[H": VK_HOME, "\x1b[1~": VK_HOME,
+            "\x1b[F": VK_END, "\x1b[4~": VK_END,
             "\x1bOP": VK_F1, "\x1b[11~": VK_F1,
             "\x1bOQ": VK_F2, "\x1b[12~": VK_F2,
             "\x1bOR": VK_F3, "\x1b[13~": VK_F3,
@@ -452,9 +608,9 @@ class DashboardTUI:
             return True
         return False
 
-    async def _input_and_resize_loop(self) -> None:
+    async def _input_and_resize_loop(self, reader: _Win32ConsoleReader | None = None) -> None:
         last_sz = shutil.get_terminal_size((124, 34))
-        reader = _Win32ConsoleReader()
+        reader = reader if reader is not None else _Win32ConsoleReader()
         use_win32 = reader.open()
         msvcrt_mod = None
         if not use_win32 and os.name == "nt":

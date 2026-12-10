@@ -18,10 +18,16 @@ $PoolRoot     = $PSScriptRoot
 $PythonExe    = Join-Path $PoolRoot ".venv\Scripts\python.exe"
 $LegacyChrome = Join-Path $PoolRoot "chrome-profile"
 $ProfilesDir  = Join-Path $PoolRoot "profiles"
-$SessionsDir  = Join-Path $PoolRoot ".sessions"
-$TokenFile    = Join-Path $SessionsDir ".token.sec"
-$EscChar      = [char]27
-$TokenPattern = '^[0-9a-f]{64}$'
+$SessionsDir     = Join-Path $PoolRoot ".sessions"
+$TokenFile       = Join-Path $SessionsDir ".token.sec"
+$RenewTargetFile = Join-Path $SessionsDir ".renew_target"
+$EscChar         = [char]27
+$TokenPattern    = '^[0-9a-f]{64}$'
+$ReservedDeviceNames = @(
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+)
 
 function Set-GPoolTitle([string] $Sub = "Gemini Web Pool (127.0.0.1:$Port)") {
     $full = "GPool - $Sub"
@@ -195,6 +201,7 @@ function Get-CleanAlias([string] $Raw) {
     $a = if ($null -ne $Raw) { $Raw.Trim() } else { "" }
     if (-not $a) { return "" }
     if ($a -notmatch '^[A-Za-z0-9_-]{1,20}$') { return "" }
+    if ($ReservedDeviceNames -contains $a.ToUpperInvariant()) { return "" }
     return $a
 }
 
@@ -398,26 +405,50 @@ while ($true) {
     Set-GPoolTitle "连接中 [$activeAlias] (127.0.0.1:$Port)"
     Show-GPoolBanner "正在激活槽位: $activeAlias (共 $($accounts.Count) 个)"
     Write-Host "[启动中] 正在以 [$activeAlias] 激活 Gemini Web Pool（备用号按需惰性激活）..." -ForegroundColor Cyan
+    Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
     $code = Start-PoolGateway -AccountsList $accounts -ActiveAlias $activeAlias
 
     if ($code -eq 0) {
+        Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
         Set-GPoolTitle "已停止"
         Write-Host "[已退出] Gemini Web Pool 已安全停止。" -ForegroundColor DarkGray
         return
     } elseif ($code -eq 20) {
+        $defaultRenew = $activeAlias
+        try {
+            if (Test-Path -LiteralPath $RenewTargetFile -PathType Leaf) {
+                $rtInfo = Get-Item -LiteralPath $RenewTargetFile -Force -ErrorAction Stop
+                $isReparse = [bool]($rtInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+                if ((-not $isReparse) -and ($rtInfo.Length -gt 0) -and ($rtInfo.Length -le 64)) {
+                    $rawTarget = Get-Content -LiteralPath $RenewTargetFile -Raw -Encoding Ascii -ErrorAction Stop
+                    if ($null -ne $rawTarget -and $rawTarget.Length -le 64) {
+                        $firstLine = ($rawTarget -split "`r?`n", 2)[0]
+                        $renewTarget = Get-CleanAlias $firstLine
+                        if ($renewTarget -and ($aliases -contains $renewTarget)) {
+                            $defaultRenew = $renewTarget
+                        }
+                    }
+                }
+            }
+        } catch {
+            $defaultRenew = $activeAlias
+        } finally {
+            Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
+        }
+
         try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch {}
         Set-GPoolTitle "账号添加与续期 (127.0.0.1:$Port)"
         $numbered = for ($i = 0; $i -lt $aliases.Count; $i++) { "[$($i + 1)] $($aliases[$i])" }
         Show-GPoolBanner "账号添加与续期 | 槽位: $($aliases -join ', ')"
         Write-Host "[账号添加与续期] 当前已保存槽位: $($numbered -join '  ')" -ForegroundColor Cyan
-        $inputAlias = Read-Host "输入序号或别名续期（直接回车续期 [$activeAlias]，输入新名称如 alt2 新增，输入 q 返回看板）"
+        $inputAlias = Read-Host "输入序号或别名续期（直接回车续期 [$defaultRenew]，输入新名称如 alt2 新增，输入 q 返回看板）"
         $trimmed = if ($null -ne $inputAlias) { $inputAlias.Trim() } else { "" }
         if ($trimmed -eq "q" -or $trimmed -eq "Q") {
             continue
         }
         $target = ""
         if (-not $trimmed) {
-            $target = $activeAlias
+            $target = $defaultRenew
         } elseif ($trimmed -match '^\d+$') {
             $pick = [int]$trimmed
             if ($pick -ge 1 -and $pick -le $aliases.Count) {
@@ -436,6 +467,7 @@ while ($true) {
         }
         continue
     } elseif ($code -eq 10) {
+        Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
         $badFile = Get-SessionFilePath -Alias $activeAlias
         Remove-Item -LiteralPath $badFile -Force -ErrorAction SilentlyContinue
         Write-Host "`n[提示] 槽位 [$activeAlias] 的会话已过期或处于未登录态（已清理旧缓存），正在打开隔离浏览器刷新..." -ForegroundColor Yellow
@@ -444,6 +476,7 @@ while ($true) {
         }
         continue
     } else {
+        Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
         Write-Host "[退出] 网关异常退出（ExitCode=$code）。" -ForegroundColor Red
         return
     }
