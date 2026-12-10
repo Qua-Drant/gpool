@@ -1,0 +1,33 @@
+# Virtual environments
+.venv/
+venv/
+
+# Runtime credentials, sessions, and isolated Chrome profiles (NEVER commit)
+.sessions/
+profiles/
+chrome-profile/
+backups/
+*.sec
+*.bak
+.env
+.env.*
+
+# Local-only sanitize blocklist (private identifier digests, local proxy ports)
+.sanitize-blocklist
+
+# Python & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

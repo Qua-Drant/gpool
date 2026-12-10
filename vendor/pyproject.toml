@@ -1,0 +1,20 @@
+[project]
+name = "gemini-webapi"
+version = "0.0.post1+gpool"
+description = "Hardened vendored fork of HanaokaYuzu/Gemini-API for gpool"
+requires-python = ">=3.11"
+license = "AGPL-3.0-or-later"
+authors = [{ name = "UZQueen" }]
+dependencies = [
+    "curl-cffi>=0.10,<1.0",
+    "loguru>=0.7,<1.0",
+    "orjson>=3.10,<4.0",
+    "pydantic>=2.7,<3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["gemini_webapi"]

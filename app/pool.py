@@ -1,0 +1,614 @@
+"""Multi-account pool manager with lazy activation, hot-switching, auto-failover, and live metrics."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import time
+from typing import Any
+
+from .errors import MISSING, UpstreamError, detached
+from .gemini_service import GeminiService, SessionState
+
+FAILOVER_ELIGIBLE_CODES = frozenset({
+    "rate_limited",
+    "usage_limit",
+    "session_expired",
+    "server_verification_required",
+    "session_circuit_open",
+})
+
+
+@dataclass
+class AccountSlot:
+    alias: str
+    psid: str
+    psidts: str
+    jar: dict[str, str]
+    service: GeminiService
+    auth_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_error: str = ""
+
+    def status_badge(self) -> str:
+        if self.service.state is SessionState.AUTHENTICATING:
+            return "AUTH"
+        if self.service.state is SessionState.ACTIVE:
+            if self.service.cooldown_remaining_s() > 0:
+                return "COOL"
+            return "ACTIVE"
+        if self.service.state is SessionState.AWAITING_OPERATOR:
+            return "IDLE"
+        if self.service.state is SessionState.TRIPPED:
+            return "EXPIRED"
+        return "CLOSED"
+
+
+class AccountPool:
+    """Drop-in facade compatible with GeminiService while managing multiple isolated Google accounts."""
+
+    def __init__(
+        self,
+        *,
+        fixture_port: int | None = None,
+        auto_failover: bool = True,
+        load_balance: bool = True,
+        port: int = 48963,
+    ):
+        self.fixture_port = fixture_port
+        self.auto_failover = auto_failover
+        self.load_balance = load_balance
+        self.port = port
+        self.slots: list[AccountSlot] = []
+        self._by_alias: dict[str, AccountSlot] = {}
+        self.active_alias: str = ""
+        self._switch_lock = asyncio.Lock()
+
+        # Live runtime telemetry (strictly in-memory ring buffers, zero disk writes, zero secrets)
+        self.started_at = time.monotonic()
+        self.total_requests = 0
+        self.failed_requests = 0
+        self.local_title_count = 0
+        self.failover_count = 0
+        self.traffic_timestamps: deque[float] = deque(maxlen=600)
+        self.global_latencies: deque[float] = deque(maxlen=120)
+        self.token_events: deque[tuple[float, int]] = deque(maxlen=240)
+        self.model_counts: dict[str, int] = {}
+        self.in_flight: dict[str, dict[str, Any]] = {}
+        self.event_log: deque[dict[str, Any]] = deque(maxlen=60)
+        self.last_notice = "就绪"
+
+    def add_slot(self, alias: str, psid: str, psidts: str, jar: dict[str, str]) -> AccountSlot:
+        clean_alias = (alias or "main").strip()[:24] or "main"
+        svc = GeminiService(self.fixture_port, alias=clean_alias)
+        slot = AccountSlot(alias=clean_alias, psid=psid, psidts=psidts, jar=dict(jar or {}), service=svc)
+        if clean_alias in self._by_alias:
+            old = self._by_alias[clean_alias]
+            idx = self.slots.index(old)
+            self.slots[idx] = slot
+        else:
+            self.slots.append(slot)
+        self._by_alias[clean_alias] = slot
+        if not self.active_alias:
+            self.active_alias = clean_alias
+        return slot
+
+    def get_slot(self, alias: str | None = None) -> AccountSlot | None:
+        key = alias or self.active_alias
+        if key and key in self._by_alias:
+            return self._by_alias[key]
+        return self.slots[0] if self.slots else None
+
+    @property
+    def active_slot(self) -> AccountSlot | None:
+        return self.get_slot(self.active_alias)
+
+    @property
+    def active_service(self) -> GeminiService | None:
+        slot = self.active_slot
+        return slot.service if slot is not None else None
+
+    @property
+    def client(self):
+        svc = self.active_service
+        return svc.client if svc is not None else None
+
+    async def ensure_active(self, alias: str) -> str:
+        slot = self.get_slot(alias)
+        if slot is None:
+            return "session_missing"
+        if slot.service.state is SessionState.ACTIVE:
+            return "active"
+        async with slot.auth_lock:
+            if slot.service.state is SessionState.ACTIVE:
+                return "active"
+            if not slot.psid:
+                slot.last_error = "missing_psid"
+                return "missing_psid"
+            self.last_notice = f"正在激活账号 {slot.alias}..."
+            status = await slot.service.authorize(slot.psid, slot.psidts, extra_cookies=slot.jar)
+            if status == "active":
+                slot.last_error = ""
+                if self.fixture_port is None:
+                    asyncio.create_task(slot.service.refresh_quota(force=True))
+                return "active"
+            slot.last_error = status
+            return status
+
+    async def activate_initial(self, preferred: str = "") -> str:
+        if preferred and preferred in self._by_alias:
+            self.active_alias = preferred
+        elif self.slots:
+            self.active_alias = self.slots[0].alias
+        if not self.active_alias:
+            return "missing_psid"
+        status = await self.ensure_active(self.active_alias)
+        if status == "active":
+            self.last_notice = f"活跃账号: {self.active_alias} · 监听 127.0.0.1:{self.port}"
+            return "active"
+        # If preferred slot failed and auto_failover is enabled, try standby slots before giving up.
+        if self.auto_failover and len(self.slots) > 1:
+            for slot in self.slots:
+                if slot.alias == self.active_alias:
+                    continue
+                alt_status = await self.ensure_active(slot.alias)
+                if alt_status == "active":
+                    prev = self.active_alias
+                    self.active_alias = slot.alias
+                    self.failover_count += 1
+                    self.append_log(
+                        method="SYS",
+                        path="/pool/boot",
+                        account=slot.alias,
+                        model="-",
+                        status_code=200,
+                        status_text="failover",
+                        latency_s=0.0,
+                        note=f"启动时 {prev} 失效({status}) -> 自动切至 {slot.alias}",
+                    )
+                    self.last_notice = f"{prev} 失效，已自动切至 {slot.alias}"
+                    return "active"
+        return status
+
+    async def switch_to(self, alias: str) -> tuple[bool, str]:
+        target = self.get_slot(alias)
+        if target is None:
+            self.last_notice = f"未找到账号槽位: {alias}"
+            return False, "not_found"
+        async with self._switch_lock:
+            if target.alias == self.active_alias and target.service.state is SessionState.ACTIVE:
+                target.service.cooldown_until = 0.0
+                target.service.cooldown_reason = ""
+                self.last_notice = f"当前已是活跃账号: {target.alias}"
+                return True, "active"
+            status = await self.ensure_active(target.alias)
+            if status == "active":
+                prev = self.active_alias
+                target.service.cooldown_until = 0.0
+                target.service.cooldown_reason = ""
+                self.active_alias = target.alias
+                self.append_log(
+                    method="SYS",
+                    path="/pool/switch",
+                    account=target.alias,
+                    model="-",
+                    status_code=200,
+                    status_text="switched",
+                    latency_s=0.0,
+                    note=f"手动热切号: {prev} -> {target.alias}",
+                )
+                self.last_notice = f"已热切换至账号 {target.alias}（零停机）"
+                return True, "active"
+            self.append_log(
+                method="SYS",
+                path="/pool/switch",
+                account=target.alias,
+                model="-",
+                status_code=403,
+                status_text=status,
+                latency_s=0.0,
+                note=f"切换 {target.alias} 失败({status})，保持 {self.active_alias}",
+            )
+            self.last_notice = f"账号 {target.alias} 激活失败({status})，已保留 {self.active_alias}"
+            return False, status
+
+    async def switch_by_index(self, one_based_index: int) -> tuple[bool, str]:
+        if 1 <= one_based_index <= len(self.slots):
+            return await self.switch_to(self.slots[one_based_index - 1].alias)
+        self.last_notice = f"槽位 {one_based_index} 不存在（当前共 {len(self.slots)} 个账号）"
+        return False, "out_of_range"
+
+    def toggle_auto_failover(self) -> bool:
+        self.auto_failover = not self.auto_failover
+        state_str = "已开启" if self.auto_failover else "已关闭"
+        self.last_notice = f"遇限自动切号 {state_str}"
+        return self.auto_failover
+
+    def toggle_load_balance(self) -> bool:
+        self.load_balance = not self.load_balance
+        state_str = "多号轮流" if self.load_balance else "单号固定"
+        self.last_notice = f"账号调度模式已切为: {state_str}"
+        return self.load_balance
+
+    async def select_account_for_request(self, sticky_alias: str | None = None) -> str:
+        """Select optimal account: multi-turn sticky owner first, then LRU staggered load-balancing across healthy slots."""
+        if sticky_alias:
+            sticky = self.get_slot(sticky_alias)
+            if (
+                sticky is not None
+                and sticky.service.state is SessionState.ACTIVE
+                and sticky.service.cooldown_remaining_s() == 0
+            ):
+                return sticky.alias
+
+        if not self.load_balance or len(self.slots) <= 1:
+            cur = self.active_slot
+            if cur is not None and cur.service.state is SessionState.ACTIVE and cur.service.cooldown_remaining_s() == 0:
+                return cur.alias
+            return self.active_alias
+
+        now = time.monotonic()
+        healthy_active = [
+            s
+            for s in self.slots
+            if s.service.state is SessionState.ACTIVE and s.service.cooldown_remaining_s() == 0
+        ]
+        # If every active slot is busy or was used within Google's ~10s anti-burst window, lazily wake one IDLE standby.
+        needs_stagger = (not healthy_active) or all(
+            s.service.active_generations > 0 or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
+            for s in healthy_active
+        )
+        if needs_stagger:
+            idle_cand = next(
+                (s for s in self.slots if s.service.state is SessionState.AWAITING_OPERATOR and s.psid),
+                None,
+            )
+            if idle_cand is not None:
+                st = await self.ensure_active(idle_cand.alias)
+                if st == "active":
+                    healthy_active.append(idle_cand)
+                    self.append_log(
+                        method="SYS",
+                        path="/pool/balance",
+                        account=idle_cand.alias,
+                        model="-",
+                        status_code=200,
+                        status_text="warmed",
+                        latency_s=0.0,
+                        note=f"多号轮流已自动激活备用号 {idle_cand.alias}",
+                    )
+
+        if not healthy_active:
+            return self.active_alias
+
+        chosen = min(
+            healthy_active,
+            key=lambda s: (s.service.active_generations, s.service.last_used_at),
+        )
+        self.active_alias = chosen.alias
+        return chosen.alias
+
+    async def refresh_active_quota(self, *, force: bool = True) -> dict[str, Any]:
+        svc = self.active_service
+        if svc is None:
+            return {}
+        if force:
+            self.last_notice = f"正在刷新 {svc.alias} 的网页端实时额度..."
+        res = await svc.refresh_quota(force=force)
+        if force:
+            c5 = res.get("current_5h") or {}
+            wk = res.get("weekly") or {}
+            p5 = f"{c5['usage_percentage']}%" if c5.get("usage_percentage") is not None else "-"
+            pw = f"{wk['usage_percentage']}%" if wk.get("usage_percentage") is not None else "-"
+            self.last_notice = f"{svc.alias} 额度已同步 (5h: {p5} · 周: {pw})"
+        return res
+
+    async def try_failover(self, failed_alias: str, error_code: str) -> str | None:
+        """Mark failed slot cooling/expired and lazily activate the next healthy account if Auto-Failover is ON."""
+        failed = self.get_slot(failed_alias)
+        if failed is not None:
+            now = time.monotonic()
+            if error_code == "rate_limited":
+                failed.service.cooldown_until = now + 45.0
+                failed.service.cooldown_reason = "429 限流"
+            elif error_code == "usage_limit":
+                failed.service.cooldown_until = now + 300.0
+                failed.service.cooldown_reason = "额度耗尽"
+            else:
+                failed.last_error = error_code
+
+        if not self.auto_failover or len(self.slots) <= 1:
+            return None
+
+        async with self._switch_lock:
+            # Another concurrent request may have already switched away from failed_alias.
+            if self.active_alias != failed_alias:
+                cur = self.active_slot
+                if cur is not None and cur.service.state is SessionState.ACTIVE and cur.service.cooldown_remaining_s() == 0:
+                    return cur.alias
+
+            start_idx = 0
+            for ix, s in enumerate(self.slots):
+                if s.alias == failed_alias:
+                    start_idx = ix
+                    break
+
+            ordered = [self.slots[(start_idx + offset) % len(self.slots)] for offset in range(1, len(self.slots))]
+            for cand in ordered:
+                if cand.service.state is SessionState.TRIPPED or cand.service.state is SessionState.CLOSED:
+                    continue
+                if cand.service.cooldown_remaining_s() > 0:
+                    continue
+                status = await self.ensure_active(cand.alias)
+                if status == "active":
+                    self.active_alias = cand.alias
+                    self.failover_count += 1
+                    self.append_log(
+                        method="FAIL",
+                        path="/v1/chat/completions",
+                        account=failed_alias,
+                        model="-",
+                        status_code=429 if error_code in ("rate_limited", "usage_limit") else 403,
+                        status_text=error_code.upper(),
+                        latency_s=0.0,
+                        note=f"自动切换 -> {cand.alias} 重试中",
+                    )
+                    self.last_notice = f"{failed_alias} ({error_code}) -> 已自动切换至 {cand.alias}"
+                    return cand.alias
+        return None
+
+    # ---- GeminiService-compatible delegation methods ----
+    def check(self) -> None:
+        svc = self.active_service
+        if svc is None:
+            raise detached(MISSING)
+        svc.check()
+
+    @asynccontextmanager
+    async def operation(self, *, generate: bool = False, published=None, alias: str | None = None):
+        slot = self.get_slot(alias)
+        if slot is None:
+            raise detached(MISSING)
+        async with slot.service.operation(generate=generate, published=published) as ctx:
+            yield ctx
+
+    def guard_output(self, text: str) -> None:
+        for slot in self.slots:
+            slot.service.guard_output(text)
+
+    async def close(self) -> None:
+        for slot in self.slots:
+            await slot.service.close()
+
+    # ---- Telemetry helpers ----
+    def begin_request(self, req_id: str, model: str, account: str | None = None) -> str:
+        acc = account or self.active_alias or "main"
+        now = time.monotonic()
+        self.traffic_timestamps.append(now)
+        self.in_flight[req_id] = {
+            "time": time.strftime("%H:%M:%S"),
+            "account": acc,
+            "model": model,
+            "started_at": now,
+        }
+        return acc
+
+    def finish_request(
+        self,
+        req_id: str,
+        *,
+        method: str = "POST",
+        path: str = "/v1/chat/completions",
+        account: str,
+        model: str,
+        status_code: int,
+        status_text: str,
+        ttft_s: float | None,
+        total_s: float | None,
+        note: str = "",
+        is_local_title: bool = False,
+        tokens_est: int = 0,
+    ) -> None:
+        self.in_flight.pop(req_id, None)
+        self.total_requests += 1
+        ok = 200 <= status_code < 400
+        if not ok:
+            self.failed_requests += 1
+        if is_local_title:
+            self.local_title_count += 1
+        else:
+            if total_s is not None and total_s >= 0:
+                self.global_latencies.append(total_s)
+            if tokens_est > 0:
+                self.token_events.append((time.monotonic(), tokens_est))
+            if model and model != "-":
+                m_low = model.lower()
+                if "hydrogen" in m_low:
+                    m_bucket = "Hydrogen"
+                elif "neon" in m_low:
+                    m_bucket = "Neon"
+                elif "carbon" in m_low:
+                    m_bucket = "Carbon"
+                else:
+                    m_bucket = model.split("-")[-1].capitalize()
+                self.model_counts[m_bucket] = self.model_counts.get(m_bucket, 0) + 1
+        slot = self.get_slot(account)
+        if slot is not None and not is_local_title:
+            slot.service.record_outcome(total_s, ok)
+            if ok and self.fixture_port is None and slot.service.state is SessionState.ACTIVE:
+                slot.service.schedule_idle_quota_refresh(delay_s=5.0)
+        self.append_log(
+            method=method,
+            path=path,
+            account=account,
+            model=model,
+            status_code=status_code,
+            status_text=status_text,
+            ttft_s=ttft_s,
+            latency_s=total_s,
+            note=note,
+            tokens_est=tokens_est,
+        )
+
+    def append_log(
+        self,
+        *,
+        method: str,
+        path: str,
+        account: str,
+        model: str,
+        status_code: int,
+        status_text: str,
+        latency_s: float | None = None,
+        ttft_s: float | None = None,
+        note: str = "",
+        tokens_est: int = 0,
+    ) -> None:
+        self.event_log.append({
+            "time": time.strftime("%H:%M:%S"),
+            "method": method,
+            "path": path,
+            "account": account,
+            "model": model,
+            "status_code": status_code,
+            "status": status_text,
+            "ttft_s": ttft_s,
+            "total_s": latency_s,
+            "note": note,
+            "tokens_est": tokens_est,
+        })
+
+    def clear_logs(self) -> None:
+        self.event_log.clear()
+        self.last_notice = "已清空界面请求日志"
+
+    def sparkline_buckets(self, buckets: int = 20, window_s: float = 60.0) -> list[int]:
+        now = time.monotonic()
+        cutoff = now - window_s
+        step = window_s / buckets
+        counts = [0] * buckets
+        for ts in self.traffic_timestamps:
+            if ts >= cutoff:
+                idx = min(buckets - 1, max(0, int((ts - cutoff) / step)))
+                counts[idx] += 1
+        return counts
+
+    def _p95_latency(self) -> float | None:
+        if not self.global_latencies:
+            return None
+        ordered = sorted(self.global_latencies)
+        idx = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+        return round(ordered[idx], 2)
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        uptime_s = max(0, int(now - self.started_at))
+        cutoff = now - 60.0
+        global_rpm = sum(1 for ts in self.traffic_timestamps if ts >= cutoff)
+        recent_tokens = sum(tkn for ts, tkn in self.token_events if ts >= cutoff)
+        tokens_per_sec = round(recent_tokens / 60.0, 1) if recent_tokens > 0 else 0.0
+
+        active_svc = self.active_service
+        active_count = sum(1 for s in self.slots if s.service.state is SessionState.ACTIVE)
+        cooling_count = sum(1 for s in self.slots if s.status_badge() == "COOL")
+        expired_count = sum(1 for s in self.slots if s.status_badge() == "EXPIRED")
+        idle_count = sum(1 for s in self.slots if s.status_badge() == "IDLE")
+        healthy_count = sum(1 for s in self.slots if s.status_badge() in ("ACTIVE", "IDLE"))
+        pool_health_pct = round((healthy_count / len(self.slots)) * 100.0, 1) if self.slots else 0.0
+
+        all_lat = list(self.global_latencies) or [lat for s in self.slots for lat in s.service.latencies]
+        avg_lat = round(sum(all_lat) / len(all_lat), 2) if all_lat else None
+        p95_lat = self._p95_latency()
+        err_rate = round((self.failed_requests / self.total_requests) * 100.0, 2) if self.total_requests > 0 else 0.0
+        succ_rate = round(100.0 - err_rate, 2) if self.total_requests > 0 else 100.0
+
+        total_slot_reqs = sum(s.service.total_requests for s in self.slots)
+        active_healthy_n = max(1, sum(1 for s in self.slots if s.status_badge() == "ACTIVE"))
+
+        accounts_out = []
+        for idx, slot in enumerate(self.slots, 1):
+            svc = slot.service
+            badge = slot.status_badge()
+            if total_slot_reqs > 0:
+                share_pct = int(round((svc.total_requests / total_slot_reqs) * 100))
+            elif badge == "ACTIVE":
+                share_pct = int(round(100 / active_healthy_n)) if self.load_balance else (100 if slot.alias == self.active_alias else 0)
+            else:
+                share_pct = 0
+            accounts_out.append({
+                "index": idx,
+                "alias": slot.alias,
+                "is_active": slot.alias == self.active_alias,
+                "status": badge,
+                "tier": svc.tier_label or "",
+                "quota": svc.quota_summary(),
+                "rpm": svc.rpm(),
+                "avg_latency_s": svc.avg_latency_s(),
+                "success_rate": svc.success_rate(),
+                "total_requests": svc.total_requests,
+                "route_share_pct": share_pct,
+                "active_generations": svc.active_generations,
+                "cooldown_s": svc.cooldown_remaining_s(),
+                "cooldown_reason": svc.cooldown_reason,
+                "last_error": slot.last_error,
+            })
+
+        total_model_hits = sum(self.model_counts.values())
+        model_dist = (
+            [
+                {"name": name, "pct": int(round((cnt / total_model_hits) * 100))}
+                for name, cnt in sorted(self.model_counts.items(), key=lambda kv: -kv[1])[:4]
+            ]
+            if total_model_hits > 0
+            else []
+        )
+
+        keepalive_in_s = (
+            max(0, int(active_svc.next_keepalive_at - now))
+            if (active_svc and active_svc.next_keepalive_at > 0)
+            else None
+        )
+        return {
+            "status": "RUNNING" if (active_svc and active_svc.state is SessionState.ACTIVE) else "DEGRADED",
+            "host": "127.0.0.1",
+            "port": self.port,
+            "uptime_s": uptime_s,
+            "proxy": active_svc.local_proxy_label() if active_svc else "直连",
+            "active_alias": self.active_alias,
+            "active_accounts": active_count,
+            "cooling_accounts": cooling_count,
+            "expired_accounts": expired_count,
+            "idle_accounts": idle_count,
+            "total_accounts": len(self.slots),
+            "pool_health_pct": pool_health_pct,
+            "auto_failover": self.auto_failover,
+            "load_balance": self.load_balance,
+            "failover_count": self.failover_count,
+            "rpm": global_rpm,
+            "tokens_per_sec": tokens_per_sec,
+            "avg_latency_s": avg_lat,
+            "p95_latency_s": p95_lat,
+            "total_requests": self.total_requests,
+            "failed_requests": self.failed_requests,
+            "error_rate": err_rate,
+            "success_rate": succ_rate,
+            "local_title_count": self.local_title_count,
+            "keepalive_in_s": keepalive_in_s,
+            "active_quota": active_svc.quota_summary() if active_svc else {},
+            "accounts": accounts_out,
+            "model_distribution": model_dist,
+            "sparkline_60s": self.sparkline_buckets(20, 60.0),
+            "braille_60s": self.sparkline_buckets(60, 60.0),
+            "in_flight": [
+                {
+                    "time": item["time"],
+                    "account": item["account"],
+                    "model": item["model"],
+                    "elapsed_s": round(now - item["started_at"], 1),
+                }
+                for item in self.in_flight.values()
+            ],
+            "recent_logs": list(self.event_log)[-40:],
+            "notice": self.last_notice,
+        }
