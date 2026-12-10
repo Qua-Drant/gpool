@@ -1,8 +1,9 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Enforced in-memory-only credentials and restricted SessionTransport,
 # added optional __Secure-1PSIDTS / extra_cookies / fixture_port support, strict verification checks,
-# and guaranteed stream/session cleanup on close. Modified 2026-12-10: a chat stream waits a bounded
-# grace period for the trailing context token frame and records how each stream ended.
+# and guaranteed stream/session cleanup on close. Modified 2026-12-10: bounded context-token grace
+# period, optional compute_deltas / expect_context_token controls, incremental HTML unescaping,
+# model_construct fast path, and _parse_candidate short-circuits.
 import asyncio
 import builtins
 import codecs
@@ -76,6 +77,8 @@ from .types import (
     RPCData,
     WebImage,
 )
+from .types.candidate import IncrementalHtmlUnescaper
+from .utils.parsing import get_field
 from .utils import (
     StreamingFrameParser,
     extract_citations,
@@ -1068,6 +1071,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         temporary: bool = False,
         deep_research: bool = False,
         extended_thinking: bool = False,
+        compute_deltas: bool = True,
+        expect_context_token: bool = True,
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -1140,6 +1145,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 session_state=session_state,
                 deep_research=deep_research,
                 extended_thinking=extended_thinking,
+                compute_deltas=compute_deltas,
+                expect_context_token=expect_context_token,
                 **kwargs,
             ):
                 output = chunk
@@ -1169,6 +1176,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         temporary: bool = False,
         deep_research: bool = False,
         extended_thinking: bool = False,
+        compute_deltas: bool = True,
+        expect_context_token: bool = True,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode.
@@ -1238,6 +1247,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 session_state=session_state,
                 deep_research=deep_research,
                 extended_thinking=extended_thinking,
+                compute_deltas=compute_deltas,
+                expect_context_token=expect_context_token,
                 **kwargs,
             ):
                 yield output
@@ -1263,6 +1274,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         session_state: dict[str, Any] | None = None,
         deep_research: bool = False,
         extended_thinking: bool = False,
+        compute_deltas: bool = True,
+        expect_context_token: bool = True,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Internal method which actually sends content generation requests.
@@ -1430,6 +1443,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     stream_parser = StreamingFrameParser()
                     _raw_response_parts = []
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    text_unescapers: dict[str, IncrementalHtmlUnescaper] = {}
+                    thought_unescapers: dict[str, IncrementalHtmlUnescaper] = {}
 
                     last_progress_time: float = time.time()
 
@@ -1635,55 +1650,84 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                                         ),
                                                     )
 
-                                            last_sent_text = last_texts.get(rcid) or last_texts.get(
-                                                f"idx_{i}", ""
-                                            )
-                                            text_delta, new_full_text = get_delta_by_fp_len(
-                                                text,
-                                                last_sent_text,
-                                                is_final=is_completed or indicator is None,
-                                            )
-                                            last_sent_thought = last_thoughts.get(
-                                                rcid
-                                            ) or last_thoughts.get(f"idx_{i}", "")
-                                            if thoughts:
-                                                thoughts_delta, new_full_thought = (
-                                                    get_delta_by_fp_len(
-                                                        thoughts,
-                                                        last_sent_thought,
-                                                        is_final=is_completed or indicator is None,
+                                            if compute_deltas:
+                                                last_sent_text = last_texts.get(rcid) or last_texts.get(
+                                                    f"idx_{i}", ""
+                                                )
+                                                text_delta, new_full_text = get_delta_by_fp_len(
+                                                    text,
+                                                    last_sent_text,
+                                                    is_final=is_completed or indicator is None,
+                                                )
+                                                last_sent_thought = last_thoughts.get(
+                                                    rcid
+                                                ) or last_thoughts.get(f"idx_{i}", "")
+                                                if thoughts:
+                                                    thoughts_delta, new_full_thought = (
+                                                        get_delta_by_fp_len(
+                                                            thoughts,
+                                                            last_sent_thought,
+                                                            is_final=is_completed or indicator is None,
+                                                        )
                                                     )
+                                                else:
+                                                    thoughts_delta = ""
+                                                    new_full_thought = ""
+
+                                                if (
+                                                    text_delta
+                                                    or thoughts_delta
+                                                    or web_images
+                                                    or generated_images
+                                                    or generated_videos
+                                                    or generated_media
+                                                    or deep_research_plan
+                                                ):
+                                                    has_candidates = True
+
+                                                # Update state with the provider's cleaned state to handle drift
+                                                last_texts[rcid] = last_texts[f"idx_{i}"] = (
+                                                    new_full_text
+                                                )
+
+                                                last_thoughts[rcid] = last_thoughts[f"idx_{i}"] = (
+                                                    new_full_thought
                                                 )
                                             else:
+                                                text_delta = ""
                                                 thoughts_delta = ""
-                                                new_full_thought = ""
+                                                if (
+                                                    text
+                                                    or thoughts
+                                                    or web_images
+                                                    or generated_images
+                                                    or generated_videos
+                                                    or generated_media
+                                                    or deep_research_plan
+                                                ):
+                                                    has_candidates = True
 
-                                            if (
-                                                text_delta
-                                                or thoughts_delta
-                                                or web_images
-                                                or generated_images
-                                                or generated_videos
-                                                or generated_media
-                                                or deep_research_plan
-                                            ):
-                                                has_candidates = True
+                                            t_unesc = text_unescapers.get(rcid)
+                                            if t_unesc is None:
+                                                t_unesc = IncrementalHtmlUnescaper()
+                                                text_unescapers[rcid] = t_unesc
+                                            decoded_text = t_unesc.feed(text)
 
-                                            # Update state with the provider's cleaned state to handle drift
-                                            last_texts[rcid] = last_texts[f"idx_{i}"] = (
-                                                new_full_text
-                                            )
-
-                                            last_thoughts[rcid] = last_thoughts[f"idx_{i}"] = (
-                                                new_full_thought
-                                            )
+                                            if thoughts:
+                                                th_unesc = thought_unescapers.get(rcid)
+                                                if th_unesc is None:
+                                                    th_unesc = IncrementalHtmlUnescaper()
+                                                    thought_unescapers[rcid] = th_unesc
+                                                decoded_thoughts: str | None = th_unesc.feed(thoughts) or None
+                                            else:
+                                                decoded_thoughts = None
 
                                             output_candidates.append(
-                                                Candidate(
+                                                Candidate.model_construct(
                                                     rcid=rcid,
-                                                    text=text,
+                                                    text=decoded_text,
                                                     text_delta=text_delta,
-                                                    thoughts=thoughts or None,
+                                                    thoughts=decoded_thoughts,
                                                     thoughts_delta=thoughts_delta,
                                                     web_images=web_images,
                                                     generated_images=generated_images,
@@ -1698,9 +1742,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                         if output_candidates:
                                             is_thinking = False
                                             is_queueing = False
-                                            yield ModelOutput(
+                                            yield ModelOutput.model_construct(
                                                 metadata=[cid, rid],
                                                 candidates=output_candidates,
+                                                chosen=0,
                                             )
                                 except json.JSONDecodeError:
                                     continue
@@ -1726,7 +1771,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         if not post_complete:
                             complete_since = None
                             wait_timeout = stall_threshold + 5
-                        elif chat is None:
+                        elif chat is None or not expect_context_token:
                             wait_timeout = POST_COMPLETE_IDLE_S
                         else:
                             if complete_since is None:
@@ -1751,8 +1796,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         if self.verbose:
                             _raw_response_parts.append(decoded_chunk)
                         check_stream_fragment(decoded_chunk)
-                        if stream_parser.expected_units is None and stream_parser.buffer.lstrip().startswith("<"):
-                            check_stream_fragment(stream_parser.buffer[:512] + decoded_chunk[:512])
+                        if stream_parser.expected_units is None:
+                            head = stream_parser.peek_remaining(512)
+                            if head and head.lstrip().startswith("<"):
+                                check_stream_fragment(head + decoded_chunk[:512])
                         parsed_parts = stream_parser.feed(decoded_chunk)
 
                         got_update = False
@@ -1858,20 +1905,31 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 - citations: Web sources resolving the `[cite: N]` markers in the text.
 
         """
-        text = get_nested_value(candidate_data, [1, 0], "")
-        if CARD_CONTENT_RE.match(text):
-            text = get_nested_value(candidate_data, [22, 0]) or text
+        c_len = len(candidate_data) if isinstance(candidate_data, list) else 0
+        slot1 = candidate_data[1] if c_len > 1 else None
+        text = slot1[0] if isinstance(slot1, list) and slot1 and slot1[0] is not None else ""
+        if text and text.startswith("http") and CARD_CONTENT_RE.match(text):
+            slot22 = candidate_data[22] if c_len > 22 else None
+            if isinstance(slot22, list) and slot22 and slot22[0]:
+                text = slot22[0]
 
         # Cleanup googleusercontent artifacts
-        text = ARTIFACTS_RE.sub("", text)
+        if text and "googleusercontent.com" in text:
+            text = ARTIFACTS_RE.sub("", text)
 
-        thoughts = get_nested_value(candidate_data, [37, 0, 0]) or ""
+        thoughts = ""
+        if c_len > 37:
+            s37 = candidate_data[37]
+            if isinstance(s37, list) and s37 and isinstance(s37[0], list) and s37[0] and s37[0][0]:
+                thoughts = s37[0][0]
+
+        rich = candidate_data[12] if c_len > 12 else None
+        if not isinstance(rich, list) or not rich:
+            return text, thoughts, [], [], [], [], []
 
         # Image handling
         web_images = []
-        for img_idx, web_img_data in enumerate(
-            get_rich_content_field(candidate_data, Field.WEB_IMAGES, [])
-        ):
+        for img_idx, web_img_data in enumerate(get_field(rich, Field.WEB_IMAGES, [])):
             url = get_nested_value(web_img_data, [0, 0, 0])
             if url:
                 web_images.append(
@@ -1889,9 +1947,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         # of the two is ever populated.
         generated_images = []
         for img_idx, gen_img_data in enumerate(
-            get_nested_value(
-                get_rich_content_field(candidate_data, Field.GENERATED_IMAGES), [0], []
-            )
+            get_nested_value(get_field(rich, Field.GENERATED_IMAGES), [0], [])
         ):
             url = get_nested_value(gen_img_data, [0, 3, 3])
             if url:
@@ -1917,9 +1973,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         # Video handling
         generated_videos = []
-        video_info = get_nested_value(
-            get_rich_content_field(candidate_data, Field.VIDEO), [0, 0, 0], []
-        )
+        video_info = get_nested_value(get_field(rich, Field.VIDEO), [0, 0, 0], [])
         if video_info:
             urls = get_nested_value(video_info, [0, 7], [])
             if len(urls) >= 2:
@@ -1937,7 +1991,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         # Media (Music) handling
         generated_media = []
-        media_data = get_rich_content_field(candidate_data, Field.MEDIA, [])
+        media_data = get_field(rich, Field.MEDIA, [])
         if media_data:
             mp3_url = ""
             mp3_thumb = ""
@@ -1971,10 +2025,12 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         # An ordinary turn can carry `[cite: N]` markers too, not just a research report,
         # with the sources published separately as field 43. It happens irregularly - most
         # turns publish no field 43 at all - so an empty list here is the normal case.
-        citations = [
-            Citation(**source)
-            for source in extract_citations(get_rich_content_field(candidate_data, Field.CITATIONS))
-        ]
+        raw_citations = get_field(rich, Field.CITATIONS)
+        citations = (
+            [Citation(**source) for source in extract_citations(raw_citations)]
+            if raw_citations
+            else []
+        )
 
         return (
             text,

@@ -13,10 +13,80 @@ from urllib.parse import urlsplit
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import COOKIE_1PSID, COOKIE_1PSIDTS
 from gemini_webapi.utils import extract_cookie_value
-from gemini_webapi.utils.local_transport import get_extra_cookies, set_extra_cookies
+from gemini_webapi.utils.local_transport import (
+    get_extra_cookies,
+    get_extra_cookies_version,
+    set_extra_cookies,
+)
 
 from .errors import BLOCKED, FAILED, MISSING, UpstreamError, circuit_open, classify_upstream, detached
 from .model_selection import supports_model
+
+# Conservative keepalive cadence (strictly 180s to stay well inside GFE idle drop without extra traffic).
+KEEPALIVE_INTERVAL_S = 180.0
+_SECRET_CACHE_EPOCH = 0
+
+
+def _read_auth_cookies(cookies: Any) -> tuple[str, ...]:
+    """Read all non-expired 1PSID and 1PSIDTS values across all domains/paths in one fast pass."""
+    jar = getattr(cookies, "jar", None)
+    if jar is None:
+        return ()
+    raw_map = getattr(jar, "_cookies", None)
+    if isinstance(raw_map, dict):
+        v1: str | None = None
+        v2: str | None = None
+        extra_vals: list[str] | None = None
+        now: float | None = None
+        for paths in raw_map.values():
+            for items in paths.values():
+                c1 = items.get(COOKIE_1PSID)
+                if c1 is not None:
+                    val = c1.value
+                    if val:
+                        exp = c1.expires
+                        if exp is None or exp > (now if now is not None else (now := time.time())):
+                            if v1 is None:
+                                v1 = val
+                            elif v2 is None:
+                                if val != v1:
+                                    v2 = val
+                            else:
+                                if extra_vals is None:
+                                    extra_vals = [v1, v2]
+                                if val not in extra_vals:
+                                    extra_vals.append(val)
+                c2 = items.get(COOKIE_1PSIDTS)
+                if c2 is not None:
+                    val = c2.value
+                    if val:
+                        exp = c2.expires
+                        if exp is None or exp > (now if now is not None else (now := time.time())):
+                            if v1 is None:
+                                v1 = val
+                            elif v2 is None:
+                                if val != v1:
+                                    v2 = val
+                            else:
+                                if extra_vals is None:
+                                    extra_vals = [v1, v2]
+                                if val not in extra_vals:
+                                    extra_vals.append(val)
+        if extra_vals is not None:
+            return tuple(extra_vals)
+        if v2 is not None:
+            return (v1, v2)  # type: ignore[return-value]
+        if v1 is not None:
+            return (v1,)
+        return ()
+
+    # Fallback for custom/mock cookie jars without `_cookies` mapping.
+    found: list[str] = []
+    for cookie in jar:
+        if cookie.name in (COOKIE_1PSID, COOKIE_1PSIDTS) and cookie.value:
+            if not cookie.is_expired() and cookie.value not in found:
+                found.append(cookie.value)
+    return tuple(found)
 
 
 class SessionState(Enum):
@@ -36,17 +106,23 @@ class GeminiService:
         self.client: GeminiClient | None = None
         self._extra_cookies: dict[str, str] = {}
         self.lock = asyncio.Lock()
+        self._rotate_lock = asyncio.Lock()
         self.gen_sem = asyncio.Semaphore(2)
         self.active_generations = 0
         self.idle_event = asyncio.Event()
         self.idle_event.set()
         self.rotate_at = 0.0
+        self._last_rotated_mono = 0.0
         self.next_keepalive_at = 0.0
         self.last_used_at = 0.0
         self.first_fault_pending = False
         self.closed_to_reconnects = False
         self.keepalive_task: asyncio.Task | None = None
         self._quota_debounce_task: asyncio.Task | None = None
+        self._bg_rotate_task: asyncio.Task | None = None
+        self._secret_cache: tuple[str, ...] = ()
+        self._secret_cache_key: tuple[Any, ...] = ()
+        self._secret_cache_version: int = 0
 
         # Per-account runtime telemetry & web quota state (strictly in-memory)
         self.total_requests = 0
@@ -66,40 +142,97 @@ class GeminiService:
         self._quota_mono = 0.0
         self._quota_lock = asyncio.Lock()
 
+    async def _rotate_cookies_serialized(
+        self,
+        client: GeminiClient,
+        *,
+        timeout: float = 15.0,
+        suppress_errors: bool = True,
+    ) -> bool:
+        """Serialize cookie rotation outside `self.lock` and atomically refresh secret cache."""
+        async with self._rotate_lock:
+            if self.client is not client or self.state is not SessionState.ACTIVE:
+                return False
+            if self._last_rotated_mono > 0.0 and (time.monotonic() - self._last_rotated_mono) < 30.0:
+                return True
+            if not extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
+                return False
+            succeeded = False
+            try:
+                await asyncio.wait_for(client.rotate_cookies(), timeout=timeout)
+                succeeded = True
+            except Exception:
+                if not suppress_errors:
+                    raise
+                return False
+            finally:
+                # Transport may apply Set-Cookie before check_response raises: always refresh guard secrets.
+                async with self.lock:
+                    if self.client is client:
+                        if succeeded and self.state is SessionState.ACTIVE:
+                            now = time.monotonic()
+                            self._last_rotated_mono = now
+                            self.rotate_at = now + 540.0
+                        self.refresh_secret_cache()
+            return True
+
+    def _schedule_background_rotate(self, client: GeminiClient) -> None:
+        """Kick off non-blocking background cookie rotation serialized by `_rotate_lock`."""
+        old = self._bg_rotate_task
+        if old is not None and not old.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                await self._rotate_cookies_serialized(client, timeout=15.0, suppress_errors=True)
+            except asyncio.CancelledError:
+                pass
+
+        self._bg_rotate_task = asyncio.create_task(_runner())
+
     async def _keepalive_loop(self) -> None:
-        """Keep HTTP/2 TLS connection warm every 180s (inside GFE ~4m idle drop) and rotate cookies every 540s."""
+        """Keep HTTP/2 TLS connection warm every 180s (conservative profile) without holding `self.lock` over RPCs."""
         next_rotate = time.monotonic() + 540.0
         while True:
-            self.next_keepalive_at = time.monotonic() + 180.0
-            await asyncio.sleep(180.0)
+            self.next_keepalive_at = time.monotonic() + KEEPALIVE_INTERVAL_S
+            await asyncio.sleep(KEEPALIVE_INTERVAL_S)
             await self.idle_event.wait()
             async with self.lock:
                 if self.state is not SessionState.ACTIVE or self.client is None:
                     return
                 if self.active_generations > 0:
                     continue
+                client = self.client
                 now = time.monotonic()
                 need_rotate = now >= next_rotate
                 recently_active = self.last_used_at > 0 and (now - self.last_used_at) < 140.0
                 if recently_active and not need_rotate:
                     continue
-                try:
-                    if need_rotate and extract_cookie_value(self.client.cookies, COOKIE_1PSIDTS):
-                        await asyncio.wait_for(self.client.rotate_cookies(), timeout=15.0)
+
+            # Network RPCs run strictly outside `self.lock` so user requests are never blocked.
+            try:
+                if need_rotate and extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
+                    rotated = await self._rotate_cookies_serialized(client, timeout=15.0, suppress_errors=True)
+                    if rotated:
                         next_rotate = time.monotonic() + 540.0
-                        self.rotate_at = next_rotate
-                    elif hasattr(self.client, "_sync_activity"):
-                        await asyncio.wait_for(self.client._sync_activity(), timeout=10.0)
-                        if need_rotate:
-                            next_rotate = time.monotonic() + 540.0
-                            self.rotate_at = next_rotate
-                    else:
-                        await asyncio.wait_for(self.client._fetch_user_status(), timeout=12.0)
-                        if need_rotate:
-                            next_rotate = time.monotonic() + 540.0
-                            self.rotate_at = next_rotate
-                except Exception:
-                    pass
+                elif hasattr(client, "_sync_activity"):
+                    await asyncio.wait_for(client._sync_activity(), timeout=10.0)
+                    if need_rotate:
+                        next_rotate = time.monotonic() + 540.0
+                        async with self.lock:
+                            if self.client is client and self.state is SessionState.ACTIVE:
+                                self.rotate_at = next_rotate
+                else:
+                    await asyncio.wait_for(client._fetch_user_status(), timeout=12.0)
+                    if need_rotate:
+                        next_rotate = time.monotonic() + 540.0
+                        async with self.lock:
+                            if self.client is client and self.state is SessionState.ACTIVE:
+                                self.rotate_at = next_rotate
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
 
     def schedule_idle_quota_refresh(self, delay_s: float = 5.0) -> None:
         """Debounce background quota refresh until account is idle >= delay_s, avoiding burst-pacing collisions."""
@@ -125,12 +258,13 @@ class GeminiService:
         self._quota_debounce_task = asyncio.create_task(_runner())
 
     async def _close(self) -> None:
-        for attr in ("keepalive_task", "_quota_debounce_task"):
+        for attr in ("keepalive_task", "_quota_debounce_task", "_bg_rotate_task"):
             task = getattr(self, attr, None)
             setattr(self, attr, None)
             if task is not None:
                 task.cancel()
         client, self.client = self.client, None
+        self.refresh_secret_cache()
         if client is not None:
             await client.close()
 
@@ -246,9 +380,11 @@ class GeminiService:
                 raise
             self.client = candidate
             self._detect_tier()
+            self._last_rotated_mono = 0.0
             self.rotate_at = time.monotonic() + 600
-            self.next_keepalive_at = time.monotonic() + 540
+            self.next_keepalive_at = time.monotonic() + KEEPALIVE_INTERVAL_S
             self.state = SessionState.ACTIVE
+            self.refresh_secret_cache()
             if self.fixture_port is None:
                 self.keepalive_task = asyncio.create_task(self._keepalive_loop())
             return "active"
@@ -398,23 +534,24 @@ class GeminiService:
             return
 
         async with self.gen_sem:
+            need_sync_rotate = False
             async with self.lock:
                 self.check()
-                if self.active_generations == 0 and time.monotonic() >= self.rotate_at:
-                    if extract_cookie_value(self.client.cookies, COOKIE_1PSIDTS):
-                        if self.fixture_port is None and (self._extra_cookies or get_extra_cookies()):
-                            try:
-                                await asyncio.wait_for(self.client.rotate_cookies(), timeout=10.0)
-                            except Exception:
-                                pass
-                        else:
-                            await asyncio.wait_for(self.client.rotate_cookies(), timeout=10.0)
-                    self.rotate_at = time.monotonic() + 600
                 client = self.client
+                now = time.monotonic()
+                if now >= self.rotate_at and client is not None and extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
+                    if self.fixture_port is None:
+                        # Rotate asynchronously outside the critical path while within the cookie safety margin.
+                        self.rotate_at = now + 60.0
+                        self._schedule_background_rotate(client)
+                    elif self.active_generations == 0:
+                        need_sync_rotate = True
                 self.active_generations += 1
-                self.last_used_at = time.monotonic()
+                self.last_used_at = now
                 self.idle_event.clear()
             try:
+                if need_sync_rotate and client is not None:
+                    await self._rotate_cookies_serialized(client, timeout=10.0, suppress_errors=False)
                 yield client, published
             except (GeneratorExit, asyncio.CancelledError):
                 raise
@@ -448,21 +585,54 @@ class GeminiService:
             async with self.operation() as (client, _):
                 before = extract_cookie_value(client.cookies, COOKIE_1PSIDTS)
                 await client.rotate_cookies()
+                self.refresh_secret_cache()
                 after = extract_cookie_value(client.cookies, COOKIE_1PSIDTS)
                 return "rotated_in_memory" if before and after and before != after else "rotation_unchanged"
         except UpstreamError as exc:
             return exc.code
 
-    def guard_output(self, text: str) -> None:
+    def refresh_secret_cache(self) -> tuple[str, ...]:
+        """Atomically rebuild cached non-empty credentials tuple for O(1)-setup output guarding."""
+        global _SECRET_CACHE_EPOCH
+        client = self.client
+        extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
+        if client is None:
+            self._secret_cache = ()
+            self._secret_cache_key = (None, None, (), extra_ver)
+            self._secret_cache_version += 1
+            _SECRET_CACHE_EPOCH += 1
+            return ()
+        token = getattr(client, "access_token", None)
+        auth_cookies = _read_auth_cookies(client.cookies)
         extra = self._extra_cookies or get_extra_cookies()
-        if self.client and any(
-            value and value in text
-            for value in (
-                self.client.access_token,
-                extract_cookie_value(self.client.cookies, COOKIE_1PSID),
-                extract_cookie_value(self.client.cookies, COOKIE_1PSIDTS),
-                extra.get("OSID"),
-                extra.get("__Secure-OSID"),
-            )
-        ):
-            raise ValueError("Credential-shaped data in upstream output.")
+        raw_values = (
+            token,
+            *auth_cookies,
+            extra.get("OSID"),
+            extra.get("__Secure-OSID"),
+        )
+        secrets = tuple(dict.fromkeys(v for v in raw_values if isinstance(v, str) and v))
+        self._secret_cache = secrets
+        self._secret_cache_key = (client, token, auth_cookies, extra_ver)
+        self._secret_cache_version += 1
+        _SECRET_CACHE_EPOCH += 1
+        return secrets
+
+    def get_guard_secrets(self) -> tuple[str, ...]:
+        client = self.client
+        if client is None:
+            return ()
+        token = getattr(client, "access_token", None)
+        auth_cookies = _read_auth_cookies(client.cookies)
+        extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
+        key = (client, token, auth_cookies, extra_ver)
+        if key != self._secret_cache_key:
+            return self.refresh_secret_cache()
+        return self._secret_cache
+
+    def guard_output(self, text: str) -> None:
+        if not text:
+            return
+        for value in self.get_guard_secrets():
+            if value in text:
+                raise ValueError("Credential-shaped data in upstream output.")

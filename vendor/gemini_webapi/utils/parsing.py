@@ -1,5 +1,9 @@
+# Modified 2026-12-10 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Added C-level UTF-16 scanning fast paths and delayed cursor compaction to
+# StreamingFrameParser while preserving exact UTF-16 code unit frame boundaries.
 import contextlib
 import difflib
+import json as stdlib_json
 import re
 import reprlib
 from typing import Any
@@ -8,8 +12,14 @@ import orjson as json
 
 from .logger import logger
 
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Non-finite JSON constant")
+
 _LENGTH_MARKER_PATTERN = re.compile(r"(\d+)\n")
 _FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
+_NON_BMP_RE = re.compile(r"[\U00010000-\U0010FFFF]")
+_COMPACT_THRESHOLD = 65536
 
 
 def get_clean_text(s: str) -> str:
@@ -143,18 +153,52 @@ class StreamingFrameParser:
 
     def __init__(self) -> None:
         """Initialize an empty streaming parser state."""
-        self.buffer = ""
+        self._buf = ""
+        self._pos = 0
         self.expected_units: int | None = None
         self.payload_start = 0
         self.scanned_chars = 0
         self.scanned_units = 0
         self.prefix_checked = False
+        self._ready_chunk: str | None = None
+
+    @property
+    def buffer(self) -> str:
+        """Return unconsumed buffered text (backward-compatible view)."""
+        return self._buf[self._pos :] if self._pos else self._buf
+
+    @buffer.setter
+    def buffer(self, value: str) -> None:
+        self._buf = value
+        self._pos = 0
+
+    def peek_remaining(self, max_chars: int = 512) -> str:
+        """Return up to `max_chars` of unconsumed text without copying the entire buffer."""
+        if self._pos >= len(self._buf):
+            return ""
+        return self._buf[self._pos : self._pos + max_chars]
 
     def reset(self) -> None:
         """Clear buffered text and any in-progress frame state."""
-        self.buffer = ""
+        self._buf = ""
+        self._pos = 0
         self._reset_frame_state()
         self.prefix_checked = False
+
+    def _maybe_compact(self) -> None:
+        """Drop consumed prefix lazily to keep feed/slice amortized O(L)."""
+        n = len(self._buf)
+        if self._pos >= n:
+            if n:
+                self._buf = ""
+            self._pos = 0
+        elif (
+            self.expected_units is None
+            and self._pos >= _COMPACT_THRESHOLD
+            and self._pos * 2 >= n
+        ):
+            self._buf = self._buf[self._pos :]
+            self._pos = 0
 
     def feed(self, content: str) -> list[Any]:
         """Add decoded stream text and return all complete JSON frames.
@@ -176,7 +220,12 @@ class StreamingFrameParser:
             )
 
         if content:
-            self.buffer += content
+            if self._pos >= len(self._buf):
+                self._buf = content
+                self._pos = 0
+            else:
+                self._maybe_compact()
+                self._buf += content
 
         self._strip_prefix_once()
 
@@ -189,16 +238,24 @@ class StreamingFrameParser:
                 break
 
             end_pos = self.payload_start + self.scanned_chars
-            chunk = self.buffer[self.payload_start : end_pos]
-            self.buffer = self.buffer[end_pos:]
+            if self._ready_chunk is not None:
+                chunk = self._ready_chunk
+            else:
+                chunk = self._buf[self.payload_start : end_pos]
+            self._pos = end_pos
             self._reset_frame_state()
+            self._maybe_compact()
 
-            if not chunk.strip():
+            if not chunk or chunk.isspace():
                 continue
 
             try:
-                parsed = json.loads(chunk)
-            except json.JSONDecodeError:
+                if chunk.isascii():
+                    parsed = json.loads(chunk)
+                else:
+                    # Stdlib C _json reads UCS-2/UCS-4 strings directly without UTF-8 re-encoding.
+                    parsed = stdlib_json.loads(chunk, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError):
                 logger.debug(
                     f"Failed to parse streaming frame with length {len(chunk)}. "
                     f"Frame content: {reprlib.repr(chunk)}"
@@ -222,6 +279,15 @@ class StreamingFrameParser:
         self.payload_start = 0
         self.scanned_chars = 0
         self.scanned_units = 0
+        self._ready_chunk = None
+
+    def _skip_whitespace(self) -> None:
+        buf = self._buf
+        pos = self._pos
+        total = len(buf)
+        while pos < total and buf[pos].isspace():
+            pos += 1
+        self._pos = pos
 
     def _strip_prefix_once(self) -> None:
         """Remove Google's anti-XSSI prefix once enough leading text is available."""
@@ -229,34 +295,31 @@ class StreamingFrameParser:
             return
 
         prefix = ")]}'"
-        if len(self.buffer) < len(prefix) and prefix.startswith(self.buffer):
+        avail = len(self._buf) - self._pos
+        if avail < len(prefix) and prefix.startswith(self._buf[self._pos :]):
             return
 
-        if self.buffer.startswith(prefix):
-            self.buffer = self.buffer[len(prefix) :].lstrip()
+        if self._buf.startswith(prefix, self._pos):
+            self._pos += len(prefix)
+            self._skip_whitespace()
+            self._maybe_compact()
 
         self.prefix_checked = True
 
     def _read_length_marker(self) -> bool:
         """Read the next frame length marker when the marker is fully buffered."""
-        consumed_pos = 0
-        total_len = len(self.buffer)
-        while consumed_pos < total_len and self.buffer[consumed_pos].isspace():
-            consumed_pos += 1
-
-        if consumed_pos:
-            self.buffer = self.buffer[consumed_pos:]
-            total_len = len(self.buffer)
-
-        if total_len == 0:
+        self._skip_whitespace()
+        if self._pos >= len(self._buf):
+            self._buf = ""
+            self._pos = 0
             return False
 
-        match = _LENGTH_MARKER_PATTERN.match(self.buffer)
+        match = _LENGTH_MARKER_PATTERN.match(self._buf, self._pos)
         if not match:
             return False
         length_val = match.group(1)
         self.expected_units = int(length_val)
-        self.payload_start = len(length_val)
+        self.payload_start = match.end(1)
         self.scanned_chars = 0
         self.scanned_units = 0
         return True
@@ -266,16 +329,72 @@ class StreamingFrameParser:
         if self.expected_units is None:
             return
 
-        idx = self.payload_start + self.scanned_chars
-        limit = len(self.buffer)
+        remaining = self.expected_units - self.scanned_units
+        if remaining <= 0:
+            return
 
-        while self.scanned_units < self.expected_units and idx < limit:
-            unit_count = 2 if ord(self.buffer[idx]) > 0xFFFF else 1
-            if self.scanned_units + unit_count > self.expected_units:
-                break
-            self.scanned_units += unit_count
-            self.scanned_chars += 1
-            idx += 1
+        idx = self.payload_start + self.scanned_chars
+        limit = len(self._buf)
+        if idx >= limit:
+            return
+
+        take = min(remaining, limit - idx)
+        whole_frame = self.scanned_chars == 0
+
+        # Fast path 0: entire buffer is pure ASCII (O(1) flag check, zero slice).
+        buf = self._buf
+        if buf.isascii():
+            self.scanned_chars += take
+            self.scanned_units += take
+            return
+
+        seg = buf[idx : idx + take]
+
+        # Fast path 1: slice is pure ASCII -> every char is 1 UTF-16 code unit.
+        if seg.isascii():
+            self.scanned_chars += take
+            self.scanned_units += take
+            if whole_frame and self.scanned_units == self.expected_units:
+                self._ready_chunk = seg
+            return
+
+        # Fast path 2: all BMP (<= U+FFFF, including CJK & surrogates) -> 1 UTF-16 code unit each.
+        if len(seg.encode("utf-16-le", "surrogatepass")) == take * 2:
+            self.scanned_chars += take
+            self.scanned_units += take
+            if whole_frame and self.scanned_units == self.expected_units:
+                self._ready_chunk = seg
+            return
+
+        # Fast path 3: contains non-BMP code points (e.g. 4-byte emoji = 2 UTF-16 code units).
+        # Scan only non-BMP positions in C via regex instead of Python-level ord() over every char.
+        units = 0
+        prev = 0
+        for m in _NON_BMP_RE.finditer(seg):
+            pos = m.start()
+            bmp_len = pos - prev
+            if units + bmp_len >= remaining:
+                advance = remaining - units
+                self.scanned_chars += prev + advance
+                self.scanned_units += remaining
+                return
+            units += bmp_len
+            if units + 2 > remaining:
+                # Only 1 UTF-16 unit remains; a 2-unit supplementary char cannot fit.
+                self.scanned_chars += pos
+                self.scanned_units += units
+                return
+            units += 2
+            prev = pos + 1
+            if units == remaining:
+                self.scanned_chars += prev
+                self.scanned_units += remaining
+                return
+
+        tail_len = take - prev
+        advance = min(tail_len, remaining - units)
+        self.scanned_chars += prev + advance
+        self.scanned_units += units + advance
 
 
 def extract_json_from_response(text: str) -> list:

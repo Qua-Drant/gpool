@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+import os
 import time
 from typing import Any
 
@@ -64,6 +65,10 @@ class AccountPool:
         self._by_alias: dict[str, AccountSlot] = {}
         self.active_alias: str = ""
         self._switch_lock = asyncio.Lock()
+        self._prewarm_task: asyncio.Task | None = None
+        self._guard_slot_tuples: list[tuple[str, ...]] = []
+        self._guard_secrets: tuple[str, ...] = ()
+        self._guard_max_secret_len: int = 0
 
         # Live runtime telemetry (strictly in-memory ring buffers, zero disk writes, zero secrets)
         self.started_at = time.monotonic()
@@ -114,7 +119,7 @@ class AccountPool:
         svc = self.active_service
         return svc.client if svc is not None else None
 
-    async def ensure_active(self, alias: str) -> str:
+    async def ensure_active(self, alias: str, *, quiet: bool = False) -> str:
         slot = self.get_slot(alias)
         if slot is None:
             return "session_missing"
@@ -126,15 +131,80 @@ class AccountPool:
             if not slot.psid:
                 slot.last_error = "missing_psid"
                 return "missing_psid"
-            self.last_notice = f"正在激活账号 {slot.alias}..."
+            if not quiet:
+                self.last_notice = f"正在激活账号 {slot.alias}..."
             status = await slot.service.authorize(slot.psid, slot.psidts, extra_cookies=slot.jar)
             if status == "active":
                 slot.last_error = ""
                 if self.fixture_port is None:
-                    asyncio.create_task(slot.service.refresh_quota(force=True))
+                    slot.service.schedule_idle_quota_refresh(delay_s=5.0)
                 return "active"
             slot.last_error = status
             return status
+
+    @staticmethod
+    def _prewarm_enabled() -> bool:
+        raw = os.environ.get("GPOOL_PREWARM_ACCOUNTS", "1").strip().lower()
+        return raw not in ("0", "false", "no", "off")
+
+    def start_background_prewarm(self, *, stagger_s: float = 1.5) -> asyncio.Task | None:
+        """Gently warm idle standby accounts in the background after the main account is listening."""
+        if not self._prewarm_enabled() or len(self.slots) <= 1:
+            return None
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return self._prewarm_task
+
+        async def _runner() -> None:
+            try:
+                standby = [
+                    s
+                    for s in self.slots
+                    if s.alias != self.active_alias
+                    and s.service.state is SessionState.AWAITING_OPERATOR
+                    and s.psid
+                ]
+                for slot in standby:
+                    if stagger_s > 0:
+                        await asyncio.sleep(stagger_s)
+                    if slot.service.state is not SessionState.AWAITING_OPERATOR:
+                        continue
+                    try:
+                        status = await self.ensure_active(slot.alias, quiet=True)
+                        if status == "active":
+                            self.append_log(
+                                method="SYS",
+                                path="/pool/prewarm",
+                                account=slot.alias,
+                                model="-",
+                                status_code=200,
+                                status_text="warmed",
+                                latency_s=0.0,
+                                note=f"后台预热备用号 {slot.alias} 就绪",
+                            )
+                        else:
+                            # Do not permanently disqualify a standby slot on a transient startup prewarm error:
+                            # restore AWAITING_OPERATOR while preserving slot.last_error so failover can retry later.
+                            async with slot.service.lock:
+                                if slot.service.state is SessionState.TRIPPED:
+                                    slot.service.state = SessionState.AWAITING_OPERATOR
+                                    slot.service.error = MISSING
+                                    slot.service.first_fault_pending = False
+                                    slot.service.closed_to_reconnects = False
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        slot.last_error = type(exc).__name__
+                        async with slot.service.lock:
+                            if slot.service.state is SessionState.TRIPPED:
+                                slot.service.state = SessionState.AWAITING_OPERATOR
+                                slot.service.error = MISSING
+                                slot.service.first_fault_pending = False
+                                slot.service.closed_to_reconnects = False
+            except asyncio.CancelledError:
+                pass
+
+        self._prewarm_task = asyncio.create_task(_runner())
+        return self._prewarm_task
 
     async def activate_initial(self, preferred: str = "") -> str:
         if preferred and preferred in self._by_alias:
@@ -405,11 +475,29 @@ class AccountPool:
         async with slot.service.operation(generate=generate, published=published) as ctx:
             yield ctx
 
+    def get_guard_secrets(self) -> tuple[str, ...]:
+        slot_tuples = [slot.service.get_guard_secrets() for slot in self.slots]
+        if slot_tuples == self._guard_slot_tuples:
+            return self._guard_secrets
+        merged = tuple(dict.fromkeys(v for sec in slot_tuples for v in sec))
+        self._guard_slot_tuples = slot_tuples
+        self._guard_secrets = merged
+        self._guard_max_secret_len = max((len(v) for v in merged), default=0)
+        return merged
+
     def guard_output(self, text: str) -> None:
-        for slot in self.slots:
-            slot.service.guard_output(text)
+        if not text:
+            return
+        for value in self.get_guard_secrets():
+            if value in text:
+                raise ValueError("Credential-shaped data in upstream output.")
 
     async def close(self) -> None:
+        task, self._prewarm_task = self._prewarm_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(BaseException):
+                await task
         for slot in self.slots:
             await slot.service.close()
 

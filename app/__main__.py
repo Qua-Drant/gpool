@@ -234,11 +234,27 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
             flush=True,
         )
 
+    async def _prewarm_after_listen() -> None:
+        try:
+            while not server.started and not server.should_exit:
+                await asyncio.sleep(0.05)
+            if not server.should_exit:
+                pool.start_background_prewarm(stagger_s=1.5)
+        except asyncio.CancelledError:
+            pass
+
     tui_task = asyncio.create_task(tui.run()) if tui is not None else None
+    prewarm_starter = asyncio.create_task(_prewarm_after_listen())
     try:
         await server.serve()
         return 20 if (tui is not None and tui.exit_action == "add_refresh") else 0
     finally:
+        if not prewarm_starter.done():
+            prewarm_starter.cancel()
+            try:
+                await prewarm_starter
+            except BaseException:
+                pass
         if tui is not None:
             tui.stop()
         if tui_task is not None:
