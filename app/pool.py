@@ -6,11 +6,22 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+import math
 import os
+import random
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
-from .errors import MISSING, UpstreamError, detached
+from .errors import (
+    ClientDisconnectedError,
+    MISSING,
+    OVERLOADED,
+    QUEUE_FULL,
+    QUEUE_TIMEOUT,
+    UpstreamError,
+    detached,
+    overload_error,
+)
 from .gemini_service import GeminiService, SessionState
 
 FAILOVER_ELIGIBLE_CODES = frozenset({
@@ -26,8 +37,12 @@ UPSTREAM_1155_COOLDOWN_THRESHOLD = 2
 UPSTREAM_GENERIC_COOLDOWN_THRESHOLD = 3
 UPSTREAM_1155_COOLDOWN_S = 120.0
 UPSTREAM_GENERIC_COOLDOWN_S = 90.0
+UPSTREAM_503_BACKOFF_BASE_S = 8.0
+UPSTREAM_503_BACKOFF_MAX_S = 60.0
+UPSTREAM_503_COOLDOWN_REASON = "503 过载"
 RENEW_TRIGGER_CODES = frozenset({"session_expired", "auth_error"})
-UPSTREAM_COOLDOWN_REASONS = frozenset({"连续1155·需续期", "连续上游报错"})
+UPSTREAM_COOLDOWN_REASONS = frozenset({"连续1155·需续期", "连续上游报错", UPSTREAM_503_COOLDOWN_REASON})
+_DISCONNECT_POLL_S = 0.2
 
 
 def format_safe_upstream_error(error_code: int | None = None, http_status: int | None = None) -> str:
@@ -37,6 +52,14 @@ def format_safe_upstream_error(error_code: int | None = None, http_status: int |
     if type(http_status) is int:
         return f"upstream_error(http_{http_status})"
     return "upstream_error"
+
+
+@dataclass
+class SlotLease:
+    alias: str
+    queue_wait_ms: float = 0.0
+    paced_ms: float = 0.0
+    _released: bool = False
 
 
 @dataclass
@@ -50,15 +73,21 @@ class AccountSlot:
     last_error: str = ""
     consecutive_upstream_errors: int = 0
     consecutive_error_1155: int = 0
+    consecutive_503: int = 0
     last_error_code: int | None = None
     needs_renew: bool = False
     renew_reason: str = ""
     error_epoch: int = 0
+    reserved_generations: int = 0
+
+    def in_flight_load(self) -> int:
+        return max(self.reserved_generations, self.service.active_generations)
 
     def clear_error_state(self, *, clear_upstream_cooldown: bool = True) -> None:
         self.last_error = ""
         self.consecutive_upstream_errors = 0
         self.consecutive_error_1155 = 0
+        self.consecutive_503 = 0
         self.last_error_code = None
         self.needs_renew = False
         self.renew_reason = ""
@@ -98,11 +127,36 @@ class AccountPool:
         auto_failover: bool = True,
         load_balance: bool = True,
         port: int = 48963,
+        per_account_concurrency: int = 2,
+        min_interval_s: float = 0.0,
+        pacing_jitter_s: float = 0.0,
+        post_finish_gap_s: float = 0.0,
+        max_queue_depth: int = 0,
+        queue_timeout_s: float = 0.0,
+        backoff_503_base_s: float = UPSTREAM_503_BACKOFF_BASE_S,
+        backoff_503_max_s: float = UPSTREAM_503_BACKOFF_MAX_S,
+        reserved_accounts: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
     ):
         self.fixture_port = fixture_port
         self.auto_failover = auto_failover
         self.load_balance = load_balance
         self.port = port
+        self.per_account_concurrency = max(1, min(4, int(per_account_concurrency)))
+        self.min_interval_s = max(0.0, float(min_interval_s))
+        self.pacing_jitter_s = max(0.0, float(pacing_jitter_s))
+        self.post_finish_gap_s = max(0.0, float(post_finish_gap_s))
+        self.max_queue_depth = max(0, int(max_queue_depth))
+        self.queue_timeout_s = max(0.0, float(queue_timeout_s))
+        self.backoff_503_base_s = max(0.01, float(backoff_503_base_s))
+        self.backoff_503_max_s = max(self.backoff_503_base_s, float(backoff_503_max_s))
+        self.reserved_aliases: frozenset[str] = frozenset(
+            a.strip() for a in (reserved_accounts or ()) if isinstance(a, str) and a.strip()
+        )
+        self._reserved_fallback_warned = False
+        self._sched_waiters: list[asyncio.Event] = []
+        self._queued_by_scope: dict[str, int] = {}
+        self._queued_total = 0
+
         self.slots: list[AccountSlot] = []
         self._by_alias: dict[str, AccountSlot] = {}
         self.active_alias: str = ""
@@ -126,9 +180,19 @@ class AccountPool:
         self.event_log: deque[dict[str, Any]] = deque(maxlen=60)
         self.last_notice = "就绪"
 
+    def _notify_scheduler(self) -> None:
+        if not self._sched_waiters:
+            return
+        for ev in list(self._sched_waiters):
+            ev.set()
+
     def add_slot(self, alias: str, psid: str, psidts: str, jar: dict[str, str]) -> AccountSlot:
         clean_alias = (alias or "main").strip()[:24] or "main"
-        svc = GeminiService(self.fixture_port, alias=clean_alias)
+        svc = GeminiService(
+            self.fixture_port,
+            alias=clean_alias,
+            max_concurrency=self.per_account_concurrency,
+        )
         slot = AccountSlot(alias=clean_alias, psid=psid, psidts=psidts, jar=dict(jar or {}), service=svc)
         if clean_alias in self._by_alias:
             old = self._by_alias[clean_alias]
@@ -140,6 +204,44 @@ class AccountPool:
         if not self.active_alias:
             self.active_alias = clean_alias
         return slot
+
+    def validate_reserved_accounts(self) -> bool:
+        """Check GPOOL_RESERVED_ACCOUNTS safety; warn and fall back if all slots are reserved."""
+        if not self.reserved_aliases or not self.slots:
+            return True
+        non_reserved = [s for s in self.slots if s.alias not in self.reserved_aliases]
+        if non_reserved:
+            return True
+        if not self._reserved_fallback_warned:
+            self._reserved_fallback_warned = True
+            msg = "警告: GPOOL_RESERVED_ACCOUNTS 覆盖了全部账号，已回退保留默认池可用"
+            self.last_notice = msg
+            self.append_log(
+                method="SYS",
+                path="/pool/config",
+                account=self.active_alias or self.slots[0].alias,
+                model="-",
+                status_code=200,
+                status_text="warn",
+                latency_s=0.0,
+                note=msg,
+            )
+        return False
+
+    def default_pool_slots(self) -> list[AccountSlot]:
+        """Slots eligible for unscoped /v1 requests (excluding reserved slots unless all slots are reserved)."""
+        if not self.reserved_aliases or not self.slots:
+            return list(self.slots)
+        non_reserved = [s for s in self.slots if s.alias not in self.reserved_aliases]
+        if non_reserved:
+            return non_reserved
+        self.validate_reserved_accounts()
+        return list(self.slots)
+
+    def scoped_slots(self, allowed_aliases: tuple[str, ...] | None = None) -> list[AccountSlot]:
+        if allowed_aliases is None:
+            return self.default_pool_slots()
+        return [self._by_alias[a] for a in allowed_aliases if a in self._by_alias]
 
     def get_slot(self, alias: str | None = None) -> AccountSlot | None:
         key = alias or self.active_alias
@@ -253,8 +355,12 @@ class AccountPool:
         return self._prewarm_task
 
     async def activate_initial(self, preferred: str = "") -> str:
+        self.validate_reserved_accounts()
+        default_slots = self.default_pool_slots()
         if preferred and preferred in self._by_alias:
             self.active_alias = preferred
+        elif default_slots:
+            self.active_alias = default_slots[0].alias
         elif self.slots:
             self.active_alias = self.slots[0].alias
         if not self.active_alias:
@@ -347,25 +453,89 @@ class AccountPool:
         self.last_notice = f"账号调度模式已切为: {state_str}"
         return self.load_balance
 
-    def accounts_without_model(self, model: str) -> list[str]:
-        """Active accounts whose discovered models cannot serve the requested model."""
-        return [s.alias for s in self.slots if model and s.service.supports_model(model) is False]
+    def accounts_without_model(self, model: str, *, allowed_aliases: tuple[str, ...] | None = None) -> list[str]:
+        """Active accounts in scope whose discovered models cannot serve the requested model."""
+        candidates = self.scoped_slots(allowed_aliases)
+        return [s.alias for s in candidates if model and s.service.supports_model(model) is False]
 
-    async def _wake_standby_for(self, model: str) -> AccountSlot | None:
+    async def _wake_standby_for(
+        self,
+        model: str,
+        *,
+        candidates: list[AccountSlot] | None = None,
+    ) -> AccountSlot | None:
         """Activate idle standby accounts in order until one can serve the model."""
-        for slot in self.slots:
+        pool_slots = self.slots if candidates is None else candidates
+        for slot in pool_slots:
             if slot.service.state is not SessionState.AWAITING_OPERATOR or not slot.psid:
                 continue
             if await self.ensure_active(slot.alias) == "active" and slot.service.supports_model(model) is not False:
+                self._notify_scheduler()
                 return slot
         return None
 
-    async def select_account_for_request(self, sticky_alias: str | None = None, model: str = "") -> str:
-        """Select optimal account: multi-turn sticky owner first, then LRU staggered load-balancing across healthy slots.
+    async def ensure_scope_ready(
+        self,
+        allowed_aliases: tuple[str, ...] | None = None,
+        *,
+        model: str = "",
+    ) -> None:
+        """Ensure at least one account in the requested scope is active (or fail with that scope's exact error)."""
+        candidates = self.scoped_slots(allowed_aliases)
+        if not candidates:
+            raise detached(MISSING)
+
+        if allowed_aliases is None:
+            cur = self.active_slot
+            if cur is not None and cur in candidates:
+                try:
+                    cur.service.check()
+                    return
+                except UpstreamError as exc:
+                    if exc.code in ("session_expired", "server_verification_required", "session_circuit_open"):
+                        await self.try_failover(cur.alias, exc.code, model=model, allowed_aliases=None)
+                cur = self.active_slot
+                if cur is not None and cur in candidates:
+                    cur.service.check()
+                    return
+            # When active_alias points to a reserved slot outside the default pool, inspect default pool slots directly.
+            if any(s.service.state is SessionState.ACTIVE for s in candidates):
+                return
+            for slot in candidates:
+                if slot.service.state is SessionState.AWAITING_OPERATOR and slot.psid:
+                    if await self.ensure_active(slot.alias) == "active":
+                        self._notify_scheduler()
+                        return
+            candidates[0].service.check()
+            return
+
+        if any(s.service.state is SessionState.ACTIVE for s in candidates):
+            return
+        for slot in candidates:
+            if slot.service.state is SessionState.AWAITING_OPERATOR and slot.psid:
+                if await self.ensure_active(slot.alias) == "active":
+                    self._notify_scheduler()
+                    return
+        candidates[0].service.check()
+
+    async def select_account_for_request(
+        self,
+        sticky_alias: str | None = None,
+        model: str = "",
+        *,
+        allowed_aliases: tuple[str, ...] | None = None,
+    ) -> str:
+        """Select optimal account within scope: sticky owner first, then LRU staggered load-balancing across healthy slots.
 
         Accounts whose discovered models cannot serve the requested model are skipped. Only when no account
         can serve it does the request go to an account anyway, which then reports the model as unavailable.
+        Scoped requests never mutate global `self.active_alias`.
         """
+        candidates = self.scoped_slots(allowed_aliases)
+        if not candidates:
+            return self.active_alias
+        candidate_aliases = {s.alias for s in candidates}
+        is_scoped = allowed_aliases is not None
 
         def serves(slot: AccountSlot) -> bool:
             return not model or slot.service.supports_model(model) is not False
@@ -373,41 +543,47 @@ class AccountPool:
         def healthy(slot: AccountSlot) -> bool:
             return slot.service.state is SessionState.ACTIVE and slot.service.cooldown_remaining_s() == 0
 
-        if sticky_alias:
+        if is_scoped and len(candidates) == 1:
+            only = candidates[0]
+            if only.service.state is SessionState.AWAITING_OPERATOR and only.psid:
+                await self.ensure_active(only.alias)
+            return only.alias
+
+        if sticky_alias and sticky_alias in candidate_aliases:
             sticky = self.get_slot(sticky_alias)
             if sticky is not None and healthy(sticky) and serves(sticky):
                 return sticky.alias
 
-        if not self.load_balance or len(self.slots) <= 1:
-            cur = self.active_slot
+        if (not is_scoped and not self.load_balance) or len(candidates) <= 1:
+            cur = self.active_slot if (not is_scoped and self.active_slot in candidates) else candidates[0]
             if cur is not None and healthy(cur) and serves(cur):
                 return cur.alias
-            if model and len(self.slots) > 1 and (self.auto_failover or cur is None or not serves(cur)):
-                other = next((s for s in self.slots if healthy(s) and serves(s)), None)
+            if model and len(candidates) > 1 and (self.auto_failover or cur is None or not serves(cur)):
+                other = next((s for s in candidates if healthy(s) and serves(s)), None)
                 if other is None:
-                    other = await self._wake_standby_for(model)
+                    other = await self._wake_standby_for(model, candidates=candidates)
                 if other is not None:
                     return other.alias
-            return self.active_alias
+            return cur.alias if cur is not None else self.active_alias
 
         now = time.monotonic()
-        all_healthy = [s for s in self.slots if healthy(s)]
+        all_healthy = [s for s in candidates if healthy(s)]
         healthy_active = [s for s in all_healthy if serves(s)]
         if not healthy_active and model:
-            woken = await self._wake_standby_for(model)
+            woken = await self._wake_standby_for(model, candidates=candidates)
             if woken is not None:
                 healthy_active = [woken]
             else:
-                # No account can serve the model: let one report it as unavailable.
+                # No account in scope can serve the model: let one report it as unavailable.
                 healthy_active = all_healthy
-        # If every active slot is busy or was used within Google's ~10s anti-burst window, lazily wake one IDLE standby.
+        # If every active slot in scope is busy or was used within Google's ~10s anti-burst window, lazily wake one IDLE standby.
         needs_stagger = (not healthy_active) or all(
-            s.service.active_generations > 0 or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
+            s.in_flight_load() > 0 or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
             for s in healthy_active
         )
         if needs_stagger:
             idle_cand = next(
-                (s for s in self.slots if s.service.state is SessionState.AWAITING_OPERATOR and s.psid),
+                (s for s in candidates if s.service.state is SessionState.AWAITING_OPERATOR and s.psid),
                 None,
             )
             if idle_cand is not None:
@@ -426,14 +602,275 @@ class AccountPool:
                     )
 
         if not healthy_active:
-            return self.active_alias
+            return candidates[0].alias if is_scoped else self.active_alias
 
         chosen = min(
             healthy_active,
-            key=lambda s: (s.service.active_generations, s.service.last_used_at),
+            key=lambda s: (s.in_flight_load(), s.service.last_used_at),
         )
-        self.active_alias = chosen.alias
+        if not is_scoped:
+            self.active_alias = chosen.alias
         return chosen.alias
+
+    def _can_enqueue(self, scope_key: str) -> bool:
+        """Per-scope queue admission with dedicated headroom reserved for the unscoped default pool."""
+        if self.max_queue_depth <= 0:
+            return True
+        per_scope_limit = self.max_queue_depth
+        default_guaranteed = max(1, min(8, per_scope_limit // 3))
+        global_limit = per_scope_limit + default_guaranteed
+        default_used = self._queued_by_scope.get("", 0)
+        if scope_key == "":
+            return default_used < per_scope_limit and self._queued_total < global_limit
+        scoped_total = self._queued_total - default_used
+        return self._queued_by_scope.get(scope_key, 0) < per_scope_limit and scoped_total < per_scope_limit
+
+    def release_slot(self, lease: SlotLease | None) -> None:
+        """Release an atomically reserved slot lease and wake waiting requests in FIFO order."""
+        if lease is None or lease._released:
+            return
+        lease._released = True
+        slot = self.get_slot(lease.alias)
+        if slot is not None:
+            slot.reserved_generations = max(0, slot.reserved_generations - 1)
+            if self.post_finish_gap_s > 0.0:
+                slot.service.next_dispatch_at = max(
+                    slot.service.next_dispatch_at,
+                    time.monotonic() + self.post_finish_gap_s,
+                )
+        self._notify_scheduler()
+
+    async def acquire_slot(
+        self,
+        *,
+        sticky_alias: str | None = None,
+        model: str = "",
+        allowed_aliases: tuple[str, ...] | None = None,
+        disconnect_check: Callable[[], Awaitable[bool]] | None = None,
+    ) -> SlotLease:
+        """Centralized pool scheduler: atomically select, reserve, pace, queue, or fast-fail within scope."""
+        is_scoped = allowed_aliases is not None
+        scope_key = "" if not is_scoped else ",".join(sorted(allowed_aliases))
+        start_mono = time.monotonic()
+        deadline = (start_mono + self.queue_timeout_s) if self.queue_timeout_s > 0.0 else None
+        enqueued = False
+        pacing_wait_s = 0.0
+        woken_attempted: set[str] = set()
+
+        def serves(slot: AccountSlot) -> bool:
+            return not model or slot.service.supports_model(model) is not False
+
+        def is_active(slot: AccountSlot) -> bool:
+            return slot.service.state is SessionState.ACTIVE
+
+        def claim(slot: AccountSlot, now_ts: float, *, update_global_active: bool) -> SlotLease:
+            slot.reserved_generations += 1
+            if self.min_interval_s > 0.0:
+                jitter = random.uniform(0.0, self.pacing_jitter_s) if self.pacing_jitter_s > 0.0 else 0.0
+                slot.service.next_dispatch_at = max(now_ts, slot.service.next_dispatch_at) + self.min_interval_s + jitter
+            if update_global_active and not is_scoped:
+                self.active_alias = slot.alias
+            total_wait_ms = max(0.0, (now_ts - start_mono) * 1000.0)
+            return SlotLease(
+                alias=slot.alias,
+                queue_wait_ms=round(total_wait_ms, 1),
+                paced_ms=round(pacing_wait_s * 1000.0, 1),
+            )
+
+        try:
+            while True:
+                if disconnect_check is not None and await disconnect_check():
+                    raise ClientDisconnectedError()
+
+                now = time.monotonic()
+                candidates = self.scoped_slots(allowed_aliases)
+                if not candidates:
+                    return SlotLease(alias=self.active_alias or "main", _released=True)
+
+                # Determine the effective scheduling subset based on scope and load_balance mode.
+                if is_scoped and len(candidates) == 1:
+                    pool_slots = candidates
+                    update_active = False
+                elif not is_scoped and not self.load_balance:
+                    cur = self.active_slot if self.active_slot in candidates else candidates[0]
+                    sticky = self.get_slot(sticky_alias) if (sticky_alias and sticky_alias in {s.alias for s in candidates}) else None
+                    if sticky is not None and is_active(sticky) and sticky.service.cooldown_until <= now and serves(sticky):
+                        pool_slots = [sticky]
+                    elif cur is not None and is_active(cur) and cur.service.cooldown_until <= now and serves(cur):
+                        pool_slots = [cur]
+                    elif model and len(candidates) > 1 and (self.auto_failover or cur is None or not serves(cur)):
+                        pool_slots = candidates
+                    else:
+                        pool_slots = [cur] if cur is not None else candidates
+                    update_active = False
+                else:
+                    pool_slots = candidates
+                    update_active = (not is_scoped) and self.load_balance and len(candidates) > 1
+
+                active_all = [s for s in pool_slots if is_active(s)]
+                active_serving = [s for s in active_all if serves(s)]
+
+                wake_alias: str | None = None
+                if not active_serving and model:
+                    idle_for_model = next(
+                        (
+                            s
+                            for s in pool_slots
+                            if s.service.state is SessionState.AWAITING_OPERATOR
+                            and s.psid
+                            and s.alias not in woken_attempted
+                        ),
+                        None,
+                    )
+                    if idle_for_model is not None:
+                        wake_alias = idle_for_model.alias
+                    elif active_all:
+                        # No account in scope can serve the model: let one report model_unavailable.
+                        active_serving = active_all
+                elif not active_all:
+                    idle_any = next(
+                        (
+                            s
+                            for s in pool_slots
+                            if s.service.state is SessionState.AWAITING_OPERATOR
+                            and s.psid
+                            and s.alias not in woken_attempted
+                        ),
+                        None,
+                    )
+                    if idle_any is not None:
+                        wake_alias = idle_any.alias
+                    else:
+                        # All candidate slots are TRIPPED / CLOSED / MISSING: let operation() raise check().
+                        return SlotLease(alias=pool_slots[0].alias, _released=True)
+
+                if wake_alias is None and len(pool_slots) > 1 and (is_scoped or self.load_balance):
+                    uncooled_tmp = [s for s in active_serving if s.service.cooldown_until <= now]
+                    needs_stagger = (not uncooled_tmp) or all(
+                        s.in_flight_load() > 0 or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
+                        for s in uncooled_tmp
+                    )
+                    if needs_stagger:
+                        idle_stagger = next(
+                            (
+                                s
+                                for s in pool_slots
+                                if s.service.state is SessionState.AWAITING_OPERATOR
+                                and s.psid
+                                and s.alias not in woken_attempted
+                            ),
+                            None,
+                        )
+                        if idle_stagger is not None:
+                            wake_alias = idle_stagger.alias
+
+                if wake_alias is not None:
+                    woken_attempted.add(wake_alias)
+                    st = await self.ensure_active(wake_alias)
+                    if st == "active":
+                        if len(pool_slots) > 1:
+                            self.append_log(
+                                method="SYS",
+                                path="/pool/balance",
+                                account=wake_alias,
+                                model="-",
+                                status_code=200,
+                                status_text="warmed",
+                                latency_s=0.0,
+                                note=f"多号轮流已自动激活备用号 {wake_alias}",
+                            )
+                        self._notify_scheduler()
+                    continue
+
+                uncooled_serving = [s for s in active_serving if s.service.cooldown_until <= now]
+                ready = [
+                    s
+                    for s in uncooled_serving
+                    if s.in_flight_load() < s.service.max_concurrency and now >= s.service.next_dispatch_at
+                ]
+                if ready:
+                    sticky_match = (
+                        next((s for s in ready if s.alias == sticky_alias), None)
+                        if sticky_alias
+                        else None
+                    )
+                    chosen = sticky_match or min(
+                        ready,
+                        key=lambda s: (s.in_flight_load(), s.service.last_used_at),
+                    )
+                    return claim(chosen, now, update_global_active=update_active)
+
+                # Not immediately ready: check whether all eligible slots are cooling or busy/paced.
+                waiting_for_pacing_only = False
+                if not uncooled_serving:
+                    min_cool_s = min(max(0.0, s.service.cooldown_until - now) for s in active_serving)
+                    enforce_cooldown = (
+                        self.queue_timeout_s > 0.0
+                        or self.min_interval_s > 0.0
+                        or self.max_queue_depth > 0
+                        or any(s.service.cooldown_reason == UPSTREAM_503_COOLDOWN_REASON for s in active_serving)
+                    )
+                    if not enforce_cooldown:
+                        # Bare test pool with non-503 cooldown: preserve backward-compatible probe behavior.
+                        chosen = min(
+                            active_serving,
+                            key=lambda s: (s.in_flight_load(), s.service.last_used_at),
+                        )
+                        return claim(chosen, now, update_global_active=update_active)
+                    remaining_budget = (deadline - now) if deadline is not None else 0.0
+                    if deadline is None or min_cool_s > remaining_budget:
+                        raise overload_error(OVERLOADED, retry_after=min_cool_s)
+                    wait_s = min_cool_s
+                else:
+                    if deadline is not None and now >= deadline:
+                        raise overload_error(QUEUE_TIMEOUT, retry_after=max(1.0, self.min_interval_s or 2.0))
+                    paced_waits = [
+                        s.service.next_dispatch_at - now
+                        for s in uncooled_serving
+                        if s.in_flight_load() < s.service.max_concurrency and s.service.next_dispatch_at > now
+                    ]
+                    if paced_waits:
+                        wait_s = min(paced_waits)
+                        waiting_for_pacing_only = True
+                    else:
+                        wait_s = (deadline - now) if deadline is not None else 5.0
+
+                if not enqueued:
+                    if not self._can_enqueue(scope_key):
+                        raise overload_error(QUEUE_FULL, retry_after=max(1.0, self.min_interval_s or 2.0))
+                    self._queued_total += 1
+                    self._queued_by_scope[scope_key] = self._queued_by_scope.get(scope_key, 0) + 1
+                    enqueued = True
+
+                slice_s = wait_s
+                if deadline is not None:
+                    rem = deadline - now
+                    if rem <= 0.0:
+                        raise overload_error(QUEUE_TIMEOUT, retry_after=max(1.0, self.min_interval_s or 2.0))
+                    slice_s = min(slice_s, rem)
+                if disconnect_check is not None:
+                    slice_s = min(slice_s, _DISCONNECT_POLL_S)
+                slice_s = max(0.005, slice_s)
+
+                wait_ev = asyncio.Event()
+                self._sched_waiters.append(wait_ev)
+                t_w0 = time.monotonic()
+                try:
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(wait_ev.wait(), timeout=slice_s)
+                finally:
+                    with suppress(ValueError):
+                        self._sched_waiters.remove(wait_ev)
+                if waiting_for_pacing_only:
+                    pacing_wait_s += max(0.0, time.monotonic() - t_w0)
+        finally:
+            if enqueued:
+                self._queued_total = max(0, self._queued_total - 1)
+                left = self._queued_by_scope.get(scope_key, 0) - 1
+                if left > 0:
+                    self._queued_by_scope[scope_key] = left
+                else:
+                    self._queued_by_scope.pop(scope_key, None)
 
     async def refresh_active_quota(self, *, force: bool = True) -> dict[str, Any]:
         svc = self.active_service
@@ -458,7 +895,7 @@ class AccountPool:
         notice = self.last_notice or ""
         if not alias or alias not in notice:
             return False
-        return any(tag in notice for tag in ("建议续期", "连续1155", "连续上游报错"))
+        return any(tag in notice for tag in ("建议续期", "连续1155", "连续上游报错", "503 过载"))
 
     def record_upstream_success(self, alias: str, *, expected_error_epoch: int | None = None) -> bool:
         """Reset error counters, upstream cooldown, and renew hint if no newer fault occurred since start."""
@@ -471,12 +908,53 @@ class AccountPool:
             slot.needs_renew
             or slot.last_error
             or slot.consecutive_upstream_errors > 0
+            or slot.consecutive_503 > 0
             or slot.service.cooldown_reason in UPSTREAM_COOLDOWN_REASONS
         )
         slot.clear_error_state(clear_upstream_cooldown=True)
         if had_fault and self._notice_targets_slot(slot.alias):
             self.last_notice = f"账号 {slot.alias} 已恢复正常"
+        if had_fault:
+            self._notify_scheduler()
         return True
+
+    def record_upstream_overloaded(
+        self,
+        alias: str,
+        *,
+        retry_after_s: float | None = None,
+    ) -> float:
+        """Record an upstream HTTP 503 overload and apply exponential backoff cooldown without marking needs_renew."""
+        slot = self.get_slot(alias)
+        base = max(0.01, float(self.backoff_503_base_s))
+        cap = max(base, float(self.backoff_503_max_s))
+        if slot is None or slot.service.state is not SessionState.ACTIVE:
+            return max(base, float(retry_after_s or 0.0))
+        slot.error_epoch += 1
+        slot.consecutive_503 += 1
+        slot.last_error_code = None
+        slot.last_error = format_safe_upstream_error(None, 503)
+
+        step = min(cap, base * (2 ** (slot.consecutive_503 - 1)))
+        jitter = random.uniform(0.0, self.pacing_jitter_s) if self.pacing_jitter_s > 0.0 else 0.0
+        backoff = min(cap, step + jitter)
+        if retry_after_s is not None and float(retry_after_s) > backoff:
+            backoff = min(cap * 2.0, float(retry_after_s))
+
+        now = time.monotonic()
+        target_until = now + backoff
+        prev_until = slot.service.cooldown_until
+        slot.service.cooldown_until = max(prev_until, target_until)
+        if slot.needs_renew:
+            if not slot.service.cooldown_reason:
+                slot.service.cooldown_reason = "连续1155·需续期"
+        elif prev_until > target_until and slot.service.cooldown_reason:
+            pass
+        else:
+            slot.service.cooldown_reason = UPSTREAM_503_COOLDOWN_REASON
+            self.last_notice = f"{slot.alias} 上游 503 过载，退避 {max(1, int(round(backoff)))}s"
+        self._notify_scheduler()
+        return backoff
 
     def record_upstream_error(
         self,
@@ -540,6 +1018,11 @@ class AccountPool:
             failed.last_error = error_code
             failed.needs_renew = True
             failed.renew_reason = "会话已失效"
+        elif error_code == "upstream_overloaded":
+            if failed.service.cooldown_remaining_s() == 0:
+                self.record_upstream_overloaded(failed_alias)
+            elif not failed.last_error:
+                failed.last_error = format_safe_upstream_error(None, 503)
         elif error_code == "upstream_error":
             if failed.service.cooldown_remaining_s() == 0:
                 failed.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
@@ -551,19 +1034,29 @@ class AccountPool:
             failed.last_error = error_code
         return failed
 
-    async def try_failover(self, failed_alias: str, error_code: str, model: str = "") -> str | None:
-        """Mark failed slot cooling/expired and lazily activate the next healthy account if Auto-Failover is ON."""
+    async def try_failover(
+        self,
+        failed_alias: str,
+        error_code: str,
+        model: str = "",
+        *,
+        allowed_aliases: tuple[str, ...] | None = None,
+    ) -> str | None:
+        """Mark failed slot cooling/expired and lazily activate the next healthy account within scope."""
         failed = self.record_failover_fault(failed_alias, error_code)
+        is_scoped = allowed_aliases is not None
+        candidates = self.scoped_slots(allowed_aliases)
 
-        if not self.auto_failover or len(self.slots) <= 1:
+        if not self.auto_failover or len(candidates) <= 1:
             return None
 
         async with self._switch_lock:
-            # Another concurrent request may have already switched away from failed_alias.
-            if self.active_alias != failed_alias:
+            # Another concurrent request may have already switched away from failed_alias (unscoped default pool only).
+            if not is_scoped and self.active_alias != failed_alias:
                 cur = self.active_slot
                 if (
                     cur is not None
+                    and cur in candidates
                     and cur.service.state is SessionState.ACTIVE
                     and cur.service.cooldown_remaining_s() == 0
                     and (not model or cur.service.supports_model(model) is not False)
@@ -571,12 +1064,17 @@ class AccountPool:
                     return cur.alias
 
             start_idx = 0
-            for ix, s in enumerate(self.slots):
+            found_failed = False
+            for ix, s in enumerate(candidates):
                 if s.alias == failed_alias:
                     start_idx = ix
+                    found_failed = True
                     break
 
-            ordered = [self.slots[(start_idx + offset) % len(self.slots)] for offset in range(1, len(self.slots))]
+            if found_failed:
+                ordered = [candidates[(start_idx + offset) % len(candidates)] for offset in range(1, len(candidates))]
+            else:
+                ordered = [s for s in candidates if s.alias != failed_alias]
             # Prefer clean accounts before accounts already flagged as needing renewal.
             ordered.sort(key=lambda s: 1 if s.effective_renew_state()[0] else 0)
             for cand in ordered:
@@ -588,16 +1086,21 @@ class AccountPool:
                 if status == "active" and model and cand.service.supports_model(model) is False:
                     continue
                 if status == "active":
-                    self.active_alias = cand.alias
+                    if not is_scoped:
+                        self.active_alias = cand.alias
                     self.failover_count += 1
                     status_code_log = (
-                        429
-                        if error_code in ("rate_limited", "usage_limit")
-                        else (502 if error_code == "upstream_error" else 403)
+                        503
+                        if error_code == "upstream_overloaded"
+                        else (
+                            429
+                            if error_code in ("rate_limited", "usage_limit")
+                            else (502 if error_code == "upstream_error" else 403)
+                        )
                     )
                     err_label = (
                         failed.last_error
-                        if (failed is not None and error_code == "upstream_error" and failed.last_error)
+                        if (failed is not None and error_code in ("upstream_error", "upstream_overloaded") and failed.last_error)
                         else error_code
                     )
                     self.append_log(
@@ -614,6 +1117,7 @@ class AccountPool:
                         self.last_notice = f"{failed_alias} ({err_label}) -> 已切至 {cand.alias}；建议续期: {failed_alias} (↑/↓选中按 F2)"
                     else:
                         self.last_notice = f"{failed_alias} ({err_label}) -> 已自动切换至 {cand.alias}"
+                    self._notify_scheduler()
                     return cand.alias
         return None
 
@@ -689,13 +1193,14 @@ class AccountPool:
         expected_error_epoch: int | None = None,
     ) -> None:
         self.in_flight.pop(req_id, None)
+        is_client_cancel = status_code == 499
         self.total_requests += 1
         ok = 200 <= status_code < 400
-        if not ok:
+        if not ok and not is_client_cancel:
             self.failed_requests += 1
         if is_local_title:
             self.local_title_count += 1
-        else:
+        elif not is_client_cancel:
             if total_s is not None and total_s >= 0:
                 self.global_latencies.append(total_s)
             if tokens_est > 0:
@@ -712,7 +1217,7 @@ class AccountPool:
                     m_bucket = model.split("-")[-1].capitalize()
                 self.model_counts[m_bucket] = self.model_counts.get(m_bucket, 0) + 1
         slot = self.get_slot(account)
-        if slot is not None and not is_local_title:
+        if slot is not None and not is_local_title and not is_client_cancel:
             slot.service.record_outcome(total_s, ok)
             if ok:
                 self.record_upstream_success(account, expected_error_epoch=expected_error_epoch)
@@ -845,9 +1350,11 @@ class AccountPool:
                 "cooldown_reason": svc.cooldown_reason,
                 "last_error": slot.last_error,
                 "consecutive_upstream_errors": slot.consecutive_upstream_errors,
+                "consecutive_503": slot.consecutive_503,
                 "last_error_code": slot.last_error_code,
                 "needs_renew": needs_renew,
                 "renew_reason": renew_reason,
+                "reserved": slot.alias in self.reserved_aliases,
             })
 
         total_model_hits = sum(self.model_counts.values())
@@ -891,6 +1398,8 @@ class AccountPool:
             "p95_latency_s": p95_lat,
             "total_requests": self.total_requests,
             "failed_requests": self.failed_requests,
+            "queued_requests": self._queued_total,
+            "reserved_accounts": sorted(self.reserved_aliases),
             "error_rate": err_rate,
             "success_rate": succ_rate,
             "local_title_count": self.local_title_count,

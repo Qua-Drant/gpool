@@ -1,18 +1,36 @@
 """Stable OpenAI error codes with fixed, credential-free messages."""
 
+import math
+import os
+
 from gemini_webapi.exceptions import (
-    AuthError, MissingSessionError, ModelInvalidError, ServerVerificationRequired,
+    APIError, AuthError, MissingSessionError, ModelInvalidError, ServerVerificationRequired,
     TemporarilyBlockedError, TimeoutError as GeminiTimeoutError, UsageLimitExceededError,
 )
 
 
+class ClientDisconnectedError(Exception):
+    """Raised when a non-streaming client disconnects while waiting in the local gateway queue."""
+
+
 class UpstreamError(Exception):
-    def __init__(self, message: str, status_code: int, code: str, *, cause=None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int,
+        code: str,
+        *,
+        cause=None,
+        retry_after: int | None = None,
+        should_retry: bool = False,
+    ):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.code = code
         self.cause = cause
+        self.retry_after = retry_after
+        self.should_retry = should_retry
 
     def payload(self) -> dict:
         info = {"message": self.message, "type": "upstream_error", "code": self.code,
@@ -31,9 +49,30 @@ USAGE = UpstreamError("The Gemini account usage limit was reached. The session h
 RATE = UpstreamError("Gemini rate-limited the request. The session has stopped.", 429, "rate_limited")
 TIMEOUT = UpstreamError("The upstream response timed out. The session has stopped.", 504, "upstream_timeout")
 UNAVAILABLE = UpstreamError("The requested model was unavailable for this account.", 400, "model_unavailable")
+OVERLOADED = UpstreamError("The upstream service is temporarily overloaded. Retry shortly.", 503, "upstream_overloaded")
+QUEUE_FULL = UpstreamError("The local gateway request queue is full. Retry shortly.", 503, "gateway_queue_full")
+QUEUE_TIMEOUT = UpstreamError("Timed out waiting in the local gateway queue. Retry shortly.",
+                              503, "gateway_queue_timeout")
 FAILED = UpstreamError("The upstream request failed. The session has stopped.", 502, "upstream_error")
 BLOCKED = UpstreamError("The session is stopped. Provide a new session in the local operator console.",
                         423, "session_circuit_open")
+
+
+def retryable_503_enabled() -> bool:
+    raw = os.environ.get("GPOOL_RETRYABLE_503", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def overload_error(base: UpstreamError, *, retry_after: float | int | None = None) -> UpstreamError:
+    ra = max(1, math.ceil(float(retry_after))) if (retry_after is not None and float(retry_after) > 0) else 1
+    return UpstreamError(
+        base.message,
+        base.status_code,
+        base.code,
+        cause=base.cause,
+        retry_after=ra,
+        should_retry=retryable_503_enabled(),
+    )
 
 
 def classify_upstream(exc: Exception) -> UpstreamError:
@@ -51,6 +90,8 @@ def classify_upstream(exc: Exception) -> UpstreamError:
         return TIMEOUT
     if isinstance(exc, ModelInvalidError):
         return UNAVAILABLE
+    if isinstance(exc, APIError) and getattr(exc, "status_code", None) == 503:
+        return OVERLOADED
     return FAILED
 
 
@@ -63,7 +104,14 @@ def circuit_open(error: UpstreamError) -> UpstreamError:
 
 def detached(error: UpstreamError) -> UpstreamError:
     # Exceptions used as state must never hold request tracebacks or cookie-bearing locals.
-    return UpstreamError(error.message, error.status_code, error.code, cause=error.cause)
+    return UpstreamError(
+        error.message,
+        error.status_code,
+        error.code,
+        cause=error.cause,
+        retry_after=error.retry_after,
+        should_retry=error.should_retry,
+    )
 
 
 def _underlying(exc: BaseException) -> BaseException:
