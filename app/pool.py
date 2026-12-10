@@ -27,6 +27,7 @@ UPSTREAM_GENERIC_COOLDOWN_THRESHOLD = 3
 UPSTREAM_1155_COOLDOWN_S = 120.0
 UPSTREAM_GENERIC_COOLDOWN_S = 90.0
 RENEW_TRIGGER_CODES = frozenset({"session_expired", "auth_error"})
+UPSTREAM_COOLDOWN_REASONS = frozenset({"连续1155·需续期", "连续上游报错"})
 
 
 def format_safe_upstream_error(error_code: int | None = None, http_status: int | None = None) -> str:
@@ -52,14 +53,18 @@ class AccountSlot:
     last_error_code: int | None = None
     needs_renew: bool = False
     renew_reason: str = ""
+    error_epoch: int = 0
 
-    def clear_error_state(self) -> None:
+    def clear_error_state(self, *, clear_upstream_cooldown: bool = True) -> None:
         self.last_error = ""
         self.consecutive_upstream_errors = 0
         self.consecutive_error_1155 = 0
         self.last_error_code = None
         self.needs_renew = False
         self.renew_reason = ""
+        if clear_upstream_cooldown and self.service.cooldown_reason in UPSTREAM_COOLDOWN_REASONS:
+            self.service.cooldown_until = 0.0
+            self.service.cooldown_reason = ""
 
     def effective_renew_state(self, badge: str | None = None) -> tuple[bool, str]:
         st = badge if badge is not None else self.status_badge()
@@ -177,6 +182,7 @@ class AccountPool:
                     slot.service.schedule_idle_quota_refresh(delay_s=5.0)
                 return "active"
             slot.last_error = status
+            slot.error_epoch += 1
             if status in RENEW_TRIGGER_CODES:
                 slot.needs_renew = True
                 slot.renew_reason = "会话已失效"
@@ -444,12 +450,33 @@ class AccountPool:
             self.last_notice = f"{svc.alias} 额度已同步 (5h: {p5} · 周: {pw})"
         return res
 
-    def record_upstream_success(self, alias: str) -> None:
-        """Reset consecutive error counters and clear any renew hint once an account serves a request."""
+    def slot_error_epoch(self, alias: str) -> int:
+        slot = self.get_slot(alias)
+        return slot.error_epoch if slot is not None else 0
+
+    def _notice_targets_slot(self, alias: str) -> bool:
+        notice = self.last_notice or ""
+        if not alias or alias not in notice:
+            return False
+        return any(tag in notice for tag in ("建议续期", "连续1155", "连续上游报错"))
+
+    def record_upstream_success(self, alias: str, *, expected_error_epoch: int | None = None) -> bool:
+        """Reset error counters, upstream cooldown, and renew hint if no newer fault occurred since start."""
         slot = self.get_slot(alias)
         if slot is None:
-            return
-        slot.clear_error_state()
+            return False
+        if expected_error_epoch is not None and slot.error_epoch != expected_error_epoch:
+            return False
+        had_fault = bool(
+            slot.needs_renew
+            or slot.last_error
+            or slot.consecutive_upstream_errors > 0
+            or slot.service.cooldown_reason in UPSTREAM_COOLDOWN_REASONS
+        )
+        slot.clear_error_state(clear_upstream_cooldown=True)
+        if had_fault and self._notice_targets_slot(slot.alias):
+            self.last_notice = f"账号 {slot.alias} 已恢复正常"
+        return True
 
     def record_upstream_error(
         self,
@@ -464,6 +491,7 @@ class AccountPool:
             return False
         err_code = error_code if type(error_code) is int else None
         http_code = http_status if type(http_status) is int else None
+        slot.error_epoch += 1
         slot.consecutive_upstream_errors += 1
         slot.last_error_code = err_code
         slot.last_error = format_safe_upstream_error(err_code, http_code)
@@ -474,7 +502,7 @@ class AccountPool:
 
         now = time.monotonic()
         if slot.consecutive_error_1155 >= UPSTREAM_1155_COOLDOWN_THRESHOLD:
-            slot.service.cooldown_until = now + UPSTREAM_1155_COOLDOWN_S
+            slot.service.cooldown_until = max(slot.service.cooldown_until, now + UPSTREAM_1155_COOLDOWN_S)
             slot.service.cooldown_reason = "连续1155·需续期"
             slot.needs_renew = True
             slot.renew_reason = "连续1155报错"
@@ -482,36 +510,50 @@ class AccountPool:
             return True
 
         if slot.consecutive_upstream_errors >= UPSTREAM_GENERIC_COOLDOWN_THRESHOLD:
-            slot.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
-            slot.service.cooldown_reason = "连续上游报错"
-            self.last_notice = f"{slot.alias} 连续上游报错已冷却 {int(UPSTREAM_GENERIC_COOLDOWN_S)}s"
+            slot.service.cooldown_until = max(slot.service.cooldown_until, now + UPSTREAM_GENERIC_COOLDOWN_S)
+            if slot.needs_renew:
+                slot.service.cooldown_reason = "连续1155·需续期"
+                self.last_notice = f"{slot.alias} 连续1155报错已冷却，建议续期: {slot.alias} (↑/↓选中按 F2)"
+            else:
+                slot.service.cooldown_reason = "连续上游报错"
+                self.last_notice = f"{slot.alias} 连续上游报错已冷却 {int(UPSTREAM_GENERIC_COOLDOWN_S)}s"
             return True
 
         return False
 
+    def record_failover_fault(self, failed_alias: str, error_code: str) -> AccountSlot | None:
+        """Apply cooldown / renew markers to a failed slot without switching accounts."""
+        failed = self.get_slot(failed_alias)
+        if failed is None:
+            return None
+        now = time.monotonic()
+        if error_code == "rate_limited":
+            failed.service.cooldown_until = max(failed.service.cooldown_until, now + 45.0)
+            if not failed.needs_renew:
+                failed.service.cooldown_reason = "429 限流"
+        elif error_code == "usage_limit":
+            failed.service.cooldown_until = max(failed.service.cooldown_until, now + 300.0)
+            if not failed.needs_renew:
+                failed.service.cooldown_reason = "额度耗尽"
+        elif error_code in RENEW_TRIGGER_CODES:
+            failed.error_epoch += 1
+            failed.last_error = error_code
+            failed.needs_renew = True
+            failed.renew_reason = "会话已失效"
+        elif error_code == "upstream_error":
+            if failed.service.cooldown_remaining_s() == 0:
+                failed.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
+                failed.service.cooldown_reason = "连续1155·需续期" if failed.needs_renew else "连续上游报错"
+            if not failed.last_error:
+                failed.last_error = "upstream_error"
+        else:
+            failed.error_epoch += 1
+            failed.last_error = error_code
+        return failed
+
     async def try_failover(self, failed_alias: str, error_code: str, model: str = "") -> str | None:
         """Mark failed slot cooling/expired and lazily activate the next healthy account if Auto-Failover is ON."""
-        failed = self.get_slot(failed_alias)
-        if failed is not None:
-            now = time.monotonic()
-            if error_code == "rate_limited":
-                failed.service.cooldown_until = now + 45.0
-                failed.service.cooldown_reason = "429 限流"
-            elif error_code == "usage_limit":
-                failed.service.cooldown_until = now + 300.0
-                failed.service.cooldown_reason = "额度耗尽"
-            elif error_code in RENEW_TRIGGER_CODES:
-                failed.last_error = error_code
-                failed.needs_renew = True
-                failed.renew_reason = "会话已失效"
-            elif error_code == "upstream_error":
-                if failed.service.cooldown_remaining_s() == 0:
-                    failed.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
-                    failed.service.cooldown_reason = "连续上游报错"
-                if not failed.last_error:
-                    failed.last_error = "upstream_error"
-            else:
-                failed.last_error = error_code
+        failed = self.record_failover_fault(failed_alias, error_code)
 
         if not self.auto_failover or len(self.slots) <= 1:
             return None
@@ -644,6 +686,7 @@ class AccountPool:
         note: str = "",
         is_local_title: bool = False,
         tokens_est: int = 0,
+        expected_error_epoch: int | None = None,
     ) -> None:
         self.in_flight.pop(req_id, None)
         self.total_requests += 1
@@ -672,7 +715,7 @@ class AccountPool:
         if slot is not None and not is_local_title:
             slot.service.record_outcome(total_s, ok)
             if ok:
-                slot.clear_error_state()
+                self.record_upstream_success(account, expected_error_epoch=expected_error_epoch)
                 if self.fixture_port is None and slot.service.state is SessionState.ACTIVE:
                     slot.service.schedule_idle_quota_refresh(delay_s=5.0)
         self.append_log(

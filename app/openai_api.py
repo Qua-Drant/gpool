@@ -460,6 +460,7 @@ async def chat_frames(
                 total_s=diag.get("total_s"),
                 note=" ".join(note_parts),
                 tokens_est=tokens_est,
+                expected_error_epoch=diag.get("error_epoch"),
             )
     yield b"data: [DONE]\n\n"
 
@@ -617,6 +618,7 @@ async def chat_completions(request: Request):
                     total_s=diag.get("total_s"),
                     note=note,
                     tokens_est=tokens_est,
+                    expected_error_epoch=diag.get("error_epoch"),
                 )
 
     published = [False]

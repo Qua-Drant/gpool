@@ -683,9 +683,12 @@ async def run_generation(
     # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
     extra_used = False
     upstream_failover_used = False
-    for _ in range(max_attempts):
+    failover_used = False
+    for attempt in range(max_attempts):
+        attempt_error_epoch = service.slot_error_epoch(used_alias) if hasattr(service, "slot_error_epoch") else None
         if diag is not None:
             diag["account"] = used_alias
+            diag["error_epoch"] = attempt_error_epoch
         if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
             service.in_flight[req_id]["account"] = used_alias
         try:
@@ -752,7 +755,7 @@ async def run_generation(
                 _note_stream_end(diag, chat_obj)
                 _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
                 if hasattr(service, "record_upstream_success"):
-                    service.record_upstream_success(used_alias)
+                    service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
                 return final_res
         except UpstreamError as exc:
             if exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
@@ -766,27 +769,34 @@ async def run_generation(
                     should_failover
                     and not extra_used
                     and not upstream_failover_used
+                    and not failover_used
+                    and attempt + 1 < max_attempts
                     and hasattr(service, "try_failover")
                 ):
                     next_alias = await service.try_failover(used_alias, exc.code, model=requested)
                     if next_alias:
                         extra_used = True
                         upstream_failover_used = True
+                        failover_used = True
                         if diag is not None:
                             diag["failover_from"] = used_alias
                             diag["account"] = next_alias
                         used_alias = next_alias
                         continue
             elif exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
-                next_alias = await service.try_failover(used_alias, exc.code, model=requested)
-                if next_alias:
-                    if diag is not None:
-                        diag["failover_from"] = used_alias
-                        diag["account"] = next_alias
-                    used_alias = next_alias
-                    continue
+                if not upstream_failover_used and attempt + 1 < max_attempts:
+                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    if next_alias:
+                        failover_used = True
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = next_alias
+                        used_alias = next_alias
+                        continue
+                elif hasattr(service, "record_failover_fault"):
+                    service.record_failover_fault(used_alias, exc.code)
             raise
-    raise ValueError("No healthy account available for generation.")
+    raise UpstreamError("No healthy account available for generation.", 502, "upstream_error")
 
 
 async def stream_generation(
@@ -809,9 +819,12 @@ async def stream_generation(
     # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
     extra_used = False
     upstream_failover_used = False
-    for _ in range(max_attempts):
+    failover_used = False
+    for attempt in range(max_attempts):
+        attempt_error_epoch = service.slot_error_epoch(used_alias) if hasattr(service, "slot_error_epoch") else None
         if diag is not None:
             diag["account"] = used_alias
+            diag["error_epoch"] = attempt_error_epoch
         if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
             service.in_flight[req_id]["account"] = used_alias
         yielded_any = False
@@ -932,7 +945,7 @@ async def stream_generation(
                     _note_stream_end(diag, chat_obj)
                     _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
                     if hasattr(service, "record_upstream_success"):
-                        service.record_upstream_success(used_alias)
+                        service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
                     yielded_any = True
                     yield (final_res, True)
                     return
@@ -949,23 +962,31 @@ async def stream_generation(
                     and not yielded_any
                     and not extra_used
                     and not upstream_failover_used
+                    and not failover_used
+                    and attempt + 1 < max_attempts
                     and hasattr(service, "try_failover")
                 ):
                     next_alias = await service.try_failover(used_alias, exc.code, model=requested)
                     if next_alias:
                         extra_used = True
                         upstream_failover_used = True
+                        failover_used = True
                         if diag is not None:
                             diag["failover_from"] = used_alias
                             diag["account"] = next_alias
                         used_alias = next_alias
                         continue
             elif not yielded_any and exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
-                next_alias = await service.try_failover(used_alias, exc.code, model=requested)
-                if next_alias:
-                    if diag is not None:
-                        diag["failover_from"] = used_alias
-                        diag["account"] = next_alias
-                    used_alias = next_alias
-                    continue
+                if not upstream_failover_used and attempt + 1 < max_attempts:
+                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    if next_alias:
+                        failover_used = True
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = next_alias
+                        used_alias = next_alias
+                        continue
+                elif hasattr(service, "record_failover_fault"):
+                    service.record_failover_fault(used_alias, exc.code)
             raise
+    raise UpstreamError("No healthy account available for generation.", 502, "upstream_error")

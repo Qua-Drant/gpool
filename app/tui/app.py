@@ -248,6 +248,13 @@ class DashboardTUI:
 
     def render_step(self, cols: int, rows: int, *, stream=None) -> bool:
         """Render one frame and write via DEC 2026 sync output only when content/size/title changed."""
+        now = time.monotonic()
+        if self._pending_exit_action is not None and now > self._pending_exit_until:
+            self._clear_pending_exit()
+        if self.ui.interactive_notice and now > self.ui.interactive_notice_until:
+            self.ui.interactive_notice = ""
+            self.ui.interactive_notice_until = 0.0
+
         cur_size = (cols, rows)
         size_changed = cur_size != self._last_size
         cur_alias = self.pool.active_alias or "main"
@@ -322,10 +329,20 @@ class DashboardTUI:
     def stop(self) -> None:
         self._stop.set()
 
+    def _mark_interactive_notice(self, msg: str | None = None, *, ttl_s: float = 2.5) -> None:
+        text = str(self.pool.last_notice if msg is None else msg)
+        if msg is not None:
+            self.pool.last_notice = text
+        self.ui.interactive_notice = text
+        self.ui.interactive_notice_until = time.monotonic() + ttl_s
+
     def _clear_pending_exit(self) -> bool:
         had = self._pending_exit_action is not None
         self._pending_exit_action = None
         self._pending_exit_until = 0.0
+        self.ui.pending_exit_action = None
+        self.ui.pending_exit_until = 0.0
+        self.ui.pending_exit_notice = ""
         return had
 
     def _request_exit(self, action: str) -> None:
@@ -338,9 +355,13 @@ class DashboardTUI:
                 self._pending_exit_action = action
                 self._pending_exit_until = now + 3.0
                 if action == "add_refresh":
-                    self.pool.last_notice = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 F2/A 确认中断并续期 (按 ESC 取消)"
+                    msg = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 F2/A 确认中断并续期 (按 ESC 取消)"
                 else:
-                    self.pool.last_notice = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 Q 确认退出 (按 ESC 取消)"
+                    msg = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 Q 确认退出 (按 ESC 取消)"
+                self.pool.last_notice = msg
+                self.ui.pending_exit_action = action
+                self.ui.pending_exit_until = self._pending_exit_until
+                self.ui.pending_exit_notice = msg
                 self._dirty.set()
                 return
         else:
@@ -395,7 +416,7 @@ class DashboardTUI:
             still_valid = was_pending and time.monotonic() <= self._pending_exit_until
             self._clear_pending_exit()
             if still_valid:
-                self.pool.last_notice = "已取消退出操作"
+                self._mark_interactive_notice("已取消退出操作")
                 self._dirty.set()
                 return
             if self.ui.active_tab != 1:
@@ -458,11 +479,13 @@ class DashboardTUI:
         if vk == VK_F5:
             self._clear_pending_exit()
             self.pool.toggle_load_balance()
+            self._mark_interactive_notice()
             self._dirty.set()
             return
         if vk == VK_F6:
             self._clear_pending_exit()
             self.pool.toggle_auto_failover()
+            self._mark_interactive_notice()
             self._dirty.set()
             return
         if vk == VK_F9:
@@ -525,16 +548,19 @@ class DashboardTUI:
         if ch in ("l", "L"):
             self._clear_pending_exit()
             self.pool.toggle_load_balance()
+            self._mark_interactive_notice()
             self._dirty.set()
             return
         if ch in ("f", "F"):
             self._clear_pending_exit()
             self.pool.toggle_auto_failover()
+            self._mark_interactive_notice()
             self._dirty.set()
             return
         if ch in ("c", "C"):
             self._clear_pending_exit()
             self.pool.clear_logs()
+            self._mark_interactive_notice()
             self.ui.log_scroll = 0
             self._dirty.set()
             return
@@ -554,9 +580,9 @@ class DashboardTUI:
                 slot = self.pool.slots[self.ui.selected_account]
                 alias = slot.alias
                 if slot.effective_renew_state()[0]:
-                    self.pool.last_notice = f"已选中需续期账号 [{alias}] (按 F2/A 立即续期, 按 Enter 尝试切换)"
+                    self._mark_interactive_notice(f"已选中需续期账号 [{alias}] (按 F2/A 立即续期, 按 Enter 尝试切换)")
                 else:
-                    self.pool.last_notice = f"已选中账号 [{alias}] (按 Enter 设为当前活跃账号, 按 F2/A 续期)"
+                    self._mark_interactive_notice(f"已选中账号 [{alias}] (按 Enter 设为当前活跃账号, 按 F2/A 续期)")
         elif self.ui.active_tab == 3:
             self.ui.log_scroll = max(0, min(self._max_log_scroll(), self.ui.log_scroll + delta))
         elif self.ui.active_tab == 4:
@@ -576,16 +602,18 @@ class DashboardTUI:
             if idx == 0:
                 self._clear_pending_exit()
                 self.pool.toggle_load_balance()
+                self._mark_interactive_notice()
             elif idx == 1:
                 self._clear_pending_exit()
                 self.pool.toggle_auto_failover()
+                self._mark_interactive_notice()
             elif idx == 2:
                 self._clear_pending_exit()
                 self._schedule_quota_refresh()
             elif idx == 3:
                 if from_space:
                     self._clear_pending_exit()
-                    self.pool.last_notice = "添加或续期账号请按 Enter 确认 (Space 仅用于切换开关)"
+                    self._mark_interactive_notice("添加或续期账号请按 Enter 确认 (Space 仅用于切换开关)")
                     return
                 self._request_exit("add_refresh")
 

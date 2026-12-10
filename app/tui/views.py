@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any
 
 from .theme import (
@@ -47,6 +48,11 @@ class UIState:
     tick: int = 0              # incremented every 120ms for smooth animations
     account_scroll: int = 0    # top visible index for account list viewport
     last_log_page_size: int = 10
+    pending_exit_action: str | None = None
+    pending_exit_until: float = 0.0
+    pending_exit_notice: str = ""
+    interactive_notice: str = ""
+    interactive_notice_until: float = 0.0
 
     def clamp(self, snap: dict[str, Any]) -> None:
         n_acc = len(snap.get("accounts") or [])
@@ -284,8 +290,8 @@ def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, wi
 
     lines = [box_top(pal, "账号池 | WEB ACCOUNT POOL", width, right_tag=right_tag)]
     inner = max(24, width - 4)
-    show_idx = width >= 66
-    show_lat = width >= 62
+    show_idx = width >= 69
+    show_lat = width >= 64
 
     c_idx = 3 if show_idx else 0
     c_tier = 5
@@ -784,10 +790,21 @@ def _render_footer(pal: Palette, snap: dict[str, Any], ui: UIState, w: int) -> l
     routing = _is_routing_now(snap)
     cursor = f"{pal.CYAN}█{pal.RESET}" if (not routing or (ui.tick // 4) % 2 == 0) else " "
     notice = str(snap.get("notice") or f"正在监听 :{snap.get('port', 48963)} (↑/↓ 选号, Enter 切换, F2/A 续期)")
+    now = time.monotonic()
+    has_pending_exit = bool(
+        ui.pending_exit_action and (ui.pending_exit_until <= 0.0 or now <= ui.pending_exit_until)
+    )
+    has_fresh_feedback = bool(ui.interactive_notice and now <= ui.interactive_notice_until)
     renew_accounts = _renew_needed_accounts(snap)
-    if renew_accounts and "确认" not in notice:
+    if has_pending_exit:
+        confirm_msg = ui.pending_exit_notice or notice
+        cmd = f"{pal.MINT}{pal.BOLD}gpool{pal.RESET} {pal.CYAN}>{pal.RESET} {pal.AMBER}{pal.BOLD}{confirm_msg}{pal.RESET} {cursor}"
+    elif renew_accounts:
         hint = _format_renew_hint(renew_accounts, compact=(w < 100))
-        if w >= 108 and notice and notice != "就绪" and "建议续期" not in notice:
+        if w < 108 and has_fresh_feedback:
+            names = _format_renew_names(renew_accounts)
+            status_line = f"{pal.TEXT}{ui.interactive_notice}{pal.RESET} {pal.BORDER}|{pal.RESET} {pal.CORAL}! 续期:{names}{pal.RESET}"
+        elif w >= 108 and notice and notice != "就绪" and "建议续期" not in notice:
             status_line = f"{pal.CORAL}{pal.BOLD}! {hint}{pal.RESET} {pal.BORDER}|{pal.RESET} {pal.DIM}{notice}{pal.RESET}"
         else:
             status_line = f"{pal.CORAL}{pal.BOLD}! {hint}{pal.RESET}"

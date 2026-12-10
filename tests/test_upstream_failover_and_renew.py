@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import time
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from gemini_webapi.exceptions import APIError, AuthError
+from gemini_webapi.exceptions import APIError, AuthError, TemporarilyBlockedError
 
 from app import generation
 from app.errors import UpstreamError
@@ -20,7 +21,7 @@ from app.pool import AccountPool
 from app.tools import ToolChoice
 from app.translation import PromptBundle
 from app.tui import DashboardTUI, Palette, UIState, _ANSI_RE, render_frame, vis_width
-from app.tui.app import VK_DOWN, VK_F2
+from app.tui.app import VK_DOWN, VK_ESCAPE, VK_F2, VK_F5
 
 MODEL_PRO = "gemini-neon"
 MODEL_COMMON = "gemini-4-hydrogen"
@@ -81,12 +82,18 @@ class _ScriptedClient:
 
     async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
         step = self._next(prompt, chat)
+        if isinstance(step, tuple) and step[0] == "delay":
+            await asyncio.sleep(step[1])
+            step = step[2]
         if isinstance(step, BaseException):
             raise step
         return _output(step[-1])
 
     async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
         step = self._next(prompt, chat)
+        if isinstance(step, tuple) and step[0] == "delay":
+            await asyncio.sleep(step[1])
+            step = step[2]
         if isinstance(step, BaseException):
             raise step
         for item in step:
@@ -599,3 +606,260 @@ def test_tui_renew_hint_preserves_idle_dedup_dec2026_and_f2_target(monkeypatch):
     assert tui.exit_action == "add_refresh"
     assert tui.exit_target_alias == "alt1"
     assert server.should_exit is True
+
+
+# ---- 9. G1: No bidirectional 429 <-> upstream_error stacking & clean loop exhaustion ----
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_g1_no_bidirectional_429_and_upstream_error_stacking(stream: bool):
+    # Direction A: 429 -> alt2 (2nd 1155) must NOT stack a 3rd call to main
+    pool_a, calls_a = _make_pool([
+        ("alt1", [TemporarilyBlockedError("429")], PRO_MODELS),
+        ("alt2", [APIError("e1155", error_code=1155)], PRO_MODELS),
+        ("main", [["must-not-stack"]], PRO_MODELS),
+    ])
+    pool_a.record_upstream_error("alt2", error_code=1155)
+    with pytest.raises(UpstreamError) as exc_a:
+        await _run(pool_a, MODEL_PRO, stream=stream)
+    assert exc_a.value.status_code == 502
+    assert [c[0] for c in calls_a] == ["alt1", "alt2"]
+    assert pool_a.get_slot("alt2").needs_renew is True
+    assert pool_a.get_slot("alt2").service.cooldown_remaining_s() > 0
+
+    # Direction B: 1155 -> alt2 (429) must NOT stack a 3rd call to main
+    pool_b, calls_b = _make_pool([
+        ("alt1", [APIError("e1155", error_code=1155)], PRO_MODELS),
+        ("alt2", [TemporarilyBlockedError("429")], PRO_MODELS),
+        ("main", [["must-not-stack"]], PRO_MODELS),
+    ])
+    pool_b.record_upstream_error("alt1", error_code=1155)
+    with pytest.raises(UpstreamError) as exc_b:
+        await _run(pool_b, MODEL_PRO, stream=stream)
+    assert exc_b.value.status_code == 429
+    assert [c[0] for c in calls_b] == ["alt1", "alt2"]
+    assert pool_b.get_slot("alt2").service.cooldown_remaining_s() > 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_g1_two_slot_loop_exhaustion_returns_429_and_preserves_needs_renew(stream: bool):
+    pool, calls = _make_pool([
+        ("alt1", [APIError("e1155", error_code=1155), ["never"]], PRO_MODELS),
+        ("alt2", [TemporarilyBlockedError("429")], PRO_MODELS),
+    ])
+    pool.record_upstream_error("alt1", error_code=1155)
+    orig_gen = pool.get_slot("alt2").service.client.generate_content
+    orig_stream = pool.get_slot("alt2").service.client.generate_content_stream
+
+    async def hook_gen(prompt, *, model, temporary, extended_thinking, chat=None):
+        pool.get_slot("alt1").service.cooldown_until = 0.0
+        return await orig_gen(prompt, model=model, temporary=temporary, extended_thinking=extended_thinking, chat=chat)
+
+    async def hook_stream(prompt, *, model, temporary, extended_thinking, chat=None):
+        pool.get_slot("alt1").service.cooldown_until = 0.0
+        async for item in orig_stream(
+            prompt, model=model, temporary=temporary, extended_thinking=extended_thinking, chat=chat
+        ):
+            yield item
+
+    pool.get_slot("alt2").service.client.generate_content = hook_gen
+    pool.get_slot("alt2").service.client.generate_content_stream = hook_stream
+
+    token = "d" * 64
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000), raise_app_exceptions=False)
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        resp = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={
+                "model": MODEL_PRO,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hello world test"}],
+            },
+        )
+    assert [c[0] for c in calls] == ["alt1", "alt2"]
+    assert pool.get_slot("alt1").needs_renew is True
+    assert pool.get_slot("alt1").consecutive_upstream_errors == 2
+    if not stream:
+        assert resp.status_code == 429
+        assert resp.headers.get("x-should-retry") == "false"
+    else:
+        assert resp.status_code == 200
+        assert '"rate_limited"' in resp.text
+        assert '"status":429' in resp.text
+
+
+# ---- 10. G2: Tab 1 120x35 route column must never truncate across 84..148 ----
+
+def test_g2_tab1_120x35_no_route_truncation_and_full_width_sweep(monkeypatch):
+    pool = AccountPool(port=48963)
+    s1 = pool.add_slot("main", "p1", "t1", {})
+    s2 = pool.add_slot("alt1", "p2", "t2", {})
+    s1.service.state = SessionState.ACTIVE
+    s1.service.tier_label = "PRO"
+    s2.service.state = SessionState.ACTIVE
+    s2.service.tier_label = "PRO"
+    fixed_now = 1000.0
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: fixed_now)
+    monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: fixed_now)
+    pool.record_upstream_error("alt1", error_code=1155)
+    pool.record_upstream_error("alt1", error_code=1155)
+    snap = pool.snapshot(include_model_fields=False)
+
+    pal = Palette(truecolor=True)
+    frame_120 = render_frame(snap, 120, 35, ui=UIState(active_tab=1, selected_account=1), pal=pal)
+    plain_120 = _strip_ansi(frame_120)
+    assert "路由 .." not in plain_120
+    assert "120s..." not in plain_120
+    assert "• 100.." not in plain_120
+    assert "120s续期" in plain_120
+    assert "• 100%" in plain_120
+
+    # Sweep all terminal widths 84..148 on Tab 1 and verify route column never gets truncated
+    for cols in range(84, 149):
+        fr = render_frame(snap, cols, 35, ui=UIState(active_tab=1, selected_account=1), pal=pal)
+        pl = _strip_ansi(fr)
+        assert "路由 .." not in pl, f"route header truncated at cols={cols}"
+        assert "120s..." not in pl, f"120s续期 truncated at cols={cols}"
+        assert "• 100.." not in pl, f"route share truncated at cols={cols}"
+
+
+# ---- 11. G3 & S2: Recovery clears upstream cooldown/notice, epoch blocks stale slow-ok, generic error keeps 120s ----
+
+async def test_g3_genuine_recovery_clears_upstream_cooldown_and_stale_notice():
+    pool, _ = _make_pool([
+        ("alt1", [APIError("e1", error_code=1155), APIError("e2", error_code=1155), ["recovered"]], PRO_MODELS),
+    ], auto_failover=False)
+    for _ in range(2):
+        with pytest.raises(UpstreamError):
+            await _run(pool, MODEL_PRO, stream=False)
+
+    alt1 = pool.get_slot("alt1")
+    assert alt1.needs_renew is True
+    assert alt1.service.cooldown_remaining_s() > 0
+    assert "建议续期" in pool.last_notice
+
+    # Genuine later request succeeds -> clears needs_renew, upstream cooldown, and stale renew notice
+    assert await _run(pool, MODEL_PRO, stream=False) == "recovered"
+    snap = pool.snapshot(include_model_fields=False)
+    a1 = snap["accounts"][0]
+    assert a1["status"] == "ACTIVE"
+    assert a1["cooldown_s"] == 0
+    assert a1["cooldown_reason"] == ""
+    assert a1["needs_renew"] is False
+    assert a1["consecutive_upstream_errors"] == 0
+    assert "建议续期" not in snap["notice"]
+
+
+async def test_g3_concurrent_slow_success_cannot_overwrite_newer_1155_fault():
+    pool, _ = _make_pool([
+        ("alt1", [("delay", 0.08, ["slow-ok"]), APIError("e1", error_code=1155), APIError("e2", error_code=1155)], PRO_MODELS),
+        ("main", [["failover-ok"]], PRO_MODELS),
+    ])
+    token = "e" * 64
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        req_a = asyncio.create_task(
+            http.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": MODEL_PRO, "stream": False, "messages": [{"role": "user", "content": "slow req A"}]},
+            )
+        )
+        await asyncio.sleep(0.015)
+        r_b = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL_PRO, "stream": False, "messages": [{"role": "user", "content": "req B"}]},
+        )
+        assert r_b.status_code == 502
+        r_c = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL_PRO, "stream": False, "messages": [{"role": "user", "content": "req C"}]},
+        )
+        assert r_c.status_code == 200
+        assert r_c.json()["choices"][0]["message"]["content"] == "failover-ok"
+
+        r_a = await req_a
+        assert r_a.status_code == 200
+        assert r_a.json()["choices"][0]["message"]["content"] == "slow-ok"
+
+    alt1 = pool.get_slot("alt1")
+    assert alt1.needs_renew is True
+    assert alt1.service.cooldown_remaining_s() > 0
+    assert alt1.service.cooldown_reason == "连续1155·需续期"
+    assert alt1.status_badge() == "COOL"
+
+
+def test_s2_generic_error_during_1155_cooldown_never_shrinks_duration_or_overwrites_reason(monkeypatch):
+    pool = AccountPool(auto_failover=False, port=48963)
+    s1 = pool.add_slot("alt1", "p1", "t1", {})
+    s1.service.state = SessionState.ACTIVE
+    now = [2000.0]
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: now[0])
+
+    pool.record_upstream_error("alt1", error_code=1155)
+    pool.record_upstream_error("alt1", error_code=1155)
+    assert s1.service.cooldown_remaining_s() == 120
+    assert s1.service.cooldown_reason == "连续1155·需续期"
+    assert s1.needs_renew is True
+
+    now[0] = 2005.0
+    pool.record_upstream_error("alt1", error_code=None)
+    assert s1.service.cooldown_remaining_s() == 115
+    assert s1.service.cooldown_reason == "连续1155·需续期"
+    assert s1.needs_renew is True
+
+
+# ---- 12. S1: Explicit exit confirm priority under concurrent 1155 & narrow interactive feedback ----
+
+def test_s1_explicit_exit_confirm_survives_concurrent_1155_and_narrow_feedback(monkeypatch):
+    pool = AccountPool(port=48963)
+    s1 = pool.add_slot("main", "p1", "t1", {})
+    s2 = pool.add_slot("alt1", "p2", "t2", {})
+    s1.service.state = SessionState.ACTIVE
+    s2.service.state = SessionState.TRIPPED
+    pool.begin_request("r1", MODEL_PRO, "main")
+
+    now = [500.0]
+    monkeypatch.setattr("app.tui.app.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.tui.views.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: now[0])
+
+    server = SimpleNamespace(should_exit=False)
+    tui = DashboardTUI(pool, server)
+    pal = Palette(truecolor=True)
+
+    # Start 3s F2 confirmation while in-flight
+    tui.handle_vk(VK_F2)
+    assert tui.ui.pending_exit_action == "add_refresh"
+
+    # Concurrent 1155 overwrites pool.last_notice during the 3s confirm window
+    pool.record_upstream_error("main", error_code=1155)
+    pool.record_upstream_error("main", error_code=1155)
+    fr_confirm = render_frame(pool.snapshot(include_model_fields=False), 120, 35, ui=tui.ui, pal=pal)
+    footer_confirm = _strip_ansi(fr_confirm.splitlines()[-1])
+    assert "确认中断" in footer_confirm
+    assert "建议续期" not in footer_confirm
+
+    # ESC cancels confirm -> interactive feedback shown briefly on narrow (84x24 & 104x28)
+    tui.handle_vk(VK_ESCAPE)
+    assert tui.ui.pending_exit_action is None
+    tui.handle_vk(VK_F5)
+    fr_narrow = render_frame(pool.snapshot(include_model_fields=False), 104, 28, ui=tui.ui, pal=pal)
+    footer_narrow = _strip_ansi(fr_narrow.splitlines()[-1])
+    assert "单号固定" in footer_narrow
+
+    # After interactive feedback TTL expires, full renew hint returns
+    now[0] = 504.0
+    fr_after = render_frame(pool.snapshot(include_model_fields=False), 104, 28, ui=tui.ui, pal=pal)
+    footer_after = _strip_ansi(fr_after.splitlines()[-1])
+    assert "建议续期" in footer_after
+    assert "F2" in footer_after
+
