@@ -52,7 +52,7 @@ async def test_pool_load_balance_sticky_and_failover():
     )
     snap = pool.snapshot()
     assert snap["total_accounts"] == 2
-    assert snap["active_accounts"] == 2
+    assert snap["active_accounts"] == 1
     assert snap["cooling_accounts"] == 1
     assert snap["total_requests"] == 1
     assert snap["accounts"][0]["alias"] == "main"

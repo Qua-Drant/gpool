@@ -7,6 +7,8 @@ import asyncio
 import http.client
 import json
 import logging
+import os
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -25,6 +27,55 @@ BEARER_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CURL_COOKIE_RE = re.compile(r"(?:^|\s)(?:-b|--cookie)\s+(['\"])(.*?)\1", re.S)
 _HDR_COOKIE_RE = re.compile(r"(?:^|[\r\n])\s*(?:(?:-H|--header)\s+['\"]?)?cookie\s*:\s*([^\r\n'\"]+)", re.I)
 _PS_COOKIE_RE = re.compile(r'System\.Net\.Cookie\(\s*"([^"]+)"\s*,\s*"([^"]*)"')
+_RENEW_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,20}$", re.ASCII)
+_WIN_RESERVED_DEVICE_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _is_valid_renew_alias(alias: str) -> bool:
+    if not isinstance(alias, str):
+        return False
+    if not _RENEW_ALIAS_RE.fullmatch(alias):
+        return False
+    return alias.upper() not in _WIN_RESERVED_DEVICE_NAMES
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _write_renew_target(alias: str, *, sessions_dir: Path | None = None) -> bool:
+    """Persist validated renew target alias to .sessions/.renew_target without following symlinks."""
+    if not _is_valid_renew_alias(alias):
+        return False
+    base = Path(".sessions") if sessions_dir is None else Path(sessions_dir)
+    if _is_reparse_or_symlink(base) or not base.is_dir():
+        return False
+    target = base / ".renew_target"
+    if _is_reparse_or_symlink(target) or (target.exists() and target.is_dir()):
+        return False
+    tmp_path = base / f".renew_target.{os.getpid()}.tmp"
+    if _is_reparse_or_symlink(tmp_path):
+        return False
+    try:
+        tmp_path.write_bytes((alias + "\n").encode("ascii"))
+        if _is_reparse_or_symlink(target):
+            tmp_path.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_path, target)
+        return True
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
 
 
 def _parse_cookie_input(raw: str) -> tuple[str, str, dict[str, str]]:
@@ -247,7 +298,11 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
     prewarm_starter = asyncio.create_task(_prewarm_after_listen())
     try:
         await server.serve()
-        return 20 if (tui is not None and tui.exit_action == "add_refresh") else 0
+        if tui is not None and tui.exit_action == "add_refresh":
+            if tui.exit_target_alias:
+                _write_renew_target(tui.exit_target_alias)
+            return 20
+        return 0
     finally:
         if not prewarm_starter.done():
             prewarm_starter.cancel()

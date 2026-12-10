@@ -28,8 +28,15 @@ _BRAILLE_BITS = (
 )
 
 
+_LOGO_CACHE: dict[bool, tuple[str, ...]] = {}
+
+
 def render_3d_logo(pal: Palette) -> list[str]:
-    """Render diagonal Electric Cyan -> Nebula Purple 3D shadow GPOOL brand banner."""
+    """Render diagonal Electric Cyan -> Nebula Purple 3D shadow GPOOL brand banner (cached by color depth)."""
+    key = bool(pal.truecolor)
+    cached = _LOGO_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
     rows_out: list[str] = []
     max_col = max(len(line) for line in _GPOOL_SHADOW_3D) - 1
     max_row = len(_GPOOL_SHADOW_3D) - 1
@@ -44,6 +51,7 @@ def render_3d_logo(pal: Palette) -> list[str]:
                 buf.append(pal.grad_fg(t, shadow=is_shadow) + ch)
         buf.append(pal.RESET)
         rows_out.append("".join(buf))
+    _LOGO_CACHE[key] = tuple(rows_out)
     return rows_out
 
 
@@ -80,17 +88,31 @@ def box_bottom(pal: Palette, width: int) -> str:
     return f"{pal.BORDER}└{'─' * inner}┘{pal.RESET}"
 
 
-def progress_bar(pal: Palette, used_pct: float | None, length: int = 10) -> str:
-    """Segmented usage bar: solid █ = used, hollow ░ = unused/remaining."""
+def quantize_usage_pct(used_pct: float | None, length: int = 10) -> tuple[int, str, float | None]:
+    """Single source of truth for usage bar filled cells and percentage label.
+
+    Strictly enforces: solid █ = used, hollow ░ = unused/remaining.
+    """
     if used_pct is None:
-        return f"{pal.BORDER}[{pal.DIM}{'░' * length}{pal.BORDER}]{pal.RESET}"
+        return 0, "--%", None
     clamped = max(0.0, min(100.0, float(used_pct)))
     if clamped <= 0.0:
-        filled = 0
-    elif clamped >= 100.0:
-        filled = length
-    else:
-        filled = max(1, min(length, int(round((clamped / 100.0) * length))))
+        return 0, "0%", 0.0
+    if clamped >= 100.0:
+        return length, "100%", 100.0
+    if clamped < 1.0:
+        return (1 if length > 0 else 0), "<1%", clamped
+    rounded = min(99, int(round(clamped)))
+    max_partial = max(1, length - 1) if length >= 2 else length
+    filled = max(1, min(max_partial, int(round((clamped / 100.0) * length))))
+    return filled, f"{rounded}%", clamped
+
+
+def progress_bar(pal: Palette, used_pct: float | None, length: int = 10) -> str:
+    """Segmented usage bar: solid █ = used, hollow ░ = unused/remaining."""
+    filled, _, clamped = quantize_usage_pct(used_pct, length)
+    if clamped is None:
+        return f"{pal.BORDER}[{pal.DIM}{'░' * length}{pal.BORDER}]{pal.RESET}"
     color = pal.CORAL if clamped >= 85 else (pal.AMBER if clamped >= 65 else pal.CYAN)
     return f"{pal.BORDER}[{color}{'█' * filled}{pal.DIM}{'░' * (length - filled)}{pal.BORDER}]{pal.RESET}"
 
