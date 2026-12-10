@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator
 
 from gemini_webapi.exceptions import ModelInvalidError
 
-from .errors import UpstreamError
+from .errors import UpstreamError, error_type_name
 from .gemini_service import GeminiService
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
@@ -283,6 +283,11 @@ def _find_cached_chat_owner(requested_model: str, prefix_key: str) -> str | None
     return None
 
 
+def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
+    if diag is not None:
+        diag["error_type"] = error_type_name(exc)
+
+
 def _evict_cached_chat(account_alias: str, model_name: str, prefix_key: str) -> None:
     _CHAT_CACHE.pop((account_alias, model_name, prefix_key), None)
 
@@ -415,9 +420,11 @@ async def run_generation(
                     output = await client.generate_content(
                         wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                     )
-                except ModelInvalidError:
+                except Exception as exc:
                     if not use_delta:
                         raise
+                    # A cached chat that fails for any reason is stale; drop it and resend the full prompt once.
+                    _note_error_type(diag, exc)
                     _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
                     chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                     extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
@@ -506,11 +513,11 @@ async def stream_generation(
                         diag["cache_hit"] = use_delta
 
                     extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
-                    stream = client.generate_content_stream(
-                        wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                    )
                     delta_stale = False
                     try:
+                        stream = client.generate_content_stream(
+                            wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                        )
                         async with aclosing(stream):
                             async for output in stream:
                                 text, thoughts = check_output(service, output)
@@ -528,14 +535,17 @@ async def stream_generation(
                                 yielded_any = True
                                 pending_first = None
                                 yield (result, False)
-                    except ModelInvalidError:
-                        if use_delta and not yielded_any:
-                            _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
-                            delta_stale = True
-                        else:
+                    except Exception as exc:
+                        if not use_delta or yielded_any:
                             raise
+                        # Nothing reached the caller yet: drop the stale cached chat and resend the full prompt once.
+                        _note_error_type(diag, exc)
+                        _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
+                        delta_stale = True
 
                     if delta_stale:
+                        result = None
+                        pending_first = None
                         chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                         extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
                         wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=False)

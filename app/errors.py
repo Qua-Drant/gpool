@@ -64,3 +64,12 @@ def circuit_open(error: UpstreamError) -> UpstreamError:
 def detached(error: UpstreamError) -> UpstreamError:
     # Exceptions used as state must never hold request tracebacks or cookie-bearing locals.
     return UpstreamError(error.message, error.status_code, error.code, cause=error.cause)
+
+
+def error_type_name(exc: BaseException) -> str:
+    """Class name of the underlying failure for diagnostics; never the message, which may echo request data."""
+    if isinstance(exc, UpstreamError):
+        inner = exc.__context__
+        if inner is not None and not isinstance(inner, UpstreamError):
+            return type(inner).__name__
+    return type(exc).__name__

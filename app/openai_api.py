@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from .auth import require_api_key
-from .errors import UpstreamError
+from .errors import UpstreamError, error_type_name
 from .generation import ToolContext, run_generation, stream_generation
 from .local_boundary import NAME, validated_body
 from .prompt_filter import drain_warnings, filter_message
@@ -287,10 +287,12 @@ async def chat_frames(
         except UpstreamError as exc:
             diag["status_code"] = exc.status_code
             diag["status"] = exc.code
+            diag["error_type"] = error_type_name(exc)
             yield f"data: {json.dumps({'error': exc.payload()})}\n\n"
-        except Exception:
+        except Exception as exc:
             diag["status_code"] = 502
             diag["status"] = "stream_error"
+            diag["error_type"] = error_type_name(exc)
             err = {
                 "message": "The upstream stream ended unexpectedly.",
                 "type": "upstream_error",
@@ -367,6 +369,7 @@ async def chat_completions(request: Request):
             "total_s": 0.0,
             "status_code": 200,
             "status": "local_title",
+            "error_type": "",
             "prompt_head": "[local-title-fastpath]",
             "prompt_tail": _safe_diag_preview(service, local_title),
         })
@@ -419,6 +422,7 @@ async def chat_completions(request: Request):
         "total_s": None,
         "status_code": 200,
         "status": "pending",
+        "error_type": "",
         "prompt_head": _safe_diag_preview(service, bundle.prompt[:220]),
         "prompt_tail": _safe_diag_preview(service, bundle.prompt[-220:]),
     }
@@ -443,10 +447,12 @@ async def chat_completions(request: Request):
         except UpstreamError as exc:
             diag["status_code"] = exc.status_code
             diag["status"] = exc.code
+            diag["error_type"] = error_type_name(exc)
             raise
-        except Exception:
+        except Exception as exc:
             diag["status_code"] = 502
             diag["status"] = "upstream_error"
+            diag["error_type"] = error_type_name(exc)
             raise
         finally:
             diag["total_s"] = round(time.monotonic() - t0, 2)
