@@ -66,7 +66,7 @@ class AccountPool:
         self.active_alias: str = ""
         self._switch_lock = asyncio.Lock()
         self._prewarm_task: asyncio.Task | None = None
-        self._guard_slot_tuples: tuple[tuple[str, ...], ...] = ()
+        self._guard_slot_tuples: list[tuple[str, ...]] = []
         self._guard_secrets: tuple[str, ...] = ()
         self._guard_max_secret_len: int = 0
 
@@ -476,7 +476,7 @@ class AccountPool:
             yield ctx
 
     def get_guard_secrets(self) -> tuple[str, ...]:
-        slot_tuples = tuple(slot.service.get_guard_secrets() for slot in self.slots)
+        slot_tuples = [slot.service.get_guard_secrets() for slot in self.slots]
         if slot_tuples == self._guard_slot_tuples:
             return self._guard_secrets
         merged = tuple(dict.fromkeys(v for sec in slot_tuples for v in sec))

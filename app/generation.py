@@ -250,16 +250,16 @@ class _IncrementalOutputGuard:
         self._last_secrets = ()
         self._max_secret_len = 0
 
-    def check(self, service: Any, text: str) -> None:
+    def check(self, service: Any, text: str, *, secrets: tuple[str, ...] | None = None) -> None:
         if not text:
             self._prev_text = ""
             return
-        if not hasattr(service, "get_guard_secrets"):
-            service.guard_output(text)
-            self._prev_text = text
-            return
-
-        secrets = service.get_guard_secrets()
+        if secrets is None:
+            if not hasattr(service, "get_guard_secrets"):
+                service.guard_output(text)
+                self._prev_text = text
+                return
+            secrets = service.get_guard_secrets()
         if not secrets:
             self._prev_text = text
             self._last_secrets = ()
@@ -269,12 +269,17 @@ class _IncrementalOutputGuard:
         if secrets == self._last_secrets:
             max_len = self._max_secret_len
             prev = self._prev_text
-            if prev and len(text) >= len(prev) and text.startswith(prev):
-                if len(text) == len(prev):
+            if prev:
+                n = len(text)
+                pn = len(prev)
+                if n == pn and text == prev:
                     return
-                start = max(0, len(prev) - max_len)
+                if n > pn and text.startswith(prev):
+                    start = max(0, pn - max_len)
+                else:
+                    # Shortening or prefix rollback/edit: fall back to full scan for zero misses.
+                    start = 0
             else:
-                # Shortening or prefix rollback/edit: fall back to full scan for zero misses.
                 start = 0
         else:
             # First frame or rotated/updated credentials: full scan against the new secret set.
@@ -635,9 +640,11 @@ def check_output_incremental(
         raise ValueError("Media output is disabled.")
     text = widget_stripper.feed(output.text or "")
     thoughts = output.thoughts or ""
-    text_guard.check(service, text)
+    # Read live guard secrets once per frame and share across text & thoughts guards.
+    secrets = service.get_guard_secrets() if hasattr(service, "get_guard_secrets") else None
+    text_guard.check(service, text, secrets=secrets)
     if thoughts:
-        thought_guard.check(service, thoughts)
+        thought_guard.check(service, thoughts, secrets=secrets)
     return text, thoughts
 
 

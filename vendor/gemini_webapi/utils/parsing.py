@@ -3,6 +3,7 @@
 # StreamingFrameParser while preserving exact UTF-16 code unit frame boundaries.
 import contextlib
 import difflib
+import json as stdlib_json
 import re
 import reprlib
 from typing import Any
@@ -10,6 +11,10 @@ from typing import Any
 import orjson as json
 
 from .logger import logger
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Non-finite JSON constant")
 
 _LENGTH_MARKER_PATTERN = re.compile(r"(\d+)\n")
 _FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
@@ -245,8 +250,12 @@ class StreamingFrameParser:
                 continue
 
             try:
-                parsed = json.loads(chunk)
-            except json.JSONDecodeError:
+                if chunk.isascii():
+                    parsed = json.loads(chunk)
+                else:
+                    # Stdlib C _json reads UCS-2/UCS-4 strings directly without UTF-8 re-encoding.
+                    parsed = stdlib_json.loads(chunk, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError):
                 logger.debug(
                     f"Failed to parse streaming frame with length {len(chunk)}. "
                     f"Frame content: {reprlib.repr(chunk)}"

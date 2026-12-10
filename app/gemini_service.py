@@ -27,37 +27,66 @@ KEEPALIVE_INTERVAL_S = 180.0
 _SECRET_CACHE_EPOCH = 0
 
 
-def _read_auth_cookies(cookies: Any) -> tuple[str | None, str | None]:
-    """Read current non-expired 1PSID and 1PSIDTS from a CookieJar in a single fast pass."""
+def _read_auth_cookies(cookies: Any) -> tuple[str, ...]:
+    """Read all non-expired 1PSID and 1PSIDTS values across all domains/paths in one fast pass."""
     jar = getattr(cookies, "jar", None)
     if jar is None:
-        return None, None
-    psid: str | None = None
-    psidts: str | None = None
+        return ()
     raw_map = getattr(jar, "_cookies", None)
     if isinstance(raw_map, dict):
+        v1: str | None = None
+        v2: str | None = None
+        extra_vals: list[str] | None = None
+        now: float | None = None
         for paths in raw_map.values():
             for items in paths.values():
-                if psid is None:
-                    c = items.get(COOKIE_1PSID)
-                    if c is not None and (c.expires is None or not c.is_expired()):
-                        psid = c.value
-                if psidts is None:
-                    c = items.get(COOKIE_1PSIDTS)
-                    if c is not None and (c.expires is None or not c.is_expired()):
-                        psidts = c.value
-                if psid is not None and psidts is not None:
-                    return psid, psidts
-        return psid, psidts
+                c1 = items.get(COOKIE_1PSID)
+                if c1 is not None:
+                    val = c1.value
+                    if val:
+                        exp = c1.expires
+                        if exp is None or exp > (now if now is not None else (now := time.time())):
+                            if v1 is None:
+                                v1 = val
+                            elif v2 is None:
+                                if val != v1:
+                                    v2 = val
+                            else:
+                                if extra_vals is None:
+                                    extra_vals = [v1, v2]
+                                if val not in extra_vals:
+                                    extra_vals.append(val)
+                c2 = items.get(COOKIE_1PSIDTS)
+                if c2 is not None:
+                    val = c2.value
+                    if val:
+                        exp = c2.expires
+                        if exp is None or exp > (now if now is not None else (now := time.time())):
+                            if v1 is None:
+                                v1 = val
+                            elif v2 is None:
+                                if val != v1:
+                                    v2 = val
+                            else:
+                                if extra_vals is None:
+                                    extra_vals = [v1, v2]
+                                if val not in extra_vals:
+                                    extra_vals.append(val)
+        if extra_vals is not None:
+            return tuple(extra_vals)
+        if v2 is not None:
+            return (v1, v2)  # type: ignore[return-value]
+        if v1 is not None:
+            return (v1,)
+        return ()
+
+    # Fallback for custom/mock cookie jars without `_cookies` mapping.
+    found: list[str] = []
     for cookie in jar:
-        cname = cookie.name
-        if psid is None and cname == COOKIE_1PSID and not cookie.is_expired():
-            psid = cookie.value
-        elif psidts is None and cname == COOKIE_1PSIDTS and not cookie.is_expired():
-            psidts = cookie.value
-        if psid is not None and psidts is not None:
-            break
-    return psid, psidts
+        if cookie.name in (COOKIE_1PSID, COOKIE_1PSIDTS) and cookie.value:
+            if not cookie.is_expired() and cookie.value not in found:
+                found.append(cookie.value)
+    return tuple(found)
 
 
 class SessionState(Enum):
@@ -569,23 +598,22 @@ class GeminiService:
         extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
         if client is None:
             self._secret_cache = ()
-            self._secret_cache_key = (None, None, None, None, extra_ver)
+            self._secret_cache_key = (None, None, (), extra_ver)
             self._secret_cache_version += 1
             _SECRET_CACHE_EPOCH += 1
             return ()
         token = getattr(client, "access_token", None)
-        psid, psidts = _read_auth_cookies(client.cookies)
+        auth_cookies = _read_auth_cookies(client.cookies)
         extra = self._extra_cookies or get_extra_cookies()
         raw_values = (
             token,
-            psid,
-            psidts,
+            *auth_cookies,
             extra.get("OSID"),
             extra.get("__Secure-OSID"),
         )
         secrets = tuple(dict.fromkeys(v for v in raw_values if isinstance(v, str) and v))
         self._secret_cache = secrets
-        self._secret_cache_key = (client, token, psid, psidts, extra_ver)
+        self._secret_cache_key = (client, token, auth_cookies, extra_ver)
         self._secret_cache_version += 1
         _SECRET_CACHE_EPOCH += 1
         return secrets
@@ -595,9 +623,9 @@ class GeminiService:
         if client is None:
             return ()
         token = getattr(client, "access_token", None)
-        psid, psidts = _read_auth_cookies(client.cookies)
+        auth_cookies = _read_auth_cookies(client.cookies)
         extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
-        key = (client, token, psid, psidts, extra_ver)
+        key = (client, token, auth_cookies, extra_ver)
         if key != self._secret_cache_key:
             return self.refresh_secret_cache()
         return self._secret_cache

@@ -2,6 +2,7 @@
 # AGPL-3.0 §5(a) summary: Added `&` precheck to Candidate.decode_html and IncrementalHtmlUnescaper
 # helper for lossless O(L) streaming HTML entity decoding.
 import html
+import re
 from textwrap import shorten
 
 from pydantic import BaseModel, field_validator
@@ -11,7 +12,7 @@ from .image import GeneratedImage, Image, WebImage
 from .research import DeepResearchDocument, DeepResearchPlan
 from .video import GeneratedMedia, GeneratedVideo
 
-_ENTITY_BREAK_CHARS = frozenset(";\t\n\f <")
+_ENTITY_BREAK_RE = re.compile(r"[;\t\n\f <]")
 
 
 class IncrementalHtmlUnescaper:
@@ -35,9 +36,8 @@ class IncrementalHtmlUnescaper:
         last_amp = text.rfind("&", start)
         if last_amp == -1:
             return len(text)
-        for i in range(last_amp + 1, len(text)):
-            if text[i] in _ENTITY_BREAK_CHARS:
-                return len(text)
+        if _ENTITY_BREAK_RE.search(text, last_amp + 1) is not None:
+            return len(text)
         return last_amp
 
     def feed(self, raw: str) -> str:
@@ -52,13 +52,19 @@ class IncrementalHtmlUnescaper:
         safe_len = self._safe_len
         n = len(raw)
 
-        # Only take the incremental path on strict monotonic append; any rewrite/shortening falls back to full decode.
-        prefix_ok = bool(prev_raw and n >= len(prev_raw) and raw.startswith(prev_raw))
+        if prev_raw:
+            pn = len(prev_raw)
+            if n == pn and raw == prev_raw:
+                if safe_len == n:
+                    return raw if not self._modified else self._safe_unescaped
+                return self._safe_unescaped + html.unescape(raw[safe_len:])
+            prefix_ok = n > pn and raw.startswith(prev_raw)
+        else:
+            prefix_ok = False
 
         if prefix_ok:
-            if safe_len == n:
-                return raw if not self._modified else self._safe_unescaped
-            if raw.find("&", safe_len) == -1:
+            last_amp = raw.rfind("&", safe_len)
+            if last_amp == -1:
                 self._prev_raw = raw
                 self._safe_len = n
                 if not self._modified:
@@ -66,7 +72,7 @@ class IncrementalHtmlUnescaper:
                 res = self._safe_unescaped + raw[safe_len:]
                 self._safe_unescaped = res
                 return res
-            cut = self._safe_cut(raw, safe_len)
+            cut = n if _ENTITY_BREAK_RE.search(raw, last_amp + 1) is not None else last_amp
             if not self._modified and safe_len > 0:
                 self._safe_unescaped = raw[:safe_len]
             if cut == n:

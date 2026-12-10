@@ -920,3 +920,40 @@ def test_s6_translation_lru_caps_large_entry_memory():
     translation._clean_system_chunk(big_sys)
     assert translation._clean_system_chunk_cached.cache_info().currsize == 1
 
+
+# ---- 11. Rework Round 2 regressions (G-r2-1 & S-r2-1) ----
+
+def test_multidomain_same_name_1psidts_all_guarded_and_shared_per_frame():
+    svc = GeminiService(None, alias="main")
+    cookies = httpx.Cookies()
+    cookies.set(COOKIE_1PSID, "psid-multi-domain", domain=".google.com")
+    cookies.set(COOKIE_1PSIDTS, "ts-dot-google-val", domain=".google.com")
+    cookies.set(COOKIE_1PSIDTS, "ts-gemini-host-val", domain="gemini.google.com")
+    svc.client = SimpleNamespace(access_token="tok-multi", cookies=cookies)
+    svc.state = SessionState.ACTIVE
+
+    secrets_tuple = svc.get_guard_secrets()
+    assert "ts-dot-google-val" in secrets_tuple
+    assert "ts-gemini-host-val" in secrets_tuple
+
+    # Both domain values must trigger guard_output
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        svc.guard_output("leak ts-dot-google-val here")
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        svc.guard_output("leak ts-gemini-host-val here")
+
+    # Shared per-frame secrets parameter works cleanly for both text & thoughts guards
+    pool = AccountPool(fixture_port=None)
+    slot = pool.add_slot("main", "psid-multi-domain", "ts-dot-google-val", {})
+    slot.service.client = svc.client
+    slot.service.state = SessionState.ACTIVE
+
+    t_guard = _IncrementalOutputGuard()
+    th_guard = _IncrementalOutputGuard()
+    frame_secrets = pool.get_guard_secrets()
+    t_guard.check(pool, "safe text ", secrets=frame_secrets)
+    th_guard.check(pool, "safe thought ", secrets=frame_secrets)
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        th_guard.check(pool, "safe thought ts-gemini-host-val", secrets=frame_secrets)
+
+

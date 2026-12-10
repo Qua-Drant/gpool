@@ -208,9 +208,10 @@ async def bench_stream_250_frames() -> dict[str, float]:
                     )
                     clean_t = stripper.feed(cand.text)
                     clean_th = cand.thoughts or ""
-                    text_guard.check(pool, clean_t)
+                    frame_secrets = pool.get_guard_secrets()
+                    text_guard.check(pool, clean_t, secrets=frame_secrets)
                     if clean_th:
-                        thought_guard.check(pool, clean_th)
+                        thought_guard.check(pool, clean_th, secrets=frame_secrets)
                     last_res = GenerationResult(clean_t, resolved, thoughts=clean_th)
                     yield (last_res, False)
             if last_res is not None:
