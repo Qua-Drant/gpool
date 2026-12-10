@@ -231,6 +231,37 @@ class AccountPool:
         self.last_notice = f"账号调度模式已切为: {state_str}"
         return self.load_balance
 
+    def alternate_account_for_model(self, exclude: set[str], model: str) -> str | None:
+        """A healthy account outside `exclude` whose models include the requested one, least recently used first."""
+        candidates = [
+            s for s in self.slots
+            if s.alias not in exclude
+            and s.service.state is SessionState.ACTIVE
+            and s.service.cooldown_remaining_s() == 0
+            and s.service.supports_model(model) is True
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda s: (s.service.active_generations, s.service.last_used_at)).alias
+
+    def mark_model_unserved(self, alias: str, model: str) -> str | None:
+        slot = self.get_slot(alias)
+        if slot is None:
+            return None
+        name = slot.service.mark_model_unserved(model)
+        if name:
+            self.append_log(
+                method="SYS",
+                path="/pool/models",
+                account=alias,
+                model=name,
+                status_code=200,
+                status_text="unserved",
+                latency_s=0.0,
+                note=f"{alias} 的上游不提供 {name}，本次会话内改由其他账号处理",
+            )
+        return name
+
     def accounts_without_model(self, model: str) -> list[str]:
         """Active accounts whose discovered models cannot serve the requested model."""
         return [s.alias for s in self.slots if model and s.service.supports_model(model) is False]
@@ -578,6 +609,7 @@ class AccountPool:
                 "tier_id": svc.tier_id,
                 "tier_capacity": svc.tier_capacity,
                 "models": svc.model_names(),
+                "models_unserved": sorted(svc.unserved_models),
                 "quota": svc.quota_summary(),
                 "rpm": svc.rpm(),
                 "avg_latency_s": svc.avg_latency_s(),

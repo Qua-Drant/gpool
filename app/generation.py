@@ -52,6 +52,14 @@ _REFUSAL_PREFIXES = (
     "sorry, i can't fulfill",
 )
 
+# Short replies the Gemini web upstream sends instead of an answer. Besides content refusals, an account answers
+# this way for a listed model its plan cannot use, so a reply like this is checked on another account.
+_UNSERVED_PREFIXES = (
+    "i seem to be encountering an error",
+)
+_CANNED_PREFIXES = _UNSERVED_PREFIXES + _REFUSAL_PREFIXES
+_CANNED_MAX_CHARS = 240
+
 _CLEAN_TOOL_SUMMARIES = {
     "bash": "Run a project build, test, git, or shell command.",
     "shell": "Run a project build, test, git, or shell command.",
@@ -92,6 +100,45 @@ _CHAT_CACHE_MAX = 24
 def _is_refusal(text: str) -> bool:
     sample = (text or "").strip().lower()
     return bool(sample) and any(sample.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
+
+
+def _is_canned_reply(text: str, thoughts: str = "") -> bool:
+    """A short upstream stock reply with no thinking: an error or refusal, not an answer."""
+    sample = (text or "").strip().lower()
+    if not sample or (thoughts or "").strip() or len(sample) > _CANNED_MAX_CHARS:
+        return False
+    return any(sample.startswith(prefix) for prefix in _CANNED_PREFIXES)
+
+
+def _might_become_canned(text: str) -> bool:
+    """Whether streamed text so far could still turn out to be a canned reply, so it is held back."""
+    sample = (text or "").strip().lower()
+    if not sample:
+        return True
+    if len(sample) > _CANNED_MAX_CHARS:
+        return False
+    return any(prefix.startswith(sample) or sample.startswith(prefix) for prefix in _CANNED_PREFIXES)
+
+
+def _contrast_account(service: Any, requested: str, tried: set[str]) -> str | None:
+    """Another healthy account that lists the model, to tell a plan the model is closed to from a refused prompt."""
+    if not hasattr(service, "alternate_account_for_model"):
+        return None
+    return service.alternate_account_for_model(tried, requested)
+
+
+def _mark_unserved(service: Any, alias: str, requested: str, diag: dict[str, Any] | None) -> None:
+    if hasattr(service, "mark_model_unserved") and service.mark_model_unserved(alias, requested):
+        if diag is not None:
+            diag["model_unserved"] = alias
+
+
+def _ensure_served(service: Any, alias: str, resolved: ResolvedModel) -> None:
+    """Never send a model to an account whose upstream already proved it does not serve it."""
+    slot = service.get_slot(alias) if hasattr(service, "get_slot") else None
+    owner = slot.service if slot is not None else service
+    if resolved.served_name in getattr(owner, "unserved_models", ()):
+        raise ModelInvalidError("The requested model is unavailable.")
 
 
 def _might_be_refusal_prefix(text: str) -> bool:
@@ -448,6 +495,9 @@ async def run_generation(
         diag["model_skipped"] = service.accounts_without_model(requested)
     # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
     extra_used = False
+    # One canned reply per request may be checked on another account; if that one answers, the first is marked.
+    suspect: str | None = None
+    tried: set[str] = set()
     for _ in range(max_attempts):
         if diag is not None:
             diag["account"] = used_alias
@@ -456,6 +506,7 @@ async def run_generation(
         try:
             async with _service_op(service, generate=True, alias=used_alias) as (client, _):
                 resolved = model_for(client, requested, reasoning_effort)
+                _ensure_served(service, used_alias, resolved)
                 can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content)
                 cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, bundle.prefix_key) if can_chat else None
                 use_delta = cached_chat is not None and bool(bundle.delta_prompt)
@@ -510,6 +561,18 @@ async def run_generation(
                         wire_min, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                     )
                     text, thoughts = check_output(service, output)
+                if suspect is None and _is_canned_reply(text, thoughts):
+                    other = _contrast_account(service, requested, tried | {used_alias})
+                    if other is not None:
+                        suspect = used_alias
+                        tried.add(used_alias)
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = other
+                        used_alias = other
+                        continue
+                if suspect is not None and not _is_canned_reply(text, thoughts):
+                    _mark_unserved(service, suspect, requested, diag)
                 if diag is not None:
                     diag["thought_chars"] = len(thoughts)
                 final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
@@ -547,16 +610,22 @@ async def stream_generation(
         diag["model_skipped"] = service.accounts_without_model(requested)
     # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
     extra_used = False
+    # One canned reply per request may be checked on another account; if that one answers, the first is marked.
+    suspect: str | None = None
+    tried: set[str] = set()
     for _ in range(max_attempts):
         if diag is not None:
             diag["account"] = used_alias
         if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
             service.in_flight[req_id]["account"] = used_alias
         yielded_any = False
+        contrast_to: str | None = None
         try:
             async with _service_op(service, generate=True, published=response_started, alias=used_alias) as (client, _):
                 resolved = model_for(client, requested, reasoning_effort)
+                _ensure_served(service, used_alias, resolved)
                 can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content_stream)
+                can_contrast = suspect is None and _contrast_account(service, requested, tried | {used_alias}) is not None
 
                 for attempt_minimal in (False, True):
                     result: GenerationResult | None = None
@@ -602,6 +671,10 @@ async def stream_generation(
                                             diag["refusal_retried"] = True
                                         break
                                     if _might_be_refusal_prefix(text):
+                                        pending_first = result
+                                        continue
+                                if can_contrast and not yielded_to_caller and not thoughts.strip():
+                                    if _might_become_canned(text):
                                         pending_first = result
                                         continue
                                 yielded_to_caller = True
@@ -653,6 +726,12 @@ async def stream_generation(
                         result = pending_first
                     if result is None:
                         raise ValueError("The upstream stream did not produce a reply.")
+                    if can_contrast and not yielded_to_caller and _is_canned_reply(result.text, result.thoughts):
+                        contrast_to = _contrast_account(service, requested, tried | {used_alias})
+                        if contrast_to is not None:
+                            break
+                    if suspect is not None and not _is_canned_reply(result.text, result.thoughts):
+                        _mark_unserved(service, suspect, requested, diag)
                     if diag is not None:
                         diag["thought_chars"] = len(result.thoughts)
                     final_res = finalize_tools(result, tools)
@@ -661,6 +740,14 @@ async def stream_generation(
                     yielded_any = True
                     yield (final_res, True)
                     return
+                if contrast_to is not None:
+                    suspect = used_alias
+                    tried.add(used_alias)
+                    if diag is not None:
+                        diag["failover_from"] = used_alias
+                        diag["account"] = contrast_to
+                    used_alias = contrast_to
+                    continue
         except UpstreamError as exc:
             if not yielded_any and exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
                 next_alias = await service.try_failover(used_alias, exc.code, model=requested)
