@@ -17,6 +17,7 @@ from .auth import require_api_key
 from .errors import UpstreamError
 from .generation import ToolContext, run_generation, stream_generation
 from .local_boundary import NAME, validated_body
+from .prompt_filter import drain_warnings, filter_message
 from .tools import choice_from_openai, tools_from_openai
 from .translation import _mask_sys_paths, messages_to_prompt
 
@@ -57,7 +58,7 @@ def _try_local_title(messages: list[dict], tools_active: bool) -> str | None:
 
     matches = _TITLE_MSG_TAG_RE.findall(last_user)
     raw = matches[-1] if matches else last_user
-    cleaned = _REMINDER_RE.sub("", raw)
+    cleaned = _REMINDER_RE.sub("", filter_message(raw, role="user", view="title"))
     for line in cleaned.splitlines():
         s = line.strip().lstrip("#-*>` ").strip()
         if not s or s.lower().startswith("reply with only the title"):
@@ -67,6 +68,12 @@ def _try_local_title(messages: list[dict], tools_active: bool) -> str | None:
         clause = re.split(r"[。！？!?；;\n]", s, maxsplit=1)[0].strip() or s
         return clause[:28].rstrip("，,、:： ") or "New chat"
     return "New chat"
+
+
+def _surface_filter_warnings(service) -> None:
+    for message in drain_warnings():
+        if hasattr(service, "last_notice"):
+            service.last_notice = f"提示词过滤插件告警: {message}"
 
 
 def _partial_fence_tail_len(text: str) -> int:
@@ -341,6 +348,7 @@ async def chat_completions(request: Request):
     active_alias = getattr(service, "active_alias", None) or getattr(service, "alias", "main")
 
     local_title = _try_local_title(body["messages"], tools.active)
+    _surface_filter_warnings(service)
     if local_title is not None:
         service.guard_output(local_title)
         _DIAG_LOG.append({
@@ -386,6 +394,7 @@ async def chat_completions(request: Request):
         return CompletionStream(_local_title_frames(body["model"], local_title))
 
     bundle = messages_to_prompt(body["messages"])
+    _surface_filter_warnings(service)
     if not bundle.prompt:
         raise UpstreamError("The request must contain plain text.", 400, "text_only")
 
