@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
 from .auth import require_api_key
-from .errors import UpstreamError, error_type_name
+from .errors import UpstreamError, error_numbers, error_type_name
 from .generation import ToolContext, run_generation, stream_generation
 from .local_boundary import NAME, validated_body
 from .prompt_filter import drain_warnings, filter_message
@@ -288,11 +288,13 @@ async def chat_frames(
             diag["status_code"] = exc.status_code
             diag["status"] = exc.code
             diag["error_type"] = error_type_name(exc)
+            diag["error_code"], diag["http_status"] = error_numbers(exc)
             yield f"data: {json.dumps({'error': exc.payload()})}\n\n"
         except Exception as exc:
             diag["status_code"] = 502
             diag["status"] = "stream_error"
             diag["error_type"] = error_type_name(exc)
+            diag["error_code"], diag["http_status"] = error_numbers(exc)
             err = {
                 "message": "The upstream stream ended unexpectedly.",
                 "type": "upstream_error",
@@ -423,6 +425,15 @@ async def chat_completions(request: Request):
         "status_code": 200,
         "status": "pending",
         "error_type": "",
+        "error_code": None,
+        "http_status": None,
+        "stream_exit": "",
+        "context_token": None,
+        "delta_wire_chars": 0,
+        "delta_fail_s": None,
+        "delta_error_type": "",
+        "delta_error_code": None,
+        "delta_http_status": None,
         "prompt_head": _safe_diag_preview(service, bundle.prompt[:220]),
         "prompt_tail": _safe_diag_preview(service, bundle.prompt[-220:]),
     }
@@ -448,11 +459,13 @@ async def chat_completions(request: Request):
             diag["status_code"] = exc.status_code
             diag["status"] = exc.code
             diag["error_type"] = error_type_name(exc)
+            diag["error_code"], diag["http_status"] = error_numbers(exc)
             raise
         except Exception as exc:
             diag["status_code"] = 502
             diag["status"] = "upstream_error"
             diag["error_type"] = error_type_name(exc)
+            diag["error_code"], diag["http_status"] = error_numbers(exc)
             raise
         finally:
             diag["total_s"] = round(time.monotonic() - t0, 2)

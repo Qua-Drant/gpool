@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 import inspect
 import json
 import re
+import time
 from typing import Any, AsyncIterator
 
 from gemini_webapi.exceptions import ModelInvalidError
 
-from .errors import UpstreamError, classify_upstream, error_type_name
+from .errors import UpstreamError, classify_upstream, error_numbers, error_type_name
 from .gemini_service import GeminiService
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
@@ -303,6 +304,35 @@ def _stale_chat_retryable(exc: BaseException) -> bool:
 def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
     if diag is not None:
         diag["error_type"] = error_type_name(exc)
+        diag["error_code"], diag["http_status"] = error_numbers(exc)
+
+
+def _note_delta_failure(diag: dict[str, Any] | None, exc: BaseException, wire: str, started: float) -> None:
+    """Keep the failed delta attempt apart from the fallback that overwrites the request-level fields."""
+    _note_error_type(diag, exc)
+    if diag is not None:
+        diag["delta_wire_chars"] = len(wire)
+        diag["delta_fail_s"] = round(time.monotonic() - started, 2)
+        diag["delta_error_type"] = diag["error_type"]
+        diag["delta_error_code"] = diag["error_code"]
+        diag["delta_http_status"] = diag["http_status"]
+
+
+def _context_token(chat: Any) -> str:
+    meta = getattr(chat, "metadata", None)
+    token = meta[9] if isinstance(meta, list) and len(meta) > 9 else None
+    return token if isinstance(token, str) else ""
+
+
+def _context_received(chat: Any) -> bool:
+    """True only when the last generation on this chat delivered a context token; a chat continues only with one."""
+    return bool(getattr(chat, "context_received", False)) and bool(_context_token(chat))
+
+
+def _note_stream_end(diag: dict[str, Any] | None, chat: Any) -> None:
+    if diag is not None and chat is not None:
+        diag["stream_exit"] = str(getattr(chat, "stream_exit", "") or "")
+        diag["context_token"] = _context_received(chat)
 
 
 def _evict_cached_chat(account_alias: str, model_name: str, prefix_key: str) -> None:
@@ -327,7 +357,7 @@ def _store_cached_chat(
     result: GenerationResult,
     chat: Any,
 ) -> None:
-    if not messages or not _has_chat_context(chat):
+    if not messages or not _has_chat_context(chat) or not _context_received(chat):
         return
     asst_msg: dict[str, Any] = {
         "role": "assistant",
@@ -435,6 +465,7 @@ async def run_generation(
                     diag["cache_hit"] = use_delta
 
                 extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
+                started = time.monotonic()
                 try:
                     output = await client.generate_content(
                         wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
@@ -444,7 +475,7 @@ async def run_generation(
                         raise
                     # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once,
                     # unless the failure belongs to the account or session.
-                    _note_error_type(diag, exc)
+                    _note_delta_failure(diag, exc, wire, started)
                     _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
                     if extra_used or not _stale_chat_retryable(exc):
                         raise
@@ -480,6 +511,7 @@ async def run_generation(
                 if diag is not None:
                     diag["thought_chars"] = len(thoughts)
                 final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                _note_stream_end(diag, chat_obj)
                 _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
                 return final_res
         except UpstreamError as exc:
@@ -545,6 +577,7 @@ async def stream_generation(
                     extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
                     delta_stale = False
                     output_rejected = False
+                    started = time.monotonic()
                     try:
                         stream = client.generate_content_stream(
                             wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
@@ -579,7 +612,7 @@ async def stream_generation(
                             raise
                         # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once if
                         # nothing reached the caller yet and the failure does not belong to the account or session.
-                        _note_error_type(diag, exc)
+                        _note_delta_failure(diag, exc, wire, started)
                         _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
                         if yielded_any or extra_used or not _stale_chat_retryable(exc):
                             raise
@@ -619,6 +652,7 @@ async def stream_generation(
                     if diag is not None:
                         diag["thought_chars"] = len(result.thoughts)
                     final_res = finalize_tools(result, tools)
+                    _note_stream_end(diag, chat_obj)
                     _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
                     yielded_any = True
                     yield (final_res, True)

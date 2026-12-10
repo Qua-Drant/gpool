@@ -1,5 +1,6 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
-# AGPL-3.0 §5(a) summary: Added MissingSessionError and ServerVerificationRequired exception classes.
+# AGPL-3.0 §5(a) summary: Added MissingSessionError and ServerVerificationRequired exception classes,
+# and an optional numeric Gemini error code on APIError.
 from typing import Any
 
 
@@ -15,10 +16,12 @@ class APIError(Exception):
         message: str = "",
         status_code: int | None = None,
         response: Any = None,
+        error_code: int | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.response = response
+        self.error_code = error_code
 
 
 class ImageGenerationError(APIError):
