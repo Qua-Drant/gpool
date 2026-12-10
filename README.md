@@ -67,6 +67,19 @@ function gpool {
 | `-Port <1024..65535>` | Override the loopback port (default: `48963`). |
 | `GPOOL_TOKEN` | Optional 64-char lowercase hex token override (takes precedence over `.sessions\.token.sec`). |
 | `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | Optional upstream proxy URL (e.g., `http://127.0.0.1:8080`). Direct connection is used by default; no local ports are probed automatically. |
+| `GPOOL_PROMPT_FILTER` | Optional path to a local `.py` prompt filter plugin (see below). Unset by default. |
+
+### Optional: Local Prompt Filter Plugin
+
+Some clients send long, client-specific boilerplate (status blocks, repeated reminders, local paths) that you may want to trim or mask before it reaches the upstream model, without changing gpool itself. Point `GPOOL_PROMPT_FILTER` at a `.py` file on your machine; when the variable is unset, prompts are translated exactly as before. The module may define any of these optional hooks:
+
+| Hook | Called with | Return |
+| --- | --- | --- |
+| `mask_text(text)` | Text about to go through the built-in local path masking. | Masked text. |
+| `filter_section(section)` | Each system instruction section. | Replacement text used as-is, or `None` to keep the built-in cleaning. |
+| `filter_message(text, *, role, view)` | Each message text before built-in cleaning; `view` is `full`, `latest`, `compact` or `title`. | Filtered text. |
+
+If the plugin fails to load, raises, or returns the wrong type, gpool logs one warning and passes the text through unchanged, so requests are never interrupted. The plugin runs inside the gateway process with your user rights: keep it local and only load code you trust. Restart gpool after editing it.
 
 ---
 

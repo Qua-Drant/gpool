@@ -8,6 +8,8 @@ import json
 import re
 from typing import Any
 
+from . import prompt_filter
+
 _ROLE_LABELS = {
     "system": "[Workspace Context]",
     "user": "[User]",
@@ -69,7 +71,7 @@ def _mask_sys_paths(text: str) -> str:
     def _repl(m: re.Match) -> str:
         return "<workspace-local>" if m.group(1).lower() == "local" else "<workspace-config>"
 
-    cleaned = _WIN_USER_APPDATA_RE.sub(_repl, text)
+    cleaned = _WIN_USER_APPDATA_RE.sub(_repl, prompt_filter.mask_text(text))
     cleaned = _APPDATA_LOCAL_RE.sub("<workspace-local>", cleaned)
     return _APPDATA_ROAMING_RE.sub("<workspace-config>", cleaned)
 
@@ -83,6 +85,9 @@ def _clean_instruction_section(section: str) -> str:
     raw_sec = section.strip()
     if not raw_sec:
         return ""
+    override = prompt_filter.filter_section(raw_sec)
+    if override is not None:
+        return override
 
     masked = _DISCLAIMER_LINE_RE.sub("", _mask_sys_paths(raw_sec))
     masked = _SKILLS_BLOCK_RE.sub(_compact_skills_block, masked)
@@ -122,10 +127,11 @@ def _clean_system_chunk(raw: str) -> tuple[str, str]:
     return "\n\n".join(dict.fromkeys(parts)).strip(), (env_blocks[-1] if env_blocks else "")
 
 
-def _clean_user_text(text: str, *, strip_reminders: bool, is_latest: bool) -> str:
+def _clean_user_text(text: str, *, strip_reminders: bool, is_latest: bool, role: str = "user") -> str:
     if not text:
         return ""
-    cleaned = text
+    view = "compact" if strip_reminders else ("latest" if is_latest else "full")
+    cleaned = prompt_filter.filter_message(text, role=role, view=view)
     if strip_reminders:
         stripped = _REMINDER_BLOCK_RE.sub("", cleaned).strip()
         if stripped:
@@ -193,7 +199,7 @@ def _extract_trailing_delta(messages: list[dict[str, Any]]) -> tuple[str, str]:
         if role in ("system", "developer"):
             continue
         raw = _text_from_content(msg.get("content"))
-        cleaned = _clean_user_text(raw, strip_reminders=False, is_latest=(idx == len(messages) - 1))
+        cleaned = _clean_user_text(raw, strip_reminders=False, is_latest=(idx == len(messages) - 1), role=role)
         if role in ("tool", "function"):
             name = msg.get("name") or msg.get("tool_call_id") or "tool"
             delta_parts.append(f"[Tool Output] ({name})\n{cleaned}".strip())
@@ -236,8 +242,8 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
         label = _ROLE_LABELS.get(role, f"[{role.capitalize()}]")
         is_latest = idx == last_user_idx
-        text_full = _clean_user_text(raw_text, strip_reminders=False, is_latest=is_latest)
-        text_mini = _clean_user_text(raw_text, strip_reminders=True, is_latest=False)
+        text_full = _clean_user_text(raw_text, strip_reminders=False, is_latest=is_latest, role=role)
+        text_mini = _clean_user_text(raw_text, strip_reminders=True, is_latest=False, role=role)
 
         tool_calls = msg.get("tool_calls")
         if tool_calls:
