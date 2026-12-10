@@ -2,29 +2,25 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+`gpool` is a single-process Windows local loopback gateway (`127.0.0.1:48963`) that exposes Google Gemini Web sessions as an OpenAI-compatible API (`/v1/models`, `/v1/chat/completions`, `/v1/status`, `/v1/diag`), with multi-account load balancing, automatic failover, Windows DPAPI credential encryption, and an interactive TrueColor terminal dashboard.
+
+![gpool Terminal Dashboard](docs/assets/tui-overview.png)
+
+*Sanitized preview rendered directly from `app/tui/views.py` using fictional account slots (`main` / `work` / `backup`). Solid `█` segments show used quota; hollow `░` segments show remaining headroom.*
+
 > [!CAUTION]
 > **Unofficial Tool & Terms of Service Disclaimer**
-> `gpool` is an unofficial, independent community project that bridges Google Gemini Web sessions to a local OpenAI-compatible loopback API (`127.0.0.1`). It is **not** affiliated with or endorsed by Google. Automating web sessions, pooling multiple accounts, or disabling Device Bound Session Credentials (DBSC) inside an isolated Chrome profile may violate Google's Terms of Service and can result in rate limits, interactive verification challenges, or account suspension. **Use strictly at your own risk.**
+> `gpool` is an independent, unofficial community project and is **not** affiliated with or endorsed by Google. Automating web sessions, pooling multiple accounts, or disabling Device Bound Session Credentials (DBSC) inside an isolated Chrome profile may violate Google's Terms of Service and can result in rate limits, verification challenges, or account suspension. **Use strictly at your own risk.**
 
 > [!IMPORTANT]
 > **Windows 10 / 11 Only**
-> This release targets **Windows 10/11** (`PowerShell 5.1+` / `7+`, `Python 3.11+`, and `Google Chrome`). It relies on Windows DPAPI (`ConvertTo-SecureString` / `ConvertFrom-SecureString`) for per-user credential encryption and native Win32 console input (`CONIN$`) for the interactive TUI. macOS and Linux are not supported.
+> Requires **Windows 10/11**, `PowerShell 5.1+` or `7+`, `Python 3.11+`, and `Google Chrome`. Credential storage relies on current-user Windows DPAPI (`ConvertTo-SecureString` / `ConvertFrom-SecureString`) and the interactive TUI reads native Win32 console input (`CONIN$`). macOS and Linux are not supported.
 
 ---
 
-## Features
+## 5-Minute Quick Start
 
-- **Local Loopback Only**: Binds strictly to `127.0.0.1` with constant-time 64-hex Bearer token verification and Host header enforcement.
-- **Zero Plaintext Secrets**: Generates a random 64-hex local API token on first run (via .NET `RandomNumberGenerator`) and stores both the token and account cookies encrypted with current-user Windows DPAPI under `.sessions/`.
-- **Multi-Account Pool & Auto-Failover**: Supports multiple isolated Google accounts (`main`, `alt1`, ...), staggered round-robin load balancing, automatic failover on 429 / quota limits, and lazy standby activation.
-- **Interactive TrueColor TUI**: 4-view terminal dashboard (`Overview`, `Account Pool`, `Live Logs`, `Settings`) showing 5-hour / weekly compute usage, latency, and Braille traffic waveforms.
-- **OpenAI & OpenCode Ready**: Exposes `/v1/models`, `/v1/chat/completions` (streaming, `reasoning_content`, tool calls), `/v1/status`, and `/v1/diag`, plus a `<1ms` local title fast-path for OpenCode.
-
----
-
-## Quick Start
-
-### 1. Install Dependencies (Clean Virtual Environment)
+### 1. Clone & Set Up `.venv` (with Vendored Client)
 
 ```powershell
 git clone https://github.com/Qua-Drant/gpool.git
@@ -32,81 +28,53 @@ cd gpool
 .\scripts\setup.ps1
 ```
 
-`.\scripts\setup.ps1` creates `.venv`, installs the vendored hardened `vendor/gemini_webapi` package, and installs `gpool` plus test dependencies.
+`.\scripts\setup.ps1` creates `.venv`, installs the hardened local `.\vendor` (`gemini-webapi`) package in editable mode, and installs `gpool` with `dev` test dependencies. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e .\vendor` and `-e ".[dev]"`.)*
 
-### 2. Launch the Gateway
+### 2. First Launch & Isolated Chrome Sign-In
 
 ```powershell
 .\Start-GeminiPool.ps1
 ```
 
-On first launch:
-1. A random 64-character local API token is generated and saved encrypted to `.sessions\.token.sec` (never printed in plaintext during normal startup).
-2. If no account session exists yet, an isolated Chrome window opens automatically to capture your first account (`main`).
+On first launch, `gpool` generates a random 64-hex local API token (encrypted with DPAPI to `.sessions\.token.sec`, never printed by default) and opens an **isolated Chrome profile** (`chrome-profile/` for `main`, `profiles/<alias>/` for additional slots; your daily Chrome profile is untouched, and DBSC is disabled only inside that isolated profile):
 
-### Optional: Add a `gpool` PowerShell Alias
+1. Sign in to the target Google account at `https://gemini.google.com/app`.
+2. In the auto-opened DevTools **Network** tab, filter by **`Doc`** and press **`F5`**.
+3. Click the newest `app` document request and copy its **`Cookie`** request header value (must include `__Secure-1PSID`).
+4. Return to the `gpool` terminal and press **`Enter`** — the cookie is read silently from the clipboard with zero console echo, cleared from the clipboard, and DPAPI-encrypted to `.sessions\<alias>.sec`.
 
-Add the following function to your PowerShell `$PROFILE` (replace `<path-to-gpool>` with your clone folder):
+To add extra slots later, run `.\Start-GeminiPool.ps1 -Add work` or press **`F2`** inside the TUI.
+
+### 3. Verify Connectivity (with Local Token)
+
+Open a second PowerShell window in the repo folder and test the running loopback API:
 
 ```powershell
-function gpool {
-    & "<path-to-gpool>\Start-GeminiPool.ps1" @args
-}
+# Retrieve your local Bearer token into a shell variable
+$token = .\Start-GeminiPool.ps1 -ShowToken
+
+# Check available models (curl.exe)
+curl.exe -s http://127.0.0.1:48963/v1/models -H "Authorization: Bearer $token"
+
+# Check pool status & send a quick non-streaming chat completion (PowerShell)
+$headers = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Uri "http://127.0.0.1:48963/v1/status" -Headers $headers | Select-Object status, active_alias, active_accounts, total_accounts
+
+$body = @{
+    model    = "gemini-4-hydrogen"
+    stream   = $false
+    messages = @(@{ role = "user"; content = "Reply with OK only." })
+} | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions" -Headers $headers -ContentType "application/json" -Body $body
 ```
 
-### CLI Options & Environment Variables
+### 4. Connect OpenCode (Brief Guide)
 
-| Option / Env Var | Description |
-| --- | --- |
-| `-Account <alias>` | Start with a specific saved account slot active (default: `main`). |
-| `-Add <alias>` | Open isolated Chrome to add a new account slot (letters, digits, `_`, `-`, 1–20 chars). |
-| `-Refresh` | Re-capture cookies for the selected `-Account` (or `main`). |
-| `-CopyToken` | Copy the local API token silently to the clipboard and exit (no console echo). |
-| `-ShowToken` | Explicitly print the local API token to stdout and exit. |
-| `-NoTui` | Run in headless plain-text log mode instead of the interactive TUI. |
-| `-Port <1024..65535>` | Override the loopback port (default: `48963`). |
-| `GPOOL_TOKEN` | Optional 64-char lowercase hex token override (takes precedence over `.sessions\.token.sec`). |
-| `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | Optional upstream proxy URL (e.g., `http://127.0.0.1:8080`). Direct connection is used by default; no local ports are probed automatically. |
-| `GPOOL_PROMPT_FILTER` | Optional path to a local `.py` prompt filter plugin (see below). Unset by default. |
-
-### Optional: Local Prompt Filter Plugin
-
-Some clients send long, client-specific boilerplate (status blocks, repeated reminders, local paths) that you may want to trim or mask before it reaches the upstream model, without changing gpool itself. Point `GPOOL_PROMPT_FILTER` at a `.py` file on your machine; when the variable is unset, prompts are translated exactly as before. The module may define any of these optional hooks:
-
-| Hook | Called with | Return |
-| --- | --- | --- |
-| `mask_text(text)` | Text about to go through the built-in local path masking. | Masked text. |
-| `filter_section(section)` | Each system instruction section. | Replacement text used as-is, or `None` to keep the built-in cleaning. |
-| `filter_message(text, *, role, view)` | Each message text before built-in cleaning; `view` is `full`, `latest`, `compact` or `title`. | Filtered text. |
-
-If the plugin fails to load, raises, or returns the wrong type, gpool logs one warning and passes the text through unchanged, so requests are never interrupted. The plugin runs inside the gateway process with your user rights: keep it local and only load code you trust. Restart gpool after editing it.
-
----
-
-## Isolated Chrome Verification & Cookie Capture
-
-When you run `.\Start-GeminiPool.ps1` for the first time — or later run `-Add <alias>`, `-Refresh`, or press `F2` / `A` in the TUI — `gpool` launches an **isolated Chrome profile** (`chrome-profile/` for `main`, `profiles/<alias>/` for extra slots). Your daily Chrome profile is never touched, and each slot keeps its own persistent sign-in state.
-
-`Start-GeminiPool.ps1` passes `--user-data-dir` together with `--disable-features=...` (disabling Chrome Device Bound Session Credentials inside that isolated profile) so extracted web session cookies remain usable by the local gateway instead of being bound strictly to Chrome's internal hardware key.
-
-**Capture steps (takes ~15 seconds):**
-1. Sign in to the target Google account at `https://gemini.google.com/app` in the isolated Chrome window.
-2. Open DevTools (`Network` tab — opened automatically), filter by **`Doc`**, and press **`F5`** to reload.
-3. Click the newest `app` document request, find its **`Cookie`** request header (must contain `__Secure-1PSID`), and copy the value.
-4. Switch back to the `gpool` terminal and press **`Enter`**.
-   - The script reads the clipboard silently with **zero plaintext echo**, immediately clears the clipboard, and encrypts the cookie into `.sessions\<alias>.sec` using Windows DPAPI (readable only by your current Windows user).
-
----
-
-## Connecting OpenCode
-
-1. Copy your locally generated Bearer token silently to the clipboard:
+1. Copy your local token silently to the clipboard:
    ```powershell
    .\Start-GeminiPool.ps1 -CopyToken
    ```
-   *(Or run `.\Start-GeminiPool.ps1 -ShowToken` if you want to view it directly.)*
-
-2. Add the `gemini-web` provider to `~/.config/opencode/opencode.json` and replace `<YOUR_GPOOL_TOKEN>` with your copied token:
+2. Add the `gemini-web` provider to `~/.config/opencode/opencode.json` and paste your token into `<YOUR_GPOOL_TOKEN>`:
 
 ```json
 {
@@ -135,50 +103,132 @@ When you run `.\Start-GeminiPool.ps1` for the first time — or later run `-Add 
 ```
 
 > [!TIP]
-> **OpenCode 1.x users**: The `provider` + `npm: "@ai-sdk/openai-compatible"` + `options.baseURL` / `options.apiKey` schema is equally compatible with the same `http://127.0.0.1:48963/v1` endpoint and Bearer token.
-
-3. Verify the running gateway with `curl`:
-   ```powershell
-   curl.exe -s http://127.0.0.1:48963/v1/models -H "Authorization: Bearer <YOUR_GPOOL_TOKEN>"
-   ```
+> **OpenCode 1.x**: The `provider` + `npm: "@ai-sdk/openai-compatible"` + `options.baseURL` / `options.apiKey` format works identically against `http://127.0.0.1:48963/v1`.
+> **Optional `$PROFILE` alias**: `function gpool { & "<path-to-gpool>\Start-GeminiPool.ps1" @args }`
 
 ---
 
-## TUI Dashboard Hotkeys
+## Operations Cheat Sheet
+
+### Startup Script Parameters (`Start-GeminiPool.ps1`)
+
+| Parameter | Description |
+| --- | --- |
+| `-Account <alias>` | Start with a specific saved slot active (default: `main`). |
+| `-Add <alias>` | Open isolated Chrome to enroll a new slot (`[A-Za-z0-9_-]{1,20}`, Windows device names disallowed). |
+| `-Refresh` | Re-capture cookies for `-Account` (or `main`) via isolated Chrome. |
+| `-CopyToken` | Copy the local 64-hex API token silently to the clipboard and exit (zero console echo). |
+| `-ShowToken` | Print the local 64-hex API token to stdout and exit. |
+| `-NoTui` | Disable the interactive TUI and run in plain-text log mode. |
+| `-Port <1024..65535>` | Override the local loopback port (default: `48963`). |
+
+### Loopback API Endpoints & Models
+
+All endpoints bind strictly to `127.0.0.1`, enforce `Host: 127.0.0.1:<port>`, and require `Authorization: Bearer <64-hex-token>`:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /v1/models` | Lists models currently available under the active account's web chat policy. |
+| `POST /v1/chat/completions` | OpenAI-compatible chat completions (SSE streaming, `reasoning_content`, tool calls, `<1ms` local title fast-path). |
+| `GET /v1/status` | Live in-memory pool snapshot (active slot, quotas, P95 latency, health, recent logs). |
+| `GET /v1/diag` | Redacted in-memory diagnostics for the last 15 requests. |
+
+- **Model names & reasoning suffix**: Models are discovered dynamically per account (commonly `gemini-4-hydrogen`, `gemini-neon`, `gemini-carbon`, plus `auto` / `default` fallback to `gemini-auto`). Fast native thinking is the default; append **`-deep`** (e.g. `gemini-4-hydrogen-deep`) to opt into extended Deep Think mode.
+
+### TUI 4 Views & Hotkeys
+
+Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized rendering, QuickEdit auto-disabled during run (restored on exit so clicks never freeze output), and animations active only while requests are routing:
+
+- **`[1]` Overview (`总览`)** — 3D logo, account pool with 5h usage bars, live telemetry & 60s Braille waveform, and live request stream.
+- **`[2]` Account Pool (`账号池`)** — Expanded dual-window (`5h` + `weekly`) quota bars, reset timestamps, and viewport scrolling.
+- **`[3]` Live Logs (`日志`)** — Scrollable in-memory stream (up to 40 recent entries + active `LIVE` rows).
+- **`[4]` Settings (`设置`)** — Interactive toggles for scheduling, failover, quota sync, account renewal, and hotkey reference.
 
 | Key | Action |
 | --- | --- |
-| `1`–`4` / `Tab` / `←` `→` | Switch between Overview, Account Pool, Live Logs, and Settings views |
-| `↑` / `↓` (`k` / `j`) | Move selection cursor (accounts / settings) or scroll request logs |
-| `Enter` / `Space` | Hot-switch to the selected account or toggle the selected setting |
-| `F1` | Open Settings & Hotkey Help |
-| `F2` / `A` | Add a new account or refresh an existing slot's Cookie via isolated Chrome |
-| `F3` / `F4` | Jump to Account Pool (`F3`) or Live Request Logs (`F4`) |
+| `1`–`4` / `Tab` / `←` `→` | Switch between Overview, Account Pool, Live Logs, and Settings |
+| `↑` / `↓` (`k` / `j`) | Move selection cursor (Account Pool / Settings) or scroll Live Logs |
+| `PgUp` / `PgDn` / `Home` / `End` | Page scroll or jump to newest/oldest entry in Live Logs (`[3]`) |
+| `Enter` | Hot-switch to selected account (`[1]`/`[2]`) or run selected setting (`[4]`) |
+| `Space` | Hot-switch selected account (`[1]`/`[2]`) or toggle switches in `[4]` *(does not trigger account renewal item)* |
+| `Esc` | Cancel pending exit confirmation, or return to Overview (`[1]`) |
+| `F1` | Jump to Settings & Hotkey Help (`[4]`) |
+| `F2` / `A` | Add a new account or renew the currently selected slot via isolated Chrome *(double-press within 3s if streaming)* |
+| `F3` / `F4` | Jump to Account Pool (`[2]`) or Live Logs (`[3]`) |
 | `F5` / `L` | Toggle staggered multi-account load balancing |
-| `F6` / `F` | Toggle automatic failover on rate limits / quota exhaustion |
+| `F6` / `F` | Toggle automatic failover on 429 / quota limits |
 | `F9` / `R` | Refresh live 5-hour / weekly web quota for the active account |
 | `C` | Clear in-memory UI request log display |
-| `Q` / `Ctrl+C` | Gracefully stop the gateway |
+| `Q` / `Ctrl+C` | Gracefully stop the gateway *(`Q` asks for 3s confirmation while streaming; `Ctrl+C` exits immediately)* |
 
----
+### Environment Variables
 
-## Offline Verification & Tests
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GPOOL_TOKEN` | *(DPAPI file)* | Optional 64-char lowercase hex Bearer token override (takes precedence over `.sessions\.token.sec`). |
+| `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | *(direct)* | Optional upstream proxy URL (e.g. `http://127.0.0.1:<PROXY_PORT>`). Direct connection by default; never probes local ports. |
+| `GPOOL_PREWARM_ACCOUNTS` | `1` | Conservative staggered background prewarm (`1.5s` stagger) of standby slots after startup. Set to `0` (`false`/`no`/`off`) to keep standby slots strictly lazy-on-demand. Keepalive stays at `180s`. |
+| `GPOOL_PROMPT_FILTER` | *(unset)* | Optional path to a local `.py` prompt filter plugin loaded at startup. |
 
-All checks run completely offline (no Google credentials or external network calls required):
+<details>
+<summary>Optional: Local Prompt Filter Plugin Hooks (<code>GPOOL_PROMPT_FILTER</code>)</summary>
+
+Point `GPOOL_PROMPT_FILTER` to a trusted local `.py` file implementing any of these optional hooks (errors log one warning and pass text through unchanged; restart `gpool` after edits):
+
+| Hook | Input | Return |
+| --- | --- | --- |
+| `mask_text(text)` | Text entering built-in local path masking | Masked text |
+| `filter_section(section)` | Each system instruction section | Replacement text, or `None` to keep built-in cleaning |
+| `filter_message(text, *, role, view)` | Each message before built-in cleaning (`view`: `full` / `latest` / `compact` / `title`) | Filtered text |
+
+</details>
+
+### Offline Verification & Local Benchmark
+
+All checks run completely offline with zero Google credentials or external network traffic:
 
 ```powershell
+# 1. Offline loopback security & clean-shutdown probe
 .\.venv\Scripts\python.exe -B -m app --offline-probe
+
+# 2. Full unit & integration test suite
 .\.venv\Scripts\pytest.exe -q
+
+# 3. Offline performance regression benchmark (streaming, 200 KB inbound, E2E)
+.\.venv\Scripts\python.exe scripts\bench_local.py
+
+# 4. Zero-leak repository sanitization gate
 .\.venv\Scripts\python.exe scripts\check_sanitized.py
 ```
 
-Optional private checks: list your own identifiers and local proxy ports in an untracked `.sanitize-blocklist` file at the repo root (git-ignored; one `sha256:<first 16 hex of SHA-256 of the lowercase word>` or `port:<number>` per line). Without it the gate prints a `[SKIP]` notice and runs only the generic checks.
+*(Optional: place an untracked `.sanitize-blocklist` at the repo root with `sha256:<first 16 hex of lowercase word>` or `port:<number>` lines to enforce personal identifier/port checks; without it, `check_sanitized.py` prints `[SKIP]` for private rules and runs generic checks.)*
 
 ---
 
-## License & Upstream Acknowledgements
+## Troubleshooting
 
-- This repository as a whole is licensed under **GNU AGPL-3.0-or-later** (`AGPL-3.0-or-later`) — see [`LICENSE`](LICENSE).
-- Gateway core originally adapted from [`Avasz/gemini-web-to-openai-proxy`](https://github.com/Avasz/gemini-web-to-openai-proxy) (`Copyright (c) 2026 avasz`, MIT License).
-- Vendored client (`vendor/gemini_webapi/`) derived from [`HanaokaYuzu/Gemini-API`](https://github.com/HanaokaYuzu/Gemini-API) (`UZQueen`, `AGPL-3.0-or-later`), modified for strict endpoint allowlisting, zero disk cache, explicit proxy opt-in, and offline fixture testing.
-- Full upstream notices and AGPL-3.0 §5(a) modification details are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- **Expired cookie / `EXPIRED` or verification challenge**: Select the affected slot with `↑` / `↓` in the TUI and press **`F2`** (it pre-selects that slot automatically), or run `.\Start-GeminiPool.ps1 -Account <alias> -Refresh` to sign in and re-capture cookies in isolated Chrome.
+- **Model unavailable or skipped on a specific account**: `gpool` inspects each account's web chat policy rather than guessing from errors. If a model appears in the account list but has no chat policy entry (for example, a Plus slot without `gemini-neon` or a Pro slot without `gemini-carbon`), that slot marks the model locked and multi-account routing skips it automatically. Check `GET /v1/models` or switch to / add an account with access.
+- **Upstream connection timeouts behind a local proxy**: `gpool` connects directly by default and never auto-probes local ports. Set your proxy explicitly before starting:
+  ```powershell
+  $env:GPOOL_PROXY = "http://127.0.0.1:<PROXY_PORT>"
+  .\Start-GeminiPool.ps1
+  ```
+- **Missing symbols or import errors after `git pull`**: When `vendor/gemini_webapi` or `pyproject.toml` changes, refresh the editable install (or rebuild `.venv`):
+  ```powershell
+  .\scripts\setup.ps1
+  # Or for a clean rebuild:
+  .\scripts\setup.ps1 -Recreate
+  ```
+- **Port already in use / token mismatch**: Close any existing `gpool` window or pass `-Port <1024..65535>`.
+
+---
+
+## Privacy, Security & Licensing
+
+- **Privacy & Storage**: Every upstream request uses **temporary chat mode (`temporary=True`)** by default so local API traffic does not clutter your Google account conversation history. Cookie rotation, request logs, and `/v1/diag` telemetry remain strictly in memory with zero disk cache; saved tokens and cookies live only under `.sessions\` encrypted with current-user Windows DPAPI.
+- **License**: This repository as a whole is licensed under **GNU AGPL-3.0-or-later** (`AGPL-3.0-or-later`) — see [`LICENSE`](LICENSE).
+- **Upstream Acknowledgements**:
+  - Gateway core adapted from [`Avasz/gemini-web-to-openai-proxy`](https://github.com/Avasz/gemini-web-to-openai-proxy) (`Copyright (c) 2026 avasz`, MIT License).
+  - Vendored client (`vendor/gemini_webapi/`) derived from [`HanaokaYuzu/Gemini-API`](https://github.com/HanaokaYuzu/Gemini-API) (`UZQueen`, `AGPL-3.0-or-later`), modified for strict endpoint allowlisting, zero disk cache, explicit proxy opt-in, and offline fixture testing.
+  - Full notices and AGPL-3.0 §5(a) modification details are recorded in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

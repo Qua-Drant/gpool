@@ -2,29 +2,25 @@
 
 [English](README.md) | **简体中文**
 
+`gpool` 是面向 Windows 的单进程本地回环网关（`127.0.0.1:48963`），将 Google Gemini 网页会话封装为 OpenAI 兼容接口（`/v1/models`、`/v1/chat/completions`、`/v1/status`、`/v1/diag`），内置多账号错峰轮流调度、遇限自动切号、Windows DPAPI 凭据加密与 TrueColor 交互式终端看板。
+
+![gpool 终端看板实景预览](docs/assets/tui-overview.png)
+
+*上图由当前代码 `app/tui/views.py` 直接渲染，数据全部为虚构脱敏示例（`main` / `work` / `backup` 槽位）。进度条中实心 `█` 表示已用额度，虚框 `░` 表示未用余量。*
+
 > [!CAUTION]
 > **非官方工具与风险免责声明**
-> `gpool` 是独立的非官方社区工具，通过浏览器网页会话 Cookie 将 Google Gemini Web 封装为本地 OpenAI 兼容回环接口（`127.0.0.1`），与 Google 无任何关联。自动化调用网页会话、多账号轮询或在隔离 Chrome 配置目录中禁用 DBSC（Device Bound Session Credentials）可能触发 Google 服务条款限制、人机验证或账号封禁风险。**请自行评估风险后使用。**
+> `gpool` 是独立的非官方社区项目，与 Google 无任何关联。自动化调用网页会话、多账号池调度或在隔离 Chrome 配置目录中禁用 DBSC（Device Bound Session Credentials）可能触及 Google 服务条款限制，并导致限流、人机验证或账号受限。**请自行评估风险后使用。**
 
 > [!IMPORTANT]
 > **仅支持 Windows 10 / 11**
-> 本工具面向 **Windows 10/11**（需 `PowerShell 5.1+` / `7+`、`Python 3.11+` 与 `Google Chrome`）。凭据加密依赖当前用户 Windows DPAPI（`ConvertTo-SecureString` / `ConvertFrom-SecureString`），交互式 TUI 看板依赖原生 Win32 控制台输入（`CONIN$`），暂不支持 macOS / Linux。
+> 运行环境要求 **Windows 10/11**、`PowerShell 5.1+` 或 `7+`、`Python 3.11+` 与 `Google Chrome`。凭据加密依赖当前用户 Windows DPAPI（`ConvertTo-SecureString` / `ConvertFrom-SecureString`），交互式看板依赖原生 Win32 控制台输入（`CONIN$`），暂不支持 macOS / Linux。
 
 ---
 
-## 核心特性
+## 5 分钟快速上手
 
-- **纯本地回环边界**：仅监听 `127.0.0.1`，强校验 64 位小写十六进制 Bearer Token 与精确 `Host` 请求头。
-- **零明文密钥落盘**：首次启动自动通过 `.NET RandomNumberGenerator` 生成随机 64 位本地 API Token，与账号 Cookie 一同经当前用户 DPAPI 加密保存在 `.sessions/` 目录，常规启动绝不明文回显。
-- **多账号池与自动切号**：支持多组隔离账号（`main`、`alt1` 等）、多号轮流错峰调度、遇 429 限流或额度耗尽时自动切至备用号，以及备用号按需惰性激活。
-- **TrueColor 终端看板**：四视图交互界面（总览 / 账号池 / 日志 / 设置），实时展示 5 小时与本周算力额度、延迟和 Braille 点阵流量波形。
-- **开箱对接 OpenCode**：提供 `/v1/models`、`/v1/chat/completions`（流式输出、`reasoning_content` 思考流、工具调用）、`/v1/status`、`/v1/diag`，并内置 OpenCode 自动标题 `<1ms` 本地快路径。
-
----
-
-## 快速开始
-
-### 1. 一键创建环境并安装依赖
+### 1. 克隆仓库并安装依赖（含本地 `./vendor`）
 
 ```powershell
 git clone https://github.com/Qua-Drant/gpool.git
@@ -32,81 +28,53 @@ cd gpool
 .\scripts\setup.ps1
 ```
 
-`.\scripts\setup.ps1` 会自动创建独立 `.venv`，按本地路径安装清洗后的 `vendor/gemini_webapi` 以及项目与测试依赖（无需从 PyPI 拉取外部未发布版本）。
+`.\scripts\setup.ps1` 会自动创建独立 `.venv`，以本地可编辑模式安装加固版 `.\vendor`（`gemini-webapi`），再安装 `gpool` 及测试依赖。*（手动等效步骤：`python -m venv .venv`，再依次执行 `.\.venv\Scripts\python.exe -m pip install -e .\vendor` 与 `-e ".[dev]"`。）*
 
-### 2. 启动网关
+### 2. 首次启动与隔离 Chrome 登录录入
 
 ```powershell
 .\Start-GeminiPool.ps1
 ```
 
-首次启动时：
-1. 脚本自动生成随机 64 位本机 API Token 并经 DPAPI 加密写入 `.sessions\.token.sec`（终端不打印明文）。
-2. 若尚未录入账号，会自动拉起独立隔离 Chrome 引导录入首个账号槽位（`main`）。
+首次启动会自动生成随机 64 位本地 API Token（经 DPAPI 加密写入 `.sessions\.token.sec`，默认不明文回显），并在尚无账号时拉起**独立隔离 Chrome**（`main` 使用 `chrome-profile/`，其余槽位使用 `profiles/<别名>/`，不触碰日常浏览器配置，仅在该隔离目录内禁用 DBSC）：
 
-### 可选：在 PowerShell `$PROFILE` 中添加 `gpool` 快捷命令
+1. 在隔离 Chrome 窗口中登录目标 Google 账号并打开 `https://gemini.google.com/app`。
+2. 在自动打开的 DevTools **`Network`（网络）** 面板筛选 **`Doc`（文档）**，按 **`F5`** 刷新。
+3. 点击最新一条 `app` 文档请求，复制请求头中的 **`Cookie`** 值（需包含 `__Secure-1PSID`）。
+4. 切回 `gpool` 终端直接按 **`Enter`** — 脚本零明文回显读取剪贴板、随即清空剪贴板，并经 DPAPI 加密存入 `.sessions\<别名>.sec`。
 
-将下面函数加入你的 `$PROFILE`（将 `<path-to-gpool>` 替换为你的实际克隆目录）：
+后续新增备用号可执行 `.\Start-GeminiPool.ps1 -Add work`，或在看板内直接按 **`F2`**。
+
+### 3. 带本机 Token 的连通自检
+
+新开一个 PowerShell 窗口进入仓库目录，直接测试运行中的本地接口：
 
 ```powershell
-function gpool {
-    & "<path-to-gpool>\Start-GeminiPool.ps1" @args
-}
+# 读取本机 Bearer Token 到临时变量
+$token = .\Start-GeminiPool.ps1 -ShowToken
+
+# 1) curl.exe 检查可用模型列表
+curl.exe -s http://127.0.0.1:48963/v1/models -H "Authorization: Bearer $token"
+
+# 2) PowerShell 检查网关状态并发送一次非流式对话自检
+$headers = @{ Authorization = "Bearer $token" }
+Invoke-RestMethod -Uri "http://127.0.0.1:48963/v1/status" -Headers $headers | Select-Object status, active_alias, active_accounts, total_accounts
+
+$body = @{
+    model    = "gemini-4-hydrogen"
+    stream   = $false
+    messages = @(@{ role = "user"; content = "只回复 OK。" })
+} | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions" -Headers $headers -ContentType "application/json" -Body $body
 ```
 
-### 常用参数与环境变量
+### 4. 接入 OpenCode（简明指引）
 
-| 参数 / 环境变量 | 说明 |
-| --- | --- |
-| `-Account <别名>` | 指定启动时激活的账号槽位（默认 `main`）。 |
-| `-Add <别名>` | 打开隔离 Chrome 新增一个账号槽位（1–20 位字母、数字、`_` 或 `-`）。 |
-| `-Refresh` | 重新抓取当前 `-Account`（默认 `main`）的最新 Cookie。 |
-| `-CopyToken` | 将本机 API Token 静默复制到剪贴板后退出（终端零回显）。 |
-| `-ShowToken` | 仅在显式指定时打印本机 API Token 并退出。 |
-| `-NoTui` | 关闭交互式 TUI，改为纯文本日志模式运行。 |
-| `-Port <1024..65535>` | 自定义本地监听端口（默认 `48963`）。 |
-| `GPOOL_TOKEN` | 可选环境变量，显式指定 64 位小写十六进制 Token（优先于 `.sessions\.token.sec`）。 |
-| `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | 可选上游代理地址（如 `http://127.0.0.1:8080`）。默认直连，不自动探测任何本机端口。 |
-| `GPOOL_PROMPT_FILTER` | 可选，指向本机一个 `.py` 提示词过滤插件（见下文）。默认不设置。 |
-
-### 可选：本地提示词过滤插件
-
-有些客户端会在提示词里附带很长的专用模板（状态块、重复提醒、本机路径等），你可能想在发往上游模型前裁剪或遮蔽它们，又不想改动 gpool 本身。把 `GPOOL_PROMPT_FILTER` 设为本机一个 `.py` 文件的路径即可；不设置时，提示词转换与原来完全一致。插件模块可以按需定义以下任意钩子：
-
-| 钩子 | 传入内容 | 返回值 |
-| --- | --- | --- |
-| `mask_text(text)` | 即将进入内置本机路径遮蔽的文本。 | 遮蔽后的文本。 |
-| `filter_section(section)` | 系统指令的每一段。 | 直接采用的替换文本；返回 `None` 则沿用内置清洗。 |
-| `filter_message(text, *, role, view)` | 内置清洗前的每条消息文本；`view` 为 `full`、`latest`、`compact` 或 `title`。 | 过滤后的文本。 |
-
-插件加载失败、运行报错或返回类型不对时，gpool 只记一条告警并原样放行，不会中断请求。插件在网关进程内以你的用户权限运行：请只放在本机、只加载你信任的代码；修改后需重启 gpool。
-
----
-
-## 隔离 Chrome 验证与取 Cookie 指引
-
-首次启动，或在运行中按 `F2` / `A`、或执行 `.\Start-GeminiPool.ps1 -Add <别名>` / `-Refresh` 时，脚本会启动**独立隔离 Chrome**（`main` 槽位使用 `chrome-profile/`，其余槽位使用 `profiles/<别名>/`），完全不触碰你日常使用的 Chrome 配置，并持久保存各槽位登录态。
-
-启动隔离 Chrome 时附带 `--user-data-dir` 与 `--disable-features=...`（仅在该隔离目录内禁用 Chrome DBSC 设备绑定 Cookie 机制），用于防止提取出的网页会话 Cookie 因绑定浏览器硬件密钥而被本地网关拒认。
-
-**录入步骤（约 15 秒）：**
-1. 在弹出的隔离 Chrome 窗口中登录目标 Google 账号并打开 `https://gemini.google.com/app`。
-2. 在自动打开的 DevTools 中切换到 **`Network`（网络）** 面板，点击 **`Doc`（文档）** 过滤，按 **`F5`** 刷新页面。
-3. 点击最新一条 `app` 文档请求，找到请求头里的 **`Cookie`**（需包含 `__Secure-1PSID`）并复制其值。
-4. 切回 `gpool` 终端窗口直接按 **`Enter`（回车）**。
-   - 脚本会**零明文回显**地从剪贴板读取 Cookie，随即自动清空剪贴板，并通过当前用户 Windows DPAPI 加密保存到 `.sessions\<别名>.sec`。
-
----
-
-## 连接 OpenCode 指引
-
-1. 静默复制本机随机生成的 API Token 到剪贴板：
+1. 将本地随机 Token 静默复制到剪贴板：
    ```powershell
    .\Start-GeminiPool.ps1 -CopyToken
    ```
-   *（如需直接查看明文，可显式运行 `.\Start-GeminiPool.ps1 -ShowToken`。）*
-
-2. 编辑 `~/.config/opencode/opencode.json`，将 `<YOUR_GPOOL_TOKEN>` 替换为上一步复制的 Token：
+2. 编辑 `~/.config/opencode/opencode.json`，将 `<YOUR_GPOOL_TOKEN>` 替换为剪贴板中的 Token：
 
 ```json
 {
@@ -135,50 +103,132 @@ function gpool {
 ```
 
 > [!TIP]
-> **OpenCode 1.x 用户提示**：若配置格式为 `provider` + `npm: "@ai-sdk/openai-compatible"` + `options.baseURL` / `options.apiKey`，同样可直接对接 `http://127.0.0.1:48963/v1` 与上述 Token。
-
-3. 验活测试（确认模型列表可正常返回）：
-   ```powershell
-   curl.exe -s http://127.0.0.1:48963/v1/models -H "Authorization: Bearer <YOUR_GPOOL_TOKEN>"
-   ```
+> **OpenCode 1.x**：`provider` + `npm: "@ai-sdk/openai-compatible"` + `options.baseURL` / `options.apiKey` 同样可直接对接 `http://127.0.0.1:48963/v1`。
+> **可选 `$PROFILE` 快捷命令**：`function gpool { & "<path-to-gpool>\Start-GeminiPool.ps1" @args }`
 
 ---
 
-## TUI 看板常用热键
+## 常用运维速查表
 
-| 按键 | 功能 |
+### 启动脚本参数（`Start-GeminiPool.ps1`）
+
+| 参数 | 说明 |
+| --- | --- |
+| `-Account <别名>` | 指定启动时激活的账号槽位（默认 `main`）。 |
+| `-Add <别名>` | 打开隔离 Chrome 新增账号槽位（1–20 位字母、数字、`_` 或 `-`，禁止 Windows 保留设备名）。 |
+| `-Refresh` | 为 `-Account`（默认 `main`）重新打开隔离 Chrome 刷新 Cookie。 |
+| `-CopyToken` | 将 64 位本地 API Token 静默复制到剪贴板后退出（零明文回显）。 |
+| `-ShowToken` | 显式输出 64 位本地 API Token 到标准输出并退出。 |
+| `-NoTui` | 关闭交互式 TUI，改为纯文本日志模式运行。 |
+| `-Port <1024..65535>` | 自定义本地回环监听端口（默认 `48963`）。 |
+
+### 本地 API 端点与模型名
+
+全部端点仅监听 `127.0.0.1`，强校验 `Host: 127.0.0.1:<端口>` 与 `Authorization: Bearer <64位十六进制Token>`：
+
+| 端点 | 用途 |
+| --- | --- |
+| `GET /v1/models` | 返回当前活跃账号对话策略下真正可用的模型列表。 |
+| `POST /v1/chat/completions` | OpenAI 兼容对话补全（SSE 流式、`reasoning_content` 思考流、工具调用、`<1ms` 本地标题快路径）。 |
+| `GET /v1/status` | 实时内存态网关快照（活跃槽位、双窗口额度、P95 延迟、健康率、近期日志）。 |
+| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录。 |
+
+- **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-4-hydrogen`、`gemini-neon`、`gemini-carbon`，支持 `auto` / `default` 回落至 `gemini-auto`）。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-4-hydrogen-deep`）才开启 Deep Think 扩展思考。
+
+### 终端看板 4 视图与快捷键
+
+画布自适应 `84×24` 至 `148×46`，采用 DEC 2026 同步帧刷新，运行期间自动关闭 Win32 QuickEdit（退出恢复，防止鼠标点击冻结输出），路由动效仅在真有活跃请求时播放：
+
+- **`[1]` 总览** — 3D Logo、账号池与 5h 实心/虚框进度条、实时遥测与 60s Braille 点阵波形、实时请求流。
+- **`[2]` 账号池** — 展开展示 5 小时与本周双窗口额度、复位时间，并支持视口滚动与范围提示。
+- **`[3]` 日志** — 可滚动查看最近 40 条纯内存请求日志与置顶 `LIVE` 流式任务。
+- **`[4]` 设置** — 交互式切换多号轮流、自动切号、立即同步额度、账号续期及快捷键帮助。
+
+| 快捷键 | 功能 |
 | --- | --- |
 | `1`–`4` / `Tab` / `←` `→` | 切换「总览 / 账号池 / 日志 / 设置」四个视图 |
-| `↑` / `↓`（或 `k` / `j`） | 移动账号/设置选中光标，或在日志页上下滚动 |
-| `Enter` / `Space` | 热切换至选中账号，或在设置页确认切换 |
-| `F1` | 打开设置与快捷键速查页 |
-| `F2` / `A` | 添加新账号或刷新已有槽位 Cookie |
-| `F3` / `F4` | 快速跳转至账号池详情（`F3`）或完整请求日志（`F4`） |
+| `↑` / `↓`（`k` / `j`） | 在账号池或设置页移动选中光标，或在日志页逐行滚动 |
+| `PgUp` / `PgDn` / `Home` / `End` | 在日志页（`[3]`）整页翻动或直达最新/最早记录 |
+| `Enter` | 热切换至选中账号（`[1]`/`[2]`），或执行/切换选中设置项（`[4]`） |
+| `Space` | 热切换选中账号（`[1]`/`[2]`），或在设置页（`[4]`）切换开关 *（故意不触发第 4 项“添加/续期账号”防误触）* |
+| `Esc` | 取消待确认的退出/续期提示，或从其他页返回「总览（`[1]`）」 |
+| `F1` | 打开「设置与快捷键帮助（`[4]`）」 |
+| `F2` / `A` | 添加新账号或续期当前高亮选中的槽位 *（自动预填该槽位；有流式请求时 3 秒内再按一次确认）* |
+| `F3` / `F4` | 直达「账号池详情（`[2]`）」或「完整请求日志（`[3]`）」 |
 | `F5` / `L` | 开关「多号轮流」错峰调度 |
 | `F6` / `F` | 开关「遇限自动切号」保护 |
-| `F9` / `R` | 立即同步当前活跃账号的 5 小时 / 本周网页额度 |
-| `C` | 清空界面请求日志显示 |
-| `Q` / `Ctrl+C` | 安全退出网关 |
+| `F9` / `R` | 立即同步当前活跃账号的 5 小时与本周网页额度 |
+| `C` | 清空界面纯内存请求日志显示 |
+| `Q` / `Ctrl+C` | 安全停止网关 *（有流式请求时 `Q` 需 3 秒内二次确认；`Ctrl+C` 立即退出）* |
 
----
+### 环境变量表
 
-## 离线自检与零泄露门禁
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `GPOOL_TOKEN` | *（读取 DPAPI 文件）* | 可选，显式指定 64 位小写十六进制 Token（优先于 `.sessions\.token.sec`）。 |
+| `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | *（直连）* | 可选上游代理地址（如 `http://127.0.0.1:<PROXY_PORT>`）。默认直连，绝不自动探测任何本机端口。 |
+| `GPOOL_PREWARM_ACCOUNTS` | `1` | 网关就绪后以 `1.5s` 错峰节奏在后台保守预热备用号。设为 `0`（`false`/`no`/`off`）可关闭预热、退回纯按需惰性激活；会话保活固定维持 `180s`。 |
+| `GPOOL_PROMPT_FILTER` | *（未设置）* | 可选，指向本机一个 `.py` 提示词过滤插件文件路径。 |
 
-以下全部命令均可完全离线运行，无需登录 Google 账号：
+<details>
+<summary>可选：本地提示词过滤插件钩子（<code>GPOOL_PROMPT_FILTER</code>）</summary>
+
+将 `GPOOL_PROMPT_FILTER` 指向受信任的本机 `.py` 文件，可按需实现以下任意钩子（异常时仅记一条告警并原样放行，修改插件后需重启网关）：
+
+| 钩子 | 传入内容 | 返回值 |
+| --- | --- | --- |
+| `mask_text(text)` | 即将进入内置本机路径遮蔽的文本 | 遮蔽后的文本 |
+| `filter_section(section)` | 系统指令的每一段 | 直接采用的替换文本；返回 `None` 则沿用内置清洗 |
+| `filter_message(text, *, role, view)` | 内置清洗前的每条消息（`view` 为 `full` / `latest` / `compact` / `title`） | 过滤后的文本 |
+
+</details>
+
+### 离线自检与本地性能回归基准
+
+以下命令均可 100% 离线运行，无需 Google 凭据与外网访问：
 
 ```powershell
+# 1. 离线回环边界与安全退出自检
 .\.venv\Scripts\python.exe -B -m app --offline-probe
+
+# 2. 全量单元与集成测试套件
 .\.venv\Scripts\pytest.exe -q
+
+# 3. 离线性能回归基准（250 帧流式、200 KB 入站翻译、端到端模拟）
+.\.venv\Scripts\python.exe scripts\bench_local.py
+
+# 4. 仓库零泄露脱敏门禁
 .\.venv\Scripts\python.exe scripts\check_sanitized.py
 ```
 
-可选的私有检查：在仓库根目录建一个不入库的 `.sanitize-blocklist`（已加入 `.gitignore`），每行一条 `sha256:<小写词的 SHA-256 前 16 位十六进制>` 或 `port:<端口号>`，用来拦截你自己的私人标识词和本机代理端口。没有这个文件时，门禁会打印 `[SKIP]` 提示，只跑通用检查。
+*（可选：在仓库根目录建不入库的 `.sanitize-blocklist`，按行填 `sha256:<小写词 SHA-256 前 16 位>` 或 `port:<端口号>` 拦截私人词与本机端口；缺省时跳过私有规则并继续执行通用检查。）*
 
 ---
 
-## 许可证与上游致谢
+## 常见排障（Troubleshooting）
 
-- 本仓库整体采用 **GNU AGPL-3.0-or-later**（`AGPL-3.0-or-later`）协议开源，全文见 [`LICENSE`](LICENSE)。
-- 网关核心源自 [`Avasz/gemini-web-to-openai-proxy`](https://github.com/Avasz/gemini-web-to-openai-proxy)（`Copyright (c) 2026 avasz`，MIT 协议）。
-- 定制客户端 `vendor/gemini_webapi/` 源自 [`HanaokaYuzu/Gemini-API`](https://github.com/HanaokaYuzu/Gemini-API)（作者 `UZQueen`，`AGPL-3.0-or-later`），已按 AGPL-3.0 §5(a) 注明端点白名单、零盘缓存、显式代理开关与离线测试桩改造。
-- 完整上游版权与修改摘要见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **Cookie 失效（状态变为 `EXPIRED` 或触发验证）**：在看板内用 `↑` / `↓` 选中对应槽位后直接按 **`F2`**（会自动带入该槽位名），或在终端运行 `.\Start-GeminiPool.ps1 -Account <别名> -Refresh`，在隔离 Chrome 中重新取 Cookie 即可。
+- **某账号调用指定模型不可用 / 被自动跳过**：`gpool` 以账号的模型列表加网页对话策略为准；若某模型虽在列表里但对话策略未开放聊天入口（例如 Plus 账号未开放 `gemini-neon`、Pro 账号未开放 `gemini-carbon`），该槽位会将其标记锁定并在多号路由时自动跳过。可通过 `GET /v1/models` 查看当前账号可用模型，或切换到有权限的槽位。
+- **需要走本机代理才能访问上游**：`gpool` 默认直连且不自动探测本机端口，请在启动前显式传入占位代理环境变量：
+  ```powershell
+  $env:GPOOL_PROXY = "http://127.0.0.1:<PROXY_PORT>"
+  .\Start-GeminiPool.ps1
+  ```
+- **拉取更新（`git pull`）后出现导入报错或特性未生效**：若更新涉及 `vendor/gemini_webapi` 或依赖变更，请重新执行安装脚本刷新 `./vendor` 可编辑安装：
+  ```powershell
+  .\scripts\setup.ps1
+  # 如需彻底重建 .venv：
+  .\scripts\setup.ps1 -Recreate
+  ```
+- **端口被占用或 Token 不匹配**：关闭已运行的旧网关窗口，或使用 `-Port <1024..65535>` 指定新端口。
+
+---
+
+## 隐私说明、许可证与上游致谢
+
+- **隐私与零落盘设计**：所有上游对话默认启用**临时对话模式（`temporary=True`）**，不写入 Google 账号聊天记录；Cookie 轮转、请求日志与 `/v1/diag` 诊断全部常驻纯内存零盘缓存；本机 Token 与账号 Cookie 仅经当前用户 Windows DPAPI 加密存于 `.sessions\`。
+- **开源协议**：本仓库整体采用 **GNU AGPL-3.0-or-later**（`AGPL-3.0-or-later`）开源，全文见 [`LICENSE`](LICENSE)。
+- **上游版权致谢**：
+  - 网关核心源自 [`Avasz/gemini-web-to-openai-proxy`](https://github.com/Avasz/gemini-web-to-openai-proxy)（`Copyright (c) 2026 avasz`，MIT 协议）。
+  - 定制客户端 `vendor/gemini_webapi/` 源自 [`HanaokaYuzu/Gemini-API`](https://github.com/HanaokaYuzu/Gemini-API)（作者 `UZQueen`，`AGPL-3.0-or-later`），已按 AGPL-3.0 §5(a) 注明端点白名单、零盘缓存、显式代理开关与离线测试桩改造。
+  - 完整上游版权声明与修改摘要见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
