@@ -66,10 +66,27 @@ def detached(error: UpstreamError) -> UpstreamError:
     return UpstreamError(error.message, error.status_code, error.code, cause=error.cause)
 
 
-def error_type_name(exc: BaseException) -> str:
-    """Class name of the underlying failure for diagnostics; never the message, which may echo request data."""
+def _underlying(exc: BaseException) -> BaseException:
     if isinstance(exc, UpstreamError):
         inner = exc.__context__
         if inner is not None and not isinstance(inner, UpstreamError):
-            return type(inner).__name__
-    return type(exc).__name__
+            return inner
+    return exc
+
+
+def error_type_name(exc: BaseException) -> str:
+    """Class name of the underlying failure for diagnostics; never the message, which may echo request data."""
+    return type(_underlying(exc)).__name__
+
+
+def _int_attr(exc: BaseException, name: str) -> int | None:
+    value = getattr(exc, name, None)
+    return value if type(value) is int else None
+
+
+def error_numbers(exc: BaseException) -> tuple[int | None, int | None]:
+    """Gemini error code and Google HTTP status of the underlying failure, numbers only, for diagnostics."""
+    inner = _underlying(exc)
+    if isinstance(inner, UpstreamError):
+        return None, None
+    return _int_attr(inner, "error_code"), _int_attr(inner, "status_code")

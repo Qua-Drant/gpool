@@ -1,7 +1,8 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Enforced in-memory-only credentials and restricted SessionTransport,
 # added optional __Secure-1PSIDTS / extra_cookies / fixture_port support, strict verification checks,
-# and guaranteed stream/session cleanup on close.
+# and guaranteed stream/session cleanup on close. Modified 2026-12-10: a chat stream waits a bounded
+# grace period for the trailing context token frame and records how each stream ended.
 import asyncio
 import builtins
 import codecs
@@ -88,6 +89,16 @@ from .utils import (
     logger,
     rotate_1psidts,
 )
+
+# How a generation stream ended, recorded on the ChatSession as `stream_exit`.
+STREAM_EXIT_CONTEXT = "context"  # the context token frame arrived after the completed answer
+STREAM_EXIT_EOF = "eof"  # the server closed the stream
+STREAM_EXIT_TAIL_TIMEOUT = "tail_timeout"  # the answer completed, then no frame arrived in time
+# After a completed answer, a plain stream stops at the first idle gap this long.
+POST_COMPLETE_IDLE_S = 0.15
+# A chat continues only with the context token frame, which can trail the completed answer,
+# so a chat stream keeps reading for it up to this long in total.
+CONTEXT_FRAME_GRACE_S = 4.0
 
 
 class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
@@ -1304,6 +1315,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 "rid": getattr(chat, "rid", ""),
                 "rcid": getattr(chat, "rcid", ""),
             }
+        if isinstance(chat, ChatSession):
+            chat.stream_exit = ""
+            chat.context_received = False
 
         if session_state is None:
             session_state = {
@@ -1468,12 +1482,14 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                         raise ServerVerificationRequired("Google requires verification or denied access.")
                                     case ErrorCode.TEMPORARY_ERROR_1013:
                                         raise APIError(
-                                            "Gemini encountered a temporary error (1013)."
+                                            "Gemini encountered a temporary error (1013).",
+                                            error_code=int(error_code),
                                         )
                                     case _:
                                         raise APIError(
                                             f"Failed to generate contents (stream). Unknown API error code: {error_code}. "
-                                            "This might be a temporary Google service issue."
+                                            "This might be a temporary Google service issue.",
+                                            error_code=error_code if type(error_code) is int else None,
                                         )
 
                             # Check for queueing status
@@ -1688,6 +1704,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                     continue
 
                     chunk_iterator = response.aiter_content().__aiter__()
+                    stream_exit = ""
+                    complete_since: float | None = None
                     while True:
                         post_complete = (
                             is_completed
@@ -1696,21 +1714,34 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             and stream_parser.expected_units is None
                         )
                         if post_complete and is_final_chunk:
+                            stream_exit = STREAM_EXIT_CONTEXT
                             break
                         stall_threshold = (
                             self.timeout
                             if (is_thinking or is_queueing)
                             else min(self.timeout, self.watchdog_timeout)
                         )
-                        wait_timeout = 0.15 if post_complete else (stall_threshold + 5)
+                        if not post_complete:
+                            complete_since = None
+                            wait_timeout = stall_threshold + 5
+                        elif chat is None:
+                            wait_timeout = POST_COMPLETE_IDLE_S
+                        else:
+                            if complete_since is None:
+                                complete_since = time.monotonic()
+                            wait_timeout = max(
+                                0.0, complete_since + CONTEXT_FRAME_GRACE_S - time.monotonic()
+                            )
                         try:
                             chunk = await asyncio.wait_for(
                                 chunk_iterator.__anext__(), timeout=wait_timeout
                             )
                         except StopAsyncIteration:
+                            stream_exit = STREAM_EXIT_EOF
                             break
                         except builtins.TimeoutError:
                             if post_complete:
+                                stream_exit = STREAM_EXIT_TAIL_TIMEOUT
                                 break
                             raise TimeoutError("Google stream stalled.") from None
 
@@ -1747,6 +1778,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     async for out in _process_parts(parsed_parts):
                         has_generated_text = True
                         yield out
+
+                    if isinstance(chat, ChatSession):
+                        chat.stream_exit = stream_exit
+                        chat.context_received = is_final_chunk
 
                     if not is_completed or is_thinking or is_queueing:
                         raise APIError("The Google stream ended before completion.")
@@ -2114,10 +2149,12 @@ class ChatSession:
 
     __slots__ = [
         "__metadata",
+        "context_received",
         "gem",
         "geminiclient",
         "last_output",
         "model",
+        "stream_exit",
     ]
 
     def __init__(
@@ -2135,6 +2172,9 @@ class ChatSession:
         self.last_output: ModelOutput | None = None
         self.model: AvailableModel | Model | str | dict | None = model
         self.gem: Gem | str | None = gem
+        # Set by each generation: how its stream ended, and whether it delivered a context token.
+        self.stream_exit: str = ""
+        self.context_received: bool = False
 
         if metadata:
             self.metadata = metadata
