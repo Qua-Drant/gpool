@@ -1,6 +1,6 @@
 [project]
 name = "gemini-webapi"
-version = "0.0.post1+gpool"
+version = "0.0.post2+gpool"
 description = "Hardened vendored fork of HanaokaYuzu/Gemini-API for gpool"
 requires-python = ">=3.11"
 license = "AGPL-3.0-or-later"

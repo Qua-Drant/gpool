@@ -27,6 +27,39 @@ KEEPALIVE_INTERVAL_S = 180.0
 _SECRET_CACHE_EPOCH = 0
 
 
+def _read_auth_cookies(cookies: Any) -> tuple[str | None, str | None]:
+    """Read current non-expired 1PSID and 1PSIDTS from a CookieJar in a single fast pass."""
+    jar = getattr(cookies, "jar", None)
+    if jar is None:
+        return None, None
+    psid: str | None = None
+    psidts: str | None = None
+    raw_map = getattr(jar, "_cookies", None)
+    if isinstance(raw_map, dict):
+        for paths in raw_map.values():
+            for items in paths.values():
+                if psid is None:
+                    c = items.get(COOKIE_1PSID)
+                    if c is not None and (c.expires is None or not c.is_expired()):
+                        psid = c.value
+                if psidts is None:
+                    c = items.get(COOKIE_1PSIDTS)
+                    if c is not None and (c.expires is None or not c.is_expired()):
+                        psidts = c.value
+                if psid is not None and psidts is not None:
+                    return psid, psidts
+        return psid, psidts
+    for cookie in jar:
+        cname = cookie.name
+        if psid is None and cname == COOKIE_1PSID and not cookie.is_expired():
+            psid = cookie.value
+        elif psidts is None and cname == COOKIE_1PSIDTS and not cookie.is_expired():
+            psidts = cookie.value
+        if psid is not None and psidts is not None:
+            break
+    return psid, psidts
+
+
 class SessionState(Enum):
     AWAITING_OPERATOR = auto()
     AUTHENTICATING = auto()
@@ -59,9 +92,7 @@ class GeminiService:
         self._quota_debounce_task: asyncio.Task | None = None
         self._bg_rotate_task: asyncio.Task | None = None
         self._secret_cache: tuple[str, ...] = ()
-        self._secret_cache_client: Any = None
-        self._secret_cache_token: str | None = None
-        self._secret_cache_extra_ver: int = -1
+        self._secret_cache_key: tuple[Any, ...] = ()
         self._secret_cache_version: int = 0
 
         # Per-account runtime telemetry & web quota state (strictly in-memory)
@@ -97,18 +128,23 @@ class GeminiService:
                 return True
             if not extract_cookie_value(client.cookies, COOKIE_1PSIDTS):
                 return False
+            succeeded = False
             try:
                 await asyncio.wait_for(client.rotate_cookies(), timeout=timeout)
+                succeeded = True
             except Exception:
                 if not suppress_errors:
                     raise
                 return False
-            now = time.monotonic()
-            async with self.lock:
-                if self.client is client and self.state is SessionState.ACTIVE:
-                    self._last_rotated_mono = now
-                    self.rotate_at = now + 540.0
-                    self.refresh_secret_cache()
+            finally:
+                # Transport may apply Set-Cookie before check_response raises: always refresh guard secrets.
+                async with self.lock:
+                    if self.client is client:
+                        if succeeded and self.state is SessionState.ACTIVE:
+                            now = time.monotonic()
+                            self._last_rotated_mono = now
+                            self.rotate_at = now + 540.0
+                        self.refresh_secret_cache()
             return True
 
     def _schedule_background_rotate(self, client: GeminiClient) -> None:
@@ -530,27 +566,26 @@ class GeminiService:
         """Atomically rebuild cached non-empty credentials tuple for O(1)-setup output guarding."""
         global _SECRET_CACHE_EPOCH
         client = self.client
+        extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
         if client is None:
             self._secret_cache = ()
-            self._secret_cache_client = None
-            self._secret_cache_token = None
-            self._secret_cache_extra_ver = get_extra_cookies_version()
+            self._secret_cache_key = (None, None, None, None, extra_ver)
             self._secret_cache_version += 1
             _SECRET_CACHE_EPOCH += 1
             return ()
+        token = getattr(client, "access_token", None)
+        psid, psidts = _read_auth_cookies(client.cookies)
         extra = self._extra_cookies or get_extra_cookies()
         raw_values = (
-            getattr(client, "access_token", None),
-            extract_cookie_value(client.cookies, COOKIE_1PSID),
-            extract_cookie_value(client.cookies, COOKIE_1PSIDTS),
+            token,
+            psid,
+            psidts,
             extra.get("OSID"),
             extra.get("__Secure-OSID"),
         )
         secrets = tuple(dict.fromkeys(v for v in raw_values if isinstance(v, str) and v))
         self._secret_cache = secrets
-        self._secret_cache_client = client
-        self._secret_cache_token = getattr(client, "access_token", None)
-        self._secret_cache_extra_ver = get_extra_cookies_version()
+        self._secret_cache_key = (client, token, psid, psidts, extra_ver)
         self._secret_cache_version += 1
         _SECRET_CACHE_EPOCH += 1
         return secrets
@@ -559,11 +594,11 @@ class GeminiService:
         client = self.client
         if client is None:
             return ()
-        if (
-            self._secret_cache_client is not client
-            or self._secret_cache_token != getattr(client, "access_token", None)
-            or (not self._extra_cookies and self._secret_cache_extra_ver != get_extra_cookies_version())
-        ):
+        token = getattr(client, "access_token", None)
+        psid, psidts = _read_auth_cookies(client.cookies)
+        extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
+        key = (client, token, psid, psidts, extra_ver)
+        if key != self._secret_cache_key:
             return self.refresh_secret_cache()
         return self._secret_cache
 

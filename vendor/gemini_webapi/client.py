@@ -95,7 +95,6 @@ from .utils import (
 
 # How a generation stream ended, recorded on the ChatSession as `stream_exit`.
 STREAM_EXIT_CONTEXT = "context"  # the context token frame arrived after the completed answer
-STREAM_EXIT_COMPLETE = "complete"  # answer completed and no context token frame was expected
 STREAM_EXIT_EOF = "eof"  # the server closed the stream
 STREAM_EXIT_TAIL_TIMEOUT = "tail_timeout"  # the answer completed, then no frame arrived in time
 # After a completed answer, a plain stream stops at the first idle gap this long.
@@ -1764,9 +1763,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         if post_complete and is_final_chunk:
                             stream_exit = STREAM_EXIT_CONTEXT
                             break
-                        if post_complete and not expect_context_token:
-                            stream_exit = STREAM_EXIT_COMPLETE
-                            break
                         stall_threshold = (
                             self.timeout
                             if (is_thinking or is_queueing)
@@ -1775,7 +1771,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         if not post_complete:
                             complete_since = None
                             wait_timeout = stall_threshold + 5
-                        elif chat is None:
+                        elif chat is None or not expect_context_token:
                             wait_timeout = POST_COMPLETE_IDLE_S
                         else:
                             if complete_since is None:

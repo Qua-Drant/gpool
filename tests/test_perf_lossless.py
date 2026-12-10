@@ -28,7 +28,7 @@ from app.generation import (
 from app.main import create_app
 from app.pool import AccountPool
 from app.tools import ToolChoice, ToolSpec
-from gemini_webapi.client import STREAM_EXIT_COMPLETE, GeminiClient
+from gemini_webapi.client import POST_COMPLETE_IDLE_S, STREAM_EXIT_TAIL_TIMEOUT, GeminiClient
 from gemini_webapi.constants import COOKIE_1PSID, COOKIE_1PSIDTS
 from gemini_webapi.types.candidate import Candidate, IncrementalHtmlUnescaper
 from gemini_webapi.utils import parsing as parsing_mod
@@ -653,8 +653,9 @@ async def test_expect_context_token_false_eliminates_tail_wait():
             chunks.append(out.text)
         elapsed = time.monotonic() - t0
         assert chunks == ["Fast done"]
-        assert chat.stream_exit == STREAM_EXIT_COMPLETE
-        assert elapsed < 0.8
+        assert chat.stream_exit == STREAM_EXIT_TAIL_TIMEOUT
+        # Keeps the short 0.15s POST_COMPLETE_IDLE_S window instead of the 4.0s context-token wait.
+        assert POST_COMPLETE_IDLE_S * 0.5 <= elapsed < 1.2
     finally:
         hold_event.set()
         await svc.close()
@@ -764,3 +765,158 @@ async def test_conservative_prewarm_stagger_disable_and_silent_failure(monkeypat
     assert s_bad.last_error == "session_expired"
     assert s_good.service.state is SessionState.ACTIVE
     assert quota_delays == [5.0]  # post-activation quota refresh delayed by 5.0s
+
+
+# ---- 10. Rework Round 1 regressions (G1, G2, G3, G4, S4, S6) ----
+
+async def test_g1_guard_cache_catches_r1_r2_r3_without_manual_refresh():
+    def _mk_client(tok: str, psid: str, ts: str):
+        c = SimpleNamespace(access_token=tok, cookies=httpx.Cookies())
+        c.cookies.set(COOKIE_1PSID, psid, domain=".google.com")
+        c.cookies.set(COOKIE_1PSIDTS, ts, domain=".google.com")
+        return c
+
+    # R1: direct jar 1PSIDTS update (e.g. Set-Cookie on any response) without manual refresh
+    svc = GeminiService(None, alias="main")
+    svc.client = _mk_client("tok-r1", "psid-r1", "ts-r1-old")
+    svc.state = SessionState.ACTIVE
+    svc.refresh_secret_cache()
+    svc.client.cookies.set(COOKIE_1PSIDTS, "ts-r1-new-setcookie", domain=".google.com")
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        svc.guard_output("leak ts-r1-new-setcookie end")
+
+    # R2: rotate_cookies writes new 1PSIDTS into jar then raises -> suppressed, must still guard new value
+    class _RotFailClient:
+        def __init__(self):
+            self.access_token = "tok-r2"
+            self.cookies = httpx.Cookies()
+            self.cookies.set(COOKIE_1PSID, "psid-r2", domain=".google.com")
+            self.cookies.set(COOKIE_1PSIDTS, "ts-r2-old", domain=".google.com")
+
+        async def rotate_cookies(self):
+            self.cookies.set(COOKIE_1PSIDTS, "ts-r2-rotated-before-error", domain=".google.com")
+            raise RuntimeError("check_response failed after Set-Cookie")
+
+    svc2 = GeminiService(None, alias="r2")
+    c2 = _RotFailClient()
+    svc2.client = c2
+    svc2.state = SessionState.ACTIVE
+    svc2.refresh_secret_cache()
+    ok = await svc2._rotate_cookies_serialized(c2, timeout=2.0, suppress_errors=True)
+    assert ok is False
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        svc2.guard_output("prefix ts-r2-rotated-before-error suffix")
+
+    # R3: pool-level guard and streaming guard must catch per-slot access_token change immediately
+    pool = AccountPool(fixture_port=None)
+    slot = pool.add_slot("main", "psid-r3", "ts-r3", {})
+    slot.service.client = _mk_client("tok-r3-v1", "psid-r3", "ts-r3")
+    slot.service.state = SessionState.ACTIVE
+    slot.service.refresh_secret_cache()
+    pool.get_guard_secrets()
+
+    slot.service.client.access_token = "tok-r3-v2-refreshed"
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        pool.guard_output("out tok-r3-v2-refreshed")
+
+    stream_guard = _IncrementalOutputGuard()
+    stream_guard.check(pool, "hello ")
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        stream_guard.check(pool, "hello tok-r3-v2-refreshed")
+
+
+def test_g2_incremental_unescaper_and_widget_stripper_rewrite_equivalence():
+    # Repro 1: "&&am" -> "&#38;"
+    u1 = IncrementalHtmlUnescaper()
+    for s in ("&&am", "&#38;"):
+        assert u1.feed(s) == html.unescape(s)
+
+    # Repro 2: "Tom &&lt" -> "Tom &lt;b"
+    u2 = IncrementalHtmlUnescaper()
+    for s in ("Tom &&lt", "Tom &lt;b"):
+        assert u2.feed(s) == html.unescape(s)
+
+    # Repro 3: "<Follow\n" -> "<Follow" -> "<FollowUp><Follow"
+    w = _IncrementalWidgetStripper()
+    for s in ("<Follow\n", "<Follow", "<FollowUp><Follow"):
+        assert w.feed(s) == strip_web_widgets(s)
+
+
+async def test_g3_prewarm_failure_restores_idle_for_failover_retry(monkeypatch):
+    monkeypatch.setenv("GPOOL_PREWARM_ACCOUNTS", "1")
+    calls: list[str] = []
+
+    async def _fake_authorize(self, psid, psidts, *, extra_cookies=None):
+        calls.append(self.alias)
+        if self.alias == "alt1" and calls.count("alt1") == 1:
+            self.state = SessionState.TRIPPED
+            return "network_error"
+        self.state = SessionState.ACTIVE
+        return "active"
+
+    monkeypatch.setattr(GeminiService, "authorize", _fake_authorize)
+    monkeypatch.setattr(GeminiService, "schedule_idle_quota_refresh", lambda self, delay_s=5.0: None)
+
+    pool = AccountPool(fixture_port=None, auto_failover=True)
+    pool.add_slot("main", "p1", "t1", {})
+    alt1 = pool.add_slot("alt1", "p2", "t2", {})
+    pool.active_alias = "main"
+    assert await pool.ensure_active("main") == "active"
+
+    task = pool.start_background_prewarm(stagger_s=0.0)
+    assert task is not None
+    await task
+
+    assert alt1.service.state is SessionState.AWAITING_OPERATOR
+    assert alt1.last_error == "network_error"
+
+    nxt = await pool.try_failover("main", "rate_limited")
+    assert nxt == "alt1"
+    assert calls == ["main", "alt1", "alt1"]
+
+
+def test_g4_vendor_package_version_bumped():
+    from pathlib import Path
+
+    pyproject = (Path(__file__).resolve().parent.parent / "vendor" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.0.post2+gpool"' in pyproject
+
+
+async def test_s4_chat_frames_rewrite_stream_resets_tool_fence_cursor():
+    from app.tools import ParsedToolCall
+
+    # Case 1: frame 1 is normal non-brace text, frame 2 rewrites prefix into a raw JSON tool call
+    frames1 = ["hello", '   {"name": "read", "arguments": {"path": "a.py"}}']
+    visible1, calls1, finish1 = await _collect_sse_frames(
+        frames1,
+        final_text="",
+        tool_calls=[ParsedToolCall(name="read", arguments={"path": "a.py"}, call_id="c1")],
+    )
+    assert "{" not in visible1
+    assert len(calls1) == 1 and finish1 == "tool_calls"
+
+    # Case 2: frame 1 has ```python (cursor skips past it), frame 2 rewrites equal-length into ```tool_call
+    frames2 = [
+        "```python\nprint(123456)\n```",
+        '```tool_call\n{"name":"read","arguments":{"path":"a.py"}}\n```',
+    ]
+    visible2, calls2, finish2 = await _collect_sse_frames(
+        frames2,
+        final_text="",
+        tool_calls=[ParsedToolCall(name="read", arguments={"path": "a.py"}, call_id="c2")],
+    )
+    assert "tool_call" not in visible2
+    assert len(calls2) == 1 and finish2 == "tool_calls"
+
+
+def test_s6_translation_lru_caps_large_entry_memory():
+    assert translation._MAX_CACHE_TEXT_LEN <= 65536
+    translation._clean_system_chunk_cached.cache_clear()
+    translation._clean_user_text_cached.cache_clear()
+
+    small_sys = "Instructions from: small.md\n" + ("Keep concise.\n" * 10)
+    big_sys = "Instructions from: big.md\n" + ("x" * 70000)
+    translation._clean_system_chunk(small_sys)
+    translation._clean_system_chunk(big_sys)
+    assert translation._clean_system_chunk_cached.cache_info().currsize == 1
+

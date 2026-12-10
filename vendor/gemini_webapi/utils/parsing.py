@@ -5,7 +5,6 @@ import contextlib
 import difflib
 import re
 import reprlib
-import sys
 from typing import Any
 
 import orjson as json
@@ -16,11 +15,6 @@ _LENGTH_MARKER_PATTERN = re.compile(r"(\d+)\n")
 _FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
 _NON_BMP_RE = re.compile(r"[\U00010000-\U0010FFFF]")
 _COMPACT_THRESHOLD = 65536
-# Detect CPython PEP 393 compact Unicode representation for O(1) zero-allocation BMP check.
-_PEP393_BMP_CHECK = (
-    sys.getsizeof("中" * 64) < 76 + 3 * 64
-    and sys.getsizeof("🚀" + "a" * 63) >= 76 + 4 * 64
-)
 
 
 def get_clean_text(s: str) -> str:
@@ -338,28 +332,24 @@ class StreamingFrameParser:
         take = min(remaining, limit - idx)
         whole_frame = self.scanned_chars == 0
 
-        # Fast path 0: entire buffer is pure ASCII or compact BMP (O(1), zero copy/scan).
+        # Fast path 0: entire buffer is pure ASCII (O(1) flag check, zero slice).
         buf = self._buf
-        if buf.isascii() or (
-            _PEP393_BMP_CHECK and limit >= 64 and sys.getsizeof(buf) < 76 + 3 * limit
-        ):
+        if buf.isascii():
             self.scanned_chars += take
             self.scanned_units += take
             return
 
         seg = buf[idx : idx + take]
 
-        # Fast path 1: slice is pure ASCII or compact BMP -> every char is 1 UTF-16 code unit.
-        if seg.isascii() or (
-            _PEP393_BMP_CHECK and take >= 64 and sys.getsizeof(seg) < 76 + 3 * take
-        ):
+        # Fast path 1: slice is pure ASCII -> every char is 1 UTF-16 code unit.
+        if seg.isascii():
             self.scanned_chars += take
             self.scanned_units += take
             if whole_frame and self.scanned_units == self.expected_units:
                 self._ready_chunk = seg
             return
 
-        # Fast path 2: fallback BMP check for small slices (<64 chars) or non-PEP393 runtimes.
+        # Fast path 2: all BMP (<= U+FFFF, including CJK & surrogates) -> 1 UTF-16 code unit each.
         if len(seg.encode("utf-16-le", "surrogatepass")) == take * 2:
             self.scanned_chars += take
             self.scanned_units += take

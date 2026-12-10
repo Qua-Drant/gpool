@@ -272,6 +272,7 @@ async def chat_frames(
     saw_non_ws = False
     ws_scan_pos = 0
     fence_scan_pos = 0
+    prev_text = ""
     t0 = time.monotonic()
 
     choice_obj: dict = {"index": 0, "delta": None, "finish_reason": None}
@@ -357,11 +358,12 @@ async def chat_frames(
 
             text = result.text
             if tools.active and not final and not holding:
-                if len(text) < fence_scan_pos:
+                if prev_text and (len(text) < len(prev_text) or not text.startswith(prev_text)):
+                    saw_non_ws = False
+                    ws_scan_pos = 0
                     fence_scan_pos = 0
+                prev_text = text
                 if not saw_non_ws:
-                    if len(text) < ws_scan_pos:
-                        ws_scan_pos = 0
                     non_ws_m = _FIRST_NON_WS_RE.search(text, ws_scan_pos)
                     if non_ws_m is not None:
                         saw_non_ws = True

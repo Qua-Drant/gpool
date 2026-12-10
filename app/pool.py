@@ -10,10 +10,8 @@ import os
 import time
 from typing import Any
 
-from . import gemini_service as _gemini_service_mod
 from .errors import MISSING, UpstreamError, detached
 from .gemini_service import GeminiService, SessionState
-from gemini_webapi.utils.local_transport import get_extra_cookies_version
 
 FAILOVER_ELIGIBLE_CODES = frozenset({
     "rate_limited",
@@ -68,7 +66,7 @@ class AccountPool:
         self.active_alias: str = ""
         self._switch_lock = asyncio.Lock()
         self._prewarm_task: asyncio.Task | None = None
-        self._guard_cache_key: tuple[int, int, int] = (-1, -1, -1)
+        self._guard_slot_tuples: tuple[tuple[str, ...], ...] = ()
         self._guard_secrets: tuple[str, ...] = ()
         self._guard_max_secret_len: int = 0
 
@@ -183,10 +181,25 @@ class AccountPool:
                                 latency_s=0.0,
                                 note=f"后台预热备用号 {slot.alias} 就绪",
                             )
+                        else:
+                            # Do not permanently disqualify a standby slot on a transient startup prewarm error:
+                            # restore AWAITING_OPERATOR while preserving slot.last_error so failover can retry later.
+                            async with slot.service.lock:
+                                if slot.service.state is SessionState.TRIPPED:
+                                    slot.service.state = SessionState.AWAITING_OPERATOR
+                                    slot.service.error = MISSING
+                                    slot.service.first_fault_pending = False
+                                    slot.service.closed_to_reconnects = False
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
                         slot.last_error = type(exc).__name__
+                        async with slot.service.lock:
+                            if slot.service.state is SessionState.TRIPPED:
+                                slot.service.state = SessionState.AWAITING_OPERATOR
+                                slot.service.error = MISSING
+                                slot.service.first_fault_pending = False
+                                slot.service.closed_to_reconnects = False
             except asyncio.CancelledError:
                 pass
 
@@ -463,25 +476,13 @@ class AccountPool:
             yield ctx
 
     def get_guard_secrets(self) -> tuple[str, ...]:
-        slots = self.slots
-        fast_key = (len(slots), _gemini_service_mod._SECRET_CACHE_EPOCH, get_extra_cookies_version())
-        if fast_key == self._guard_cache_key:
-            # Verify no slot client was swapped directly (e.g. in unit tests bypassing authorize())
-            all_same = True
-            for slot in slots:
-                svc = slot.service
-                if svc.client is not svc._secret_cache_client:
-                    all_same = False
-                    break
-            if all_same:
-                return self._guard_secrets
-        merged_list: list[str] = []
-        for slot in slots:
-            merged_list.extend(slot.service.get_guard_secrets())
-        merged = tuple(dict.fromkeys(merged_list))
+        slot_tuples = tuple(slot.service.get_guard_secrets() for slot in self.slots)
+        if slot_tuples == self._guard_slot_tuples:
+            return self._guard_secrets
+        merged = tuple(dict.fromkeys(v for sec in slot_tuples for v in sec))
+        self._guard_slot_tuples = slot_tuples
         self._guard_secrets = merged
         self._guard_max_secret_len = max((len(v) for v in merged), default=0)
-        self._guard_cache_key = (len(slots), _gemini_service_mod._SECRET_CACHE_EPOCH, get_extra_cookies_version())
         return merged
 
     def guard_output(self, text: str) -> None:

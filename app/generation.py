@@ -191,12 +191,8 @@ class _IncrementalWidgetStripper:
         safe_len = self._safe_len
         n = len(raw)
 
-        prefix_ok = False
-        if prev_raw:
-            if n >= len(prev_raw) and raw.startswith(prev_raw):
-                prefix_ok = True
-            elif safe_len > 0 and n >= safe_len and raw.startswith(prev_raw[:safe_len]):
-                prefix_ok = True
+        # Only take the incremental path on strict monotonic append; any rewrite/shortening falls back to full scan.
+        prefix_ok = bool(prev_raw and n >= len(prev_raw) and raw.startswith(prev_raw))
 
         if not prefix_ok:
             safe_len = 0

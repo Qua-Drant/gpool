@@ -31,7 +31,7 @@ _REMINDER_BLOCK_RE = re.compile(
     re.I,
 )
 _REMINDER_TAG_HINT_RE = re.compile(r"<(?:system-reminder|system-update)\b", re.I)
-_MAX_CACHE_TEXT_LEN = 524288
+_MAX_CACHE_TEXT_LEN = 65536
 
 _BUILT_IN_PREAMBLE_RE = re.compile(
     r"(?i)(?:\byou are an ai agent running in opencode\b"
@@ -254,7 +254,7 @@ def _clean_user_text_no_plugin(text: str, strip_reminders: bool) -> str:
     return _REMINDER_BLOCK_RE.sub(_repl, text).strip()
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=64)
 def _clean_user_text_cached(text: str, strip_reminders: bool) -> str:
     return _clean_user_text_no_plugin(text, strip_reminders)
 
