@@ -1,23 +1,39 @@
-"""A cached chat that fails before any output is evicted and the full prompt is resent exactly once."""
+"""Stale cached chat fallback, exercised through the real GeminiService and AccountPool.
+
+A cached chat that fails before any output is evicted and the full prompt is resent on a fresh chat at most
+once per client request. Output-guard failures, account-level failures, and failures after output has started
+never trigger that resend.
+"""
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from gemini_webapi.exceptions import (
+    AuthError,
+    ServerVerificationRequired,
+    TemporarilyBlockedError,
+    TimeoutError as GeminiTimeoutError,
+    UsageLimitExceededError,
+)
+
 from app import generation
 from app.errors import FAILED, UpstreamError, detached, error_type_name
-from app.main import create_app
+from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, run_generation, stream_generation
+from app.main import create_app
+from app.pool import AccountPool
 from app.tools import ToolChoice
 from app.translation import PromptBundle
 
 MODEL = "gemini-neon"
-ALIAS = "main"
 PREFIX_KEY = "prefix-digest"
+FAKE_TOKEN = "fake-access-token-for-guard-test"
+REFUSAL = "I'm sorry, but I can't fulfill this request."
 
 
 class StaleChatError(RuntimeError):
@@ -39,12 +55,14 @@ class FakeChat:
 
 
 class FakeClient:
-    """Scripted upstream: each call pops one behavior (an exception, or a list of chunk texts)."""
+    """Scripted upstream. Each call pops one step: an exception, or a list of chunk texts / exceptions."""
 
-    def __init__(self, script: list) -> None:
+    def __init__(self, script: list, calls: list) -> None:
         self.script = list(script)
-        self.calls: list[tuple[str, str]] = []
+        self.calls = calls
         self.started = 0
+        self.access_token = FAKE_TOKEN
+        self.cookies = httpx.Cookies()
 
     def resolve_model(self, name: str):
         return SimpleNamespace(model_name=name, is_available=True)
@@ -55,6 +73,9 @@ class FakeClient:
     def start_chat(self, *, model):
         self.started += 1
         return FakeChat(f"fresh-{self.started}")
+
+    async def close(self) -> None:
+        return None
 
     def _next(self, prompt: str, chat) -> object:
         self.calls.append((prompt, chat.cid if chat is not None else ""))
@@ -76,28 +97,29 @@ class FakeClient:
             yield _output(item)
 
 
-class FakeService:
-    """Mirrors GeminiService.operation: raw upstream exceptions surface as detached UpstreamError."""
+def _activate(service: GeminiService, script: list, calls: list) -> FakeClient:
+    client = FakeClient(script, calls)
+    service.client = client
+    service.state = SessionState.ACTIVE
+    service.rotate_at = time.monotonic() + 3600
+    return client
 
-    alias = ALIAS
 
-    def __init__(self, client: FakeClient) -> None:
-        self.client = client
+def _service(script: list) -> tuple[GeminiService, list]:
+    calls: list = []
+    service = GeminiService(None, alias="main")
+    _activate(service, script, calls)
+    return service, calls
 
-    def check(self) -> None:
-        return None
 
-    def guard_output(self, text: str) -> None:
-        return None
-
-    @asynccontextmanager
-    async def operation(self, *, generate: bool = False, published=None):
-        try:
-            yield self.client, published or [False]
-        except UpstreamError:
-            raise
-        except Exception:
-            raise detached(FAILED) from None
+def _pool(main_script: list, alt_script: list) -> tuple[AccountPool, list]:
+    calls: list = []
+    pool = AccountPool(fixture_port=None, auto_failover=True, load_balance=False)
+    for alias, script in (("main", main_script), ("alt1", alt_script)):
+        slot = pool.add_slot(alias, f"psid-{alias}", f"ts-{alias}", {})
+        client = _activate(slot.service, script, calls)
+        client.alias = alias
+    return pool, calls
 
 
 @pytest.fixture(autouse=True)
@@ -107,111 +129,216 @@ def _clean_cache():
     generation._CHAT_CACHE.clear()
 
 
-def _seed_cached_chat() -> FakeChat:
-    chat = FakeChat("cached")
-    generation._CHAT_CACHE[(ALIAS, MODEL, PREFIX_KEY)] = chat
+def _seed_cached_chat(alias: str = "main") -> FakeChat:
+    chat = FakeChat(f"cached-{alias}")
+    generation._CHAT_CACHE[(alias, MODEL, PREFIX_KEY)] = chat
     return chat
 
 
+def _cached(alias: str = "main") -> bool:
+    return (alias, MODEL, PREFIX_KEY) in generation._CHAT_CACHE
+
+
 def _bundle() -> PromptBundle:
-    return PromptBundle(prompt="FULL PROMPT", delta_prompt="DELTA ONLY", prefix_key=PREFIX_KEY)
+    # Production bundles always carry a non-empty minimal prompt, which arms the refusal retry.
+    return PromptBundle(
+        prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT", delta_prompt="DELTA ONLY", prefix_key=PREFIX_KEY
+    )
 
 
 def _tools() -> ToolContext:
     return ToolContext(specs=[], choice=ToolChoice(), read_target=None)
 
 
-async def _drain(gen) -> list:
-    return [item async for item in gen]
+async def _run(service, *, stream: bool, diag: dict | None = None):
+    """Run one client request; return the final text, or raise what the generation raised."""
+    diag = {} if diag is None else diag
+    if not stream:
+        return (await run_generation(service, MODEL, _bundle(), _tools(), diag=diag)).text
+    final = None
+    async for result, is_final in stream_generation(service, MODEL, _bundle(), _tools(), [False], diag=diag):
+        if is_final:
+            final = result.text
+    return final
 
 
-async def test_nonstream_stale_chat_generic_error_falls_back_to_full_prompt():
+# ---- generic failure on a cached chat: evict, resend full prompt once ----
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stale_chat_generic_error_falls_back_to_full_prompt(stream):
     _seed_cached_chat()
-    client = FakeClient([StaleChatError("boom"), ["hello"]])
+    service, calls = _service([StaleChatError("boom"), ["hel", "hello"]])
     diag: dict = {}
 
-    res = await run_generation(FakeService(client), MODEL, _bundle(), _tools(), diag=diag)
+    assert await _run(service, stream=stream, diag=diag) == "hello"
 
-    assert res.text == "hello"
-    assert client.calls == [("DELTA ONLY", "cached"), ("FULL PROMPT", "fresh-1")]
-    assert (ALIAS, MODEL, PREFIX_KEY) not in generation._CHAT_CACHE
+    assert calls == [("DELTA ONLY", "cached-main"), ("FULL PROMPT", "fresh-1")]
+    assert not _cached()
     assert diag["cache_hit"] is False
     assert diag["wire_chars"] == len("FULL PROMPT")
     assert diag["error_type"] == "StaleChatError"
-
-
-async def test_stream_stale_chat_generic_error_falls_back_to_full_prompt():
-    _seed_cached_chat()
-    client = FakeClient([StaleChatError("boom"), ["hel", "hello"]])
-    diag: dict = {}
-
-    items = await _drain(stream_generation(FakeService(client), MODEL, _bundle(), _tools(), [False], diag=diag))
-
-    assert [(r.text, final) for r, final in items] == [("hel", False), ("hello", False), ("hello", True)]
-    assert client.calls == [("DELTA ONLY", "cached"), ("FULL PROMPT", "fresh-1")]
-    assert (ALIAS, MODEL, PREFIX_KEY) not in generation._CHAT_CACHE
-    assert diag["cache_hit"] is False
-    assert diag["error_type"] == "StaleChatError"
+    assert service.state is SessionState.ACTIVE
 
 
 async def test_stream_stale_chat_error_mid_iteration_before_output_falls_back():
     _seed_cached_chat()
-    client = FakeClient([[StaleChatError("boom")], ["ok"]])
+    service, calls = _service([[StaleChatError("boom")], ["ok"]])
 
-    items = await _drain(stream_generation(FakeService(client), MODEL, _bundle(), _tools(), [False], diag={}))
-
-    assert items[-1][0].text == "ok" and items[-1][1] is True
-    assert client.calls == [("DELTA ONLY", "cached"), ("FULL PROMPT", "fresh-1")]
+    assert await _run(service, stream=True) == "ok"
+    assert calls == [("DELTA ONLY", "cached-main"), ("FULL PROMPT", "fresh-1")]
 
 
-async def test_nonstream_fallback_failure_retries_only_once():
+@pytest.mark.parametrize("stream", [False, True])
+async def test_fallback_failure_retries_only_once(stream):
     _seed_cached_chat()
-    client = FakeClient([StaleChatError("boom"), RetryError("again"), ["never"]])
+    service, calls = _service([StaleChatError("boom"), RetryError("again"), ["never"]])
     diag: dict = {}
 
     with pytest.raises(UpstreamError) as info:
-        await run_generation(FakeService(client), MODEL, _bundle(), _tools(), diag=diag)
+        await _run(service, stream=stream, diag=diag)
 
     assert info.value.code == "upstream_error"
     assert error_type_name(info.value) == "RetryError"
-    assert len(client.calls) == 2
-    assert (ALIAS, MODEL, PREFIX_KEY) not in generation._CHAT_CACHE
+    assert diag["error_type"] == "RetryError"
+    assert len(calls) == 2
+    assert not _cached()
 
 
-async def test_stream_fallback_failure_retries_only_once():
+async def test_stream_failure_after_output_does_not_fall_back_and_drops_cache():
     _seed_cached_chat()
-    client = FakeClient([StaleChatError("boom"), RetryError("again"), ["never"]])
-
-    with pytest.raises(UpstreamError) as info:
-        await _drain(stream_generation(FakeService(client), MODEL, _bundle(), _tools(), [False], diag={}))
-
-    assert error_type_name(info.value) == "RetryError"
-    assert len(client.calls) == 2
-    assert (ALIAS, MODEL, PREFIX_KEY) not in generation._CHAT_CACHE
-
-
-async def test_stream_failure_after_output_does_not_fall_back():
-    cached = _seed_cached_chat()
-    client = FakeClient([["partial", StaleChatError("boom")], ["never"]])
+    service, calls = _service([["partial", StaleChatError("boom")], ["never"]])
     seen: list = []
 
     with pytest.raises(UpstreamError):
-        async for item in stream_generation(FakeService(client), MODEL, _bundle(), _tools(), [False], diag={}):
+        async for item in stream_generation(service, MODEL, _bundle(), _tools(), [False], diag={}):
             seen.append(item)
 
     assert [(r.text, final) for r, final in seen] == [("partial", False)]
-    assert client.calls == [("DELTA ONLY", "cached")]
-    assert generation._CHAT_CACHE[(ALIAS, MODEL, PREFIX_KEY)] is cached
+    assert calls == [("DELTA ONLY", "cached-main")]
+    # The chat advanced mid-turn upstream; reusing it would send the next delta after a half turn.
+    assert not _cached()
 
 
-async def test_full_prompt_failure_without_cached_chat_is_not_retried():
-    client = FakeClient([StaleChatError("boom"), ["never"]])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_full_prompt_failure_without_cached_chat_is_not_retried(stream):
+    service, calls = _service([StaleChatError("boom"), ["never"]])
 
     with pytest.raises(UpstreamError):
-        await run_generation(FakeService(client), MODEL, _bundle(), _tools(), diag={})
+        await _run(service, stream=stream)
 
-    assert client.calls == [("FULL PROMPT", "fresh-1")]
+    assert calls == [("FULL PROMPT", "fresh-1")]
 
+
+# ---- review item 1: output-guard failures reach the session breaker untouched ----
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_leaked_credential_on_cached_chat_trips_session_without_retry(stream):
+    _seed_cached_chat()
+    service, calls = _service([[f"echo {FAKE_TOKEN}"], ["never"]])
+
+    with pytest.raises(UpstreamError):
+        await _run(service, stream=stream)
+
+    assert calls == [("DELTA ONLY", "cached-main")]
+    assert service.state is SessionState.TRIPPED
+
+
+# ---- review item 2: account-level failures are never resent on the same account ----
+
+ACCOUNT_LEVEL_ERRORS = [
+    UsageLimitExceededError("x"),
+    TemporarilyBlockedError("x"),
+    AuthError("x"),
+    ServerVerificationRequired("x"),
+    GeminiTimeoutError("x"),
+]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("error", ACCOUNT_LEVEL_ERRORS, ids=lambda e: type(e).__name__)
+async def test_account_level_error_on_cached_chat_is_not_resent_on_same_account(stream, error):
+    _seed_cached_chat()
+    service, calls = _service([error, ["never"]])
+
+    with pytest.raises(UpstreamError):
+        await _run(service, stream=stream)
+
+    assert calls == [("DELTA ONLY", "cached-main")]
+    assert not _cached()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_usage_limit_on_cached_chat_fails_over_with_a_single_full_prompt(stream):
+    _seed_cached_chat("main")
+    pool, calls = _pool([UsageLimitExceededError("x")], [["from alt"]])
+
+    assert await _run(pool, stream=stream) == "from alt"
+    assert calls == [("DELTA ONLY", "cached-main"), ("FULL PROMPT", "fresh-1")]
+    assert pool.active_alias == "alt1"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_rate_limit_on_both_cached_accounts_sends_one_request_per_account(stream):
+    _seed_cached_chat("alt1")
+    _seed_cached_chat("main")  # most recent entry wins the sticky account choice
+    pool, calls = _pool([TemporarilyBlockedError("x")], [TemporarilyBlockedError("x")])
+
+    with pytest.raises(UpstreamError) as info:
+        await _run(pool, stream=stream)
+
+    assert info.value.code == "rate_limited"
+    assert calls == [("DELTA ONLY", "cached-main"), ("DELTA ONLY", "cached-alt1")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_stale_chat_fallback_budget_spans_account_failover(stream):
+    _seed_cached_chat("alt1")
+    _seed_cached_chat("main")  # most recent entry wins the sticky account choice
+    pool, calls = _pool([StaleChatError("boom"), TemporarilyBlockedError("x")], [StaleChatError("boom"), ["never"]])
+
+    with pytest.raises(UpstreamError):
+        await _run(pool, stream=stream)
+
+    assert calls == [
+        ("DELTA ONLY", "cached-main"),
+        ("FULL PROMPT", "fresh-1"),
+        ("DELTA ONLY", "cached-alt1"),
+    ]
+
+
+# ---- review item 3: fallback and refusal retry share one extra request, in both paths ----
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refusal_after_fallback_is_not_retried_again(stream):
+    _seed_cached_chat()
+    service, calls = _service([StaleChatError("boom"), [REFUSAL], ["never"]])
+
+    assert await _run(service, stream=stream) == REFUSAL
+    assert calls == [("DELTA ONLY", "cached-main"), ("FULL PROMPT", "fresh-1")]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refusal_retry_without_fallback_still_uses_minimal_prompt(stream):
+    service, calls = _service([[REFUSAL], ["fine"]])
+
+    assert await _run(service, stream=stream) == "fine"
+    assert calls == [("FULL PROMPT", "fresh-1"), ("MINIMAL PROMPT", "fresh-2")]
+
+
+# ---- review item 4: an empty stream on a cached chat counts as a stale chat ----
+
+async def test_stream_empty_cached_chat_is_evicted_and_falls_back():
+    _seed_cached_chat()
+    service, calls = _service([[], ["recovered"]])
+    diag: dict = {}
+
+    assert await _run(service, stream=True, diag=diag) == "recovered"
+    assert calls == [("DELTA ONLY", "cached-main"), ("FULL PROMPT", "fresh-1")]
+    assert diag["error_type"] == "ValueError"
+    assert not _cached()
+
+
+# ---- diag error_type ----
 
 def test_error_type_name_reports_class_only():
     try:
@@ -227,9 +354,9 @@ def test_error_type_name_reports_class_only():
 
 
 async def test_diag_records_error_type_without_message():
-    client = FakeClient([StaleChatError("sensitive detail")])
+    service, _ = _service([StaleChatError("sensitive detail")])
     token = "t" * 32
-    app = create_app(token=token, service=FakeService(client))
+    app = create_app(token=token, service=service)
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
     headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:

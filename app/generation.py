@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator
 
 from gemini_webapi.exceptions import ModelInvalidError
 
-from .errors import UpstreamError, error_type_name
+from .errors import UpstreamError, classify_upstream, error_type_name
 from .gemini_service import GeminiService
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
@@ -283,6 +283,23 @@ def _find_cached_chat_owner(requested_model: str, prefix_key: str) -> str | None
     return None
 
 
+# Failures rooted in the account, session, or network rather than in a stale cached chat. Resending the
+# full prompt on the same account cannot help and only burns quota; account failover handles these instead.
+_NO_SAME_ACCOUNT_RETRY = frozenset({
+    "usage_limit",
+    "rate_limited",
+    "session_expired",
+    "server_verification_required",
+    "session_missing",
+    "upstream_timeout",
+}) | FAILOVER_ELIGIBLE_CODES
+
+
+def _stale_chat_retryable(exc: BaseException) -> bool:
+    code = exc.code if isinstance(exc, UpstreamError) else classify_upstream(exc).code
+    return code not in _NO_SAME_ACCOUNT_RETRY
+
+
 def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
     if diag is not None:
         diag["error_type"] = error_type_name(exc)
@@ -397,6 +414,8 @@ async def run_generation(
 ) -> GenerationResult:
     max_attempts = max(1, len(getattr(service, "slots", [None])))
     used_alias = await _pick_account(service, requested, bundle.prefix_key, allow_balance=True)
+    # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
+    extra_used = False
     for _ in range(max_attempts):
         if diag is not None:
             diag["account"] = used_alias
@@ -423,20 +442,29 @@ async def run_generation(
                 except Exception as exc:
                     if not use_delta:
                         raise
-                    # A cached chat that fails for any reason is stale; drop it and resend the full prompt once.
+                    # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once,
+                    # unless the failure belongs to the account or session.
                     _note_error_type(diag, exc)
                     _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
+                    if extra_used or not _stale_chat_retryable(exc):
+                        raise
+                    extra_used = True
                     chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                     extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
                     wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=False)
                     if diag is not None:
                         diag["wire_chars"] = len(wire)
                         diag["cache_hit"] = False
-                    output = await client.generate_content(
-                        wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                    )
+                    try:
+                        output = await client.generate_content(
+                            wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                        )
+                    except Exception as retry_exc:
+                        _note_error_type(diag, retry_exc)
+                        raise
                 text, thoughts = check_output(service, output)
-                if _is_refusal(text) and bundle.minimal_prompt:
+                if not extra_used and _is_refusal(text) and bundle.minimal_prompt:
+                    extra_used = True
                     if diag is not None:
                         diag["refusal_retried"] = True
                         diag["cache_hit"] = False
@@ -481,6 +509,8 @@ async def stream_generation(
 ) -> AsyncIterator[tuple[GenerationResult, bool]]:
     max_attempts = max(1, len(getattr(service, "slots", [None])))
     used_alias = await _pick_account(service, requested, bundle.prefix_key, allow_balance=True)
+    # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
+    extra_used = False
     for _ in range(max_attempts):
         if diag is not None:
             diag["account"] = used_alias
@@ -497,7 +527,7 @@ async def stream_generation(
                     pending_first: GenerationResult | None = None
                     yielded_to_caller = False
                     refused_on_first = False
-                    can_retry_minimal = not attempt_minimal and bool(bundle.minimal_prompt)
+                    can_retry_minimal = not attempt_minimal and bool(bundle.minimal_prompt) and not extra_used
 
                     cached_chat = (
                         _lookup_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
@@ -514,17 +544,23 @@ async def stream_generation(
 
                     extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
                     delta_stale = False
+                    output_rejected = False
                     try:
                         stream = client.generate_content_stream(
                             wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                         )
                         async with aclosing(stream):
                             async for output in stream:
-                                text, thoughts = check_output(service, output)
+                                try:
+                                    text, thoughts = check_output(service, output)
+                                except Exception:
+                                    output_rejected = True
+                                    raise
                                 result = GenerationResult(text, resolved, thoughts=thoughts)
                                 if can_retry_minimal and not yielded_to_caller and not thoughts.strip():
                                     if _is_refusal(text):
                                         refused_on_first = True
+                                        extra_used = True
                                         if diag is not None:
                                             diag["refusal_retried"] = True
                                         break
@@ -535,12 +571,19 @@ async def stream_generation(
                                 yielded_any = True
                                 pending_first = None
                                 yield (result, False)
+                        if result is None and pending_first is None:
+                            raise ValueError("The upstream stream did not produce a reply.")
                     except Exception as exc:
-                        if not use_delta or yielded_any:
+                        # Output guard failures (leaked credentials, media) must reach the session breaker untouched.
+                        if output_rejected or not use_delta:
                             raise
-                        # Nothing reached the caller yet: drop the stale cached chat and resend the full prompt once.
+                        # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once if
+                        # nothing reached the caller yet and the failure does not belong to the account or session.
                         _note_error_type(diag, exc)
                         _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
+                        if yielded_any or extra_used or not _stale_chat_retryable(exc):
+                            raise
+                        extra_used = True
                         delta_stale = True
 
                     if delta_stale:
@@ -552,16 +595,20 @@ async def stream_generation(
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
                             diag["cache_hit"] = False
-                        stream_fb = client.generate_content_stream(
-                            wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                        )
-                        async with aclosing(stream_fb):
-                            async for output in stream_fb:
-                                text, thoughts = check_output(service, output)
-                                result = GenerationResult(text, resolved, thoughts=thoughts)
-                                yielded_to_caller = True
-                                yielded_any = True
-                                yield (result, False)
+                        try:
+                            stream_fb = client.generate_content_stream(
+                                wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                            )
+                            async with aclosing(stream_fb):
+                                async for output in stream_fb:
+                                    text, thoughts = check_output(service, output)
+                                    result = GenerationResult(text, resolved, thoughts=thoughts)
+                                    yielded_to_caller = True
+                                    yielded_any = True
+                                    yield (result, False)
+                        except Exception as retry_exc:
+                            _note_error_type(diag, retry_exc)
+                            raise
 
                     if refused_on_first:
                         continue
