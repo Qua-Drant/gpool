@@ -231,29 +231,59 @@ class AccountPool:
         self.last_notice = f"账号调度模式已切为: {state_str}"
         return self.load_balance
 
-    async def select_account_for_request(self, sticky_alias: str | None = None) -> str:
-        """Select optimal account: multi-turn sticky owner first, then LRU staggered load-balancing across healthy slots."""
+    def accounts_without_model(self, model: str) -> list[str]:
+        """Active accounts whose discovered models cannot serve the requested model."""
+        return [s.alias for s in self.slots if model and s.service.supports_model(model) is False]
+
+    async def _wake_standby_for(self, model: str) -> AccountSlot | None:
+        """Activate idle standby accounts in order until one can serve the model."""
+        for slot in self.slots:
+            if slot.service.state is not SessionState.AWAITING_OPERATOR or not slot.psid:
+                continue
+            if await self.ensure_active(slot.alias) == "active" and slot.service.supports_model(model) is not False:
+                return slot
+        return None
+
+    async def select_account_for_request(self, sticky_alias: str | None = None, model: str = "") -> str:
+        """Select optimal account: multi-turn sticky owner first, then LRU staggered load-balancing across healthy slots.
+
+        Accounts whose discovered models cannot serve the requested model are skipped. Only when no account
+        can serve it does the request go to an account anyway, which then reports the model as unavailable.
+        """
+
+        def serves(slot: AccountSlot) -> bool:
+            return not model or slot.service.supports_model(model) is not False
+
+        def healthy(slot: AccountSlot) -> bool:
+            return slot.service.state is SessionState.ACTIVE and slot.service.cooldown_remaining_s() == 0
+
         if sticky_alias:
             sticky = self.get_slot(sticky_alias)
-            if (
-                sticky is not None
-                and sticky.service.state is SessionState.ACTIVE
-                and sticky.service.cooldown_remaining_s() == 0
-            ):
+            if sticky is not None and healthy(sticky) and serves(sticky):
                 return sticky.alias
 
         if not self.load_balance or len(self.slots) <= 1:
             cur = self.active_slot
-            if cur is not None and cur.service.state is SessionState.ACTIVE and cur.service.cooldown_remaining_s() == 0:
+            if cur is not None and healthy(cur) and serves(cur):
                 return cur.alias
+            if model and len(self.slots) > 1:
+                other = next((s for s in self.slots if healthy(s) and serves(s)), None)
+                if other is None:
+                    other = await self._wake_standby_for(model)
+                if other is not None:
+                    return other.alias
             return self.active_alias
 
         now = time.monotonic()
-        healthy_active = [
-            s
-            for s in self.slots
-            if s.service.state is SessionState.ACTIVE and s.service.cooldown_remaining_s() == 0
-        ]
+        all_healthy = [s for s in self.slots if healthy(s)]
+        healthy_active = [s for s in all_healthy if serves(s)]
+        if not healthy_active and model:
+            woken = await self._wake_standby_for(model)
+            if woken is not None:
+                healthy_active = [woken]
+            else:
+                # No account can serve the model: let one report it as unavailable.
+                healthy_active = all_healthy
         # If every active slot is busy or was used within Google's ~10s anti-burst window, lazily wake one IDLE standby.
         needs_stagger = (not healthy_active) or all(
             s.service.active_generations > 0 or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
@@ -266,7 +296,7 @@ class AccountPool:
             )
             if idle_cand is not None:
                 st = await self.ensure_active(idle_cand.alias)
-                if st == "active":
+                if st == "active" and serves(idle_cand):
                     healthy_active.append(idle_cand)
                     self.append_log(
                         method="SYS",
@@ -304,7 +334,7 @@ class AccountPool:
             self.last_notice = f"{svc.alias} 额度已同步 (5h: {p5} · 周: {pw})"
         return res
 
-    async def try_failover(self, failed_alias: str, error_code: str) -> str | None:
+    async def try_failover(self, failed_alias: str, error_code: str, model: str = "") -> str | None:
         """Mark failed slot cooling/expired and lazily activate the next healthy account if Auto-Failover is ON."""
         failed = self.get_slot(failed_alias)
         if failed is not None:
@@ -341,6 +371,8 @@ class AccountPool:
                 if cand.service.cooldown_remaining_s() > 0:
                     continue
                 status = await self.ensure_active(cand.alias)
+                if status == "active" and model and cand.service.supports_model(model) is False:
+                    continue
                 if status == "active":
                     self.active_alias = cand.alias
                     self.failover_count += 1
@@ -542,6 +574,10 @@ class AccountPool:
                 "is_active": slot.alias == self.active_alias,
                 "status": badge,
                 "tier": svc.tier_label or "",
+                "tier_source": svc.tier_source,
+                "tier_id": svc.tier_id,
+                "tier_capacity": svc.tier_capacity,
+                "models": svc.model_names(),
                 "quota": svc.quota_summary(),
                 "rpm": svc.rpm(),
                 "avg_latency_s": svc.avg_latency_s(),

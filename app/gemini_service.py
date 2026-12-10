@@ -16,6 +16,7 @@ from gemini_webapi.utils import extract_cookie_value
 from gemini_webapi.utils.local_transport import get_extra_cookies, set_extra_cookies
 
 from .errors import BLOCKED, FAILED, MISSING, UpstreamError, circuit_open, classify_upstream, detached
+from .model_selection import supports_model
 
 
 class SessionState(Enum):
@@ -55,6 +56,10 @@ class GeminiService:
         self.cooldown_until = 0.0
         self.cooldown_reason = ""
         self.tier_label = ""
+        # Raw plan signals behind tier_label: Google's usage plan id and the model capacity flag.
+        self.tier_id: int | None = None
+        self.tier_capacity: int | None = None
+        self.tier_source = ""
         self.usage_info: dict[str, Any] = {}
         self.quotas: dict[str, Any] = {}
         self.quota_updated_str = ""
@@ -129,16 +134,48 @@ class GeminiService:
         if client is not None:
             await client.close()
 
-    def _infer_tier_from_models(self, client: GeminiClient) -> str:
-        models = client.list_models() or []
-        if not models:
+    @staticmethod
+    def _tier_from_capacity(capacity: int | None) -> str:
+        if capacity is None:
             return ""
-        cap = getattr(models[0], "capacity", 1)
-        if cap == 4:
+        if capacity == 4:
             return "PLUS"
-        if cap in (2, 3):
+        if capacity in (2, 3):
             return "PRO"
         return "FREE"
+
+    def _detect_tier(self) -> None:
+        """Derive the plan label from the latest signals every time, so a label they no longer support never lingers.
+
+        Google's usage plan id wins when it maps to a known plan; otherwise the model capacity flag decides.
+        """
+        models = (self.client.list_models() or []) if self.client is not None else []
+        capacity = getattr(models[0], "capacity", None) if models else None
+        self.tier_capacity = capacity if type(capacity) is int else None
+        usage_tier = self.usage_info.get("tier") if isinstance(self.usage_info.get("tier"), dict) else {}
+        tier_id = usage_tier.get("id")
+        self.tier_id = tier_id if type(tier_id) is int else None
+        usage_label = usage_tier.get("label")
+        model_label = self._tier_from_capacity(self.tier_capacity)
+        if usage_label:
+            self.tier_label, self.tier_source = str(usage_label), "usage"
+        elif model_label:
+            self.tier_label, self.tier_source = model_label, "models"
+        else:
+            self.tier_label, self.tier_source = "", ""
+
+    def supports_model(self, requested: str) -> bool | None:
+        """Whether this account can serve the model; None while it is not active and its models are unknown."""
+        client = self.client
+        if self.state is not SessionState.ACTIVE or client is None or not requested:
+            return None
+        return supports_model(client, requested)
+
+    def model_names(self) -> list[str]:
+        client = self.client
+        if self.state is not SessionState.ACTIVE or client is None:
+            return []
+        return [m.model_name for m in (client.list_models() or [])]
 
     async def authorize(
         self,
@@ -156,6 +193,9 @@ class GeminiService:
             self.closed_to_reconnects = False
             self.cooldown_until = 0.0
             self.cooldown_reason = ""
+            # A new session may belong to a different plan: never carry the previous plan signals over.
+            self.usage_info = {}
+            self._detect_tier()
             if extra_cookies is not None:
                 self._extra_cookies = {
                     k: v for k, v in extra_cookies.items() if k and v and k not in (COOKIE_1PSID, COOKIE_1PSIDTS)
@@ -183,7 +223,7 @@ class GeminiService:
                 await candidate.close()
                 raise
             self.client = candidate
-            self.tier_label = self._infer_tier_from_models(candidate)
+            self._detect_tier()
             self.rotate_at = time.monotonic() + 600
             self.next_keepalive_at = time.monotonic() + 540
             self.state = SessionState.ACTIVE
@@ -209,9 +249,7 @@ class GeminiService:
                     await asyncio.wait_for(client._fetch_usage_info(), timeout=12.0)
                     if client.usage_info:
                         self.usage_info = dict(client.usage_info)
-                        tier = (self.usage_info.get("tier") or {}).get("label")
-                        if tier:
-                            self.tier_label = str(tier)
+                    self._detect_tier()
                 if not self.usage_info or (
                     self.usage_info.get("current_5h") is None and self.usage_info.get("weekly") is None
                 ):

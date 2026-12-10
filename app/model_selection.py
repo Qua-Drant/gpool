@@ -54,6 +54,15 @@ def _pick_default_model(client: GeminiClient) -> AvailableModel | None:
     return next((m for m in models if m.is_available), models[0] if models else None)
 
 
+def supports_model(client: GeminiClient, requested: str) -> bool:
+    """True when this account's discovered models resolve the requested name to a selectable model."""
+    try:
+        resolved = resolve(client, requested)
+    except ModelNotAvailable:
+        return False
+    return bool(resolved.model.is_available)
+
+
 def resolve(
     client: GeminiClient,
     requested: str,

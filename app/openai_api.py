@@ -358,6 +358,7 @@ async def chat_completions(request: Request):
         _DIAG_LOG.append({
             "time": time.strftime("%H:%M:%S"),
             "account": active_alias,
+            "model_skipped": [],
             "model": body["model"],
             "stream": bool(body.get("stream", False)),
             "msgs": len(body["messages"]),
@@ -409,6 +410,7 @@ async def chat_completions(request: Request):
     diag = {
         "time": time.strftime("%H:%M:%S"),
         "account": active_alias,
+        "model_skipped": [],
         "failover_from": "",
         "model": body["model"],
         "stream": bool(body.get("stream", False)),
