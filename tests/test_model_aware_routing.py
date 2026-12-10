@@ -199,6 +199,15 @@ def test_usage_plan_id_wins_when_known():
     assert (service.tier_label, service.tier_source, service.tier_id) == ("PLUS", "usage", 4)
 
 
+def test_plus_capability_flag_overrides_the_shared_pro_usage_id():
+    # Observed live: a Plus account reports usage plan id 2 (PRO) but carries the Plus-only capability flag.
+    service = _service_with("PLUS", {"id": 2, "label": "PRO"})
+
+    assert (service.tier_label, service.tier_source, service.tier_id, service.tier_capacity) == ("PLUS", "models", 2, 4)
+    assert _service_with("PRO", {"id": 2, "label": "PRO"}).tier_label == "PRO"
+    assert _service_with("PLUS", {"id": 3, "label": "ULTRA"}).tier_label == "ULTRA"
+
+
 def test_old_label_does_not_survive_newer_signals():
     service = _service_with("PLUS")
     service.tier_label = "PRO"  # a label left over from earlier signals

@@ -147,7 +147,9 @@ class GeminiService:
     def _detect_tier(self) -> None:
         """Derive the plan label from the latest signals every time, so a label they no longer support never lingers.
 
-        Google's usage plan id wins when it maps to a known plan; otherwise the model capacity flag decides.
+        Google's usage plan id wins when it maps to a known plan, except that it reports the same id for PRO and
+        PLUS accounts: the Plus-only capability flag (capacity 4) then decides. Without a usage plan id the
+        capacity flag decides alone.
         """
         models = (self.client.list_models() or []) if self.client is not None else []
         capacity = getattr(models[0], "capacity", None) if models else None
@@ -157,7 +159,7 @@ class GeminiService:
         self.tier_id = tier_id if type(tier_id) is int else None
         usage_label = usage_tier.get("label")
         model_label = self._tier_from_capacity(self.tier_capacity)
-        if usage_label:
+        if usage_label and not (usage_label == "PRO" and model_label == "PLUS"):
             self.tier_label, self.tier_source = str(usage_label), "usage"
         elif model_label:
             self.tier_label, self.tier_source = model_label, "models"
