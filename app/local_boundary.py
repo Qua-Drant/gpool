@@ -4,6 +4,7 @@ import json
 import math
 import re
 from fastapi import HTTPException, Request
+import orjson
 
 MAX_BODY = 16 * 1024 * 1024
 MAX_TOOLS = 128
@@ -11,6 +12,7 @@ NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 CALL_ID = re.compile(r"^[\x21-\x7E]{1,128}$")
 CONTENT_TYPE = re.compile(r"^application/json(?:\s*;.*)?$", re.I)
 READ_FIELDS = {"path", "filePath", "offset", "limit"}
+_BAD_TEXT_CHARS_RE = re.compile(r"[\x00\ud800-\udfff]")
 
 
 def fail(status: int, code: str, message: str):
@@ -21,13 +23,16 @@ def reject(detail: str = "Invalid OpenAI chat completion request."):
     fail(400, "invalid_request", detail)
 
 
-def clean_text(value) -> str | None:
+def clean_text(value, *, _no_surrogates: bool = False) -> str | None:
     if not isinstance(value, str):
         return None
-    return "".join(
-        ch for ch in value
-        if ch != "\x00" and not (0xD800 <= ord(ch) <= 0xDFFF)
-    )
+    if not value:
+        return ""
+    if _no_surrogates or value.isascii():
+        return value.replace("\x00", "") if "\x00" in value else value
+    if not _BAD_TEXT_CHARS_RE.search(value):
+        return value
+    return _BAD_TEXT_CHARS_RE.sub("", value)
 
 
 def read_args(arguments, read_target) -> bool:
@@ -43,25 +48,29 @@ def reject_constant(_):
     raise ValueError("Non-finite JSON number.")
 
 
-def decode_json(text: str):
-    return json.loads(text, parse_constant=reject_constant)
+def decode_json(text: str | bytes | bytearray | memoryview):
+    try:
+        return orjson.loads(text)
+    except orjson.JSONDecodeError:
+        s = bytes(text).decode("utf-8") if isinstance(text, (bytes, bytearray, memoryview)) else text
+        return json.loads(s, parse_constant=reject_constant)
 
 
-def normalize_content(content) -> str:
+def normalize_content(content, *, _no_surrogates: bool = False) -> str:
     if content is None:
         return ""
-    cleaned = clean_text(content)
+    cleaned = clean_text(content, _no_surrogates=_no_surrogates)
     if cleaned is not None:
         return cleaned
     if isinstance(content, list):
         parts: list[str] = []
         for part in content:
             if isinstance(part, str):
-                parts.append(clean_text(part) or "")
+                parts.append(clean_text(part, _no_surrogates=_no_surrogates) or "")
             elif isinstance(part, dict):
                 ptype = part.get("type", "text")
                 if ptype in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
-                    parts.append(clean_text(part["text"]) or "")
+                    parts.append(clean_text(part["text"], _no_surrogates=_no_surrogates) or "")
                 else:
                     reject("Only text content blocks are supported.")
             else:
@@ -97,12 +106,13 @@ def validate_call_item(call, read_target: str | None) -> str:
     args_raw = fn.get("arguments", "{}")
     if not isinstance(name, str) or not NAME.fullmatch(name) or not isinstance(args_raw, str):
         reject("Malformed tool_call function name or arguments.")
-    try:
-        parsed_args = decode_json(args_raw) if args_raw.strip() else {}
-    except (ValueError, RecursionError):
-        parsed_args = {}
-    if read_target is not None and (name != "read" or not read_args(parsed_args, read_target)):
-        reject("Scoped mode rejected tool_call arguments.")
+    if read_target is not None:
+        try:
+            parsed_args = decode_json(args_raw) if args_raw.strip() else {}
+        except (ValueError, RecursionError):
+            parsed_args = {}
+        if name != "read" or not read_args(parsed_args, read_target):
+            reject("Scoped mode rejected tool_call arguments.")
     return call_id
 
 
@@ -115,10 +125,15 @@ async def validated_body(request: Request) -> dict:
         if len(raw) + len(chunk) > MAX_BODY:
             fail(413, "body_too_large", "The request body exceeds the local limit.")
         raw.extend(chunk)
+    used_orjson = False
     try:
-        body = decode_json(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        reject("Malformed UTF-8 JSON body.")
+        body = orjson.loads(raw)
+        used_orjson = True
+    except orjson.JSONDecodeError:
+        try:
+            body = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+        except (ValueError, RecursionError):
+            reject("Malformed UTF-8 JSON body.")
     if not isinstance(body, dict):
         reject("JSON body must be an object.")
 
@@ -170,7 +185,7 @@ async def validated_body(request: Request) -> dict:
         if content is None and role == "assistant" and calls:
             message["content"] = None
         else:
-            message["content"] = normalize_content(content)
+            message["content"] = normalize_content(content, _no_surrogates=used_orjson)
         if role == "tool":
             call_id = message.get("tool_call_id")
             if not isinstance(call_id, str) or not call_id:

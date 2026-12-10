@@ -38,19 +38,26 @@ _VERIFICATION = re.compile(
 _HTML_START = re.compile(r"^\s*<(?:!doctype\s+html|html|head|body|form)\b", re.I)
 
 _EXTRA_COOKIES: dict[str, str] = {}
+_EXTRA_COOKIES_VERSION = 0
 _GEMINI_HOST_COOKIES = frozenset({"OSID", "__Secure-OSID", "OTZ", "COMPASS"})
 
 
 def set_extra_cookies(cookies: dict[str, str] | None) -> None:
+    global _EXTRA_COOKIES_VERSION
     _EXTRA_COOKIES.clear()
     if cookies:
         for k, v in cookies.items():
             if k and v and k not in (COOKIE_1PSID, COOKIE_1PSIDTS):
                 _EXTRA_COOKIES[k] = v
+    _EXTRA_COOKIES_VERSION += 1
 
 
 def get_extra_cookies() -> dict[str, str]:
     return dict(_EXTRA_COOKIES)
+
+
+def get_extra_cookies_version() -> int:
+    return _EXTRA_COOKIES_VERSION
 
 
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
@@ -89,8 +96,12 @@ def check_response(response: Response, *, init: bool = False, stream: bool = Fal
 
 
 def check_stream_fragment(fragment: str) -> None:
+    if not fragment or fragment[0] not in "\ufeff \t\r\n<":
+        return
     prefix = fragment.lstrip("\ufeff \t\r\n")
-    if _HTML_START.match(prefix) or (prefix.startswith("<") and _VERIFICATION.search(prefix)):
+    if not prefix or prefix[0] != "<":
+        return
+    if _HTML_START.match(prefix) or _VERIFICATION.search(prefix):
         raise ServerVerificationRequired("Google returned an interactive verification page.")
 
 

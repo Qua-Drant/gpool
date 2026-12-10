@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from functools import lru_cache
 import inspect
 import json
+import os
 import re
 import time
 from typing import Any, AsyncIterator
 
 from gemini_webapi.exceptions import ModelInvalidError
+import orjson
 
+from . import prompt_filter
 from .errors import UpstreamError, classify_upstream, error_numbers, error_type_name
 from .gemini_service import GeminiService
 from .local_boundary import read_args
@@ -39,6 +43,7 @@ _WEB_WIDGET_TAIL = re.compile(
     r"\s*(?:<(?:ElicitationsGroup|FollowUp|Expansion)\b[\s\S]*$|<(?:Elicitat|FollowU|Expans)[A-Za-z]*$)",
     re.I,
 )
+_WEB_WIDGET_PRECHECK_RE = re.compile(r"<(?:expans|elicitat|followu)", re.I)
 
 _REFUSAL_PREFIXES = (
     "i'm having a hard time fulfilling your request",
@@ -87,6 +92,8 @@ _CLEAN_TOOL_SUMMARIES = {
 
 _CHAT_CACHE: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
 _CHAT_CACHE_MAX = 24
+_TOOL_CATALOG_CACHE: OrderedDict[Any, str] = OrderedDict()
+_TOOL_CATALOG_CACHE_MAX = 64
 
 
 def _is_refusal(text: str) -> bool:
@@ -135,7 +142,7 @@ def compact_tool_spec(spec: ToolSpec) -> ToolSpec:
 
 
 def strip_web_widgets(text: str) -> str:
-    if not text or "<" not in text:
+    if not text or "<" not in text or not _WEB_WIDGET_PRECHECK_RE.search(text):
         return text
     cleaned = _EXPANSION_WITH_TERM_CLOSED.sub(lambda m: m.group(1) or m.group(2) or "", text)
     cleaned = _EXPANSION_WITH_TERM_SELF.sub(lambda m: m.group(1) or m.group(2) or "", cleaned)
@@ -143,6 +150,148 @@ def strip_web_widgets(text: str) -> str:
     cleaned = _EXPANSION_GENERIC_SELF.sub("", cleaned)
     cleaned = _WEB_WIDGET_CLOSED.sub("", cleaned)
     return _WEB_WIDGET_TAIL.sub("", cleaned)
+
+
+def _find_trailing_unsafe_cut(text: str, start: int) -> int:
+    """Backward scan for trailing `\\s*(?:<[A-Za-z]*)?$` starting no earlier than `start` (zero regex/slice)."""
+    pos = len(text)
+    i = pos
+    while i > start and text[i - 1].isascii() and text[i - 1].isalpha():
+        i -= 1
+    if i > start and text[i - 1] == "<":
+        pos = i - 1
+    while pos > start and text[pos - 1].isspace():
+        pos -= 1
+    return pos
+
+
+class _IncrementalWidgetStripper:
+    """Lossless incremental `strip_web_widgets` for cumulative streaming text."""
+
+    __slots__ = ("_prev_raw", "_safe_len", "_safe_cleaned", "_modified")
+
+    def __init__(self) -> None:
+        self._prev_raw = ""
+        self._safe_len = 0
+        self._safe_cleaned = ""
+        self._modified = False
+
+    def reset(self) -> None:
+        self._prev_raw = ""
+        self._safe_len = 0
+        self._safe_cleaned = ""
+        self._modified = False
+
+    def feed(self, raw: str) -> str:
+        if not raw:
+            self.reset()
+            return ""
+
+        prev_raw = self._prev_raw
+        safe_len = self._safe_len
+        n = len(raw)
+
+        prefix_ok = False
+        if prev_raw:
+            if n >= len(prev_raw) and raw.startswith(prev_raw):
+                prefix_ok = True
+            elif safe_len > 0 and n >= safe_len and raw.startswith(prev_raw[:safe_len]):
+                prefix_ok = True
+
+        if not prefix_ok:
+            safe_len = 0
+            self._safe_len = 0
+            self._safe_cleaned = ""
+            self._modified = False
+
+        if safe_len == n:
+            return raw if not self._modified else self._safe_cleaned
+
+        has_widget = raw.find("<", safe_len) != -1 and _WEB_WIDGET_PRECHECK_RE.search(raw, safe_len) is not None
+        if not has_widget:
+            cut = _find_trailing_unsafe_cut(raw, safe_len)
+            self._prev_raw = raw
+            if not self._modified:
+                self._safe_len = cut
+                return raw
+            base_cleaned = self._safe_cleaned
+            if cut > safe_len:
+                self._safe_cleaned = base_cleaned + raw[safe_len:cut]
+                self._safe_len = cut
+            return base_cleaned + raw[safe_len:]
+
+        delta = raw[safe_len:]
+        base_cleaned = self._safe_cleaned if self._modified else raw[:safe_len]
+        cleaned_delta = strip_web_widgets(delta)
+        self._prev_raw = raw
+        if not _WEB_WIDGET_TAIL.search(delta):
+            cut = _find_trailing_unsafe_cut(raw, safe_len)
+            if cut > safe_len:
+                rel_cut = cut - safe_len
+                sub = delta[:rel_cut]
+                if not _WEB_WIDGET_TAIL.search(sub):
+                    self._safe_cleaned = base_cleaned + strip_web_widgets(sub)
+                    self._safe_len = cut
+                    self._modified = True
+                    return base_cleaned + cleaned_delta
+        self._safe_cleaned = base_cleaned
+        self._modified = True
+        return base_cleaned + cleaned_delta
+
+
+class _IncrementalOutputGuard:
+    """Lossless sliding-window credential guard with automatic full-scan fallback on rollback or secret rotation."""
+
+    __slots__ = ("_prev_text", "_last_secrets", "_max_secret_len")
+
+    def __init__(self) -> None:
+        self._prev_text = ""
+        self._last_secrets: tuple[str, ...] = ()
+        self._max_secret_len = 0
+
+    def reset(self) -> None:
+        self._prev_text = ""
+        self._last_secrets = ()
+        self._max_secret_len = 0
+
+    def check(self, service: Any, text: str) -> None:
+        if not text:
+            self._prev_text = ""
+            return
+        if not hasattr(service, "get_guard_secrets"):
+            service.guard_output(text)
+            self._prev_text = text
+            return
+
+        secrets = service.get_guard_secrets()
+        if not secrets:
+            self._prev_text = text
+            self._last_secrets = ()
+            self._max_secret_len = 0
+            return
+
+        if secrets == self._last_secrets:
+            max_len = self._max_secret_len
+            prev = self._prev_text
+            if prev and len(text) >= len(prev) and text.startswith(prev):
+                if len(text) == len(prev):
+                    return
+                start = max(0, len(prev) - max_len)
+            else:
+                # Shortening or prefix rollback/edit: fall back to full scan for zero misses.
+                start = 0
+        else:
+            # First frame or rotated/updated credentials: full scan against the new secret set.
+            max_len = max(len(v) for v in secrets)
+            start = 0
+
+        for value in secrets:
+            if text.find(value, start) != -1:
+                raise ValueError("Credential-shaped data in upstream output.")
+
+        self._prev_text = text
+        self._last_secrets = secrets
+        self._max_secret_len = max_len
 
 
 @dataclass
@@ -226,7 +375,7 @@ def _format_tool_signature(spec: ToolSpec) -> str:
     return f"{spec.name}({', '.join(args)})"
 
 
-def _build_neutral_tool_catalog(specs: list[ToolSpec], choice: ToolChoice) -> str:
+def _build_neutral_tool_catalog_impl(specs: list[ToolSpec], choice: ToolChoice) -> str:
     visible = [t for t in specs if not choice.allowed or t.name in choice.allowed] or specs
     lines = ["[Workspace Tools (! = required, ? = optional)]"]
     for t in visible:
@@ -244,6 +393,31 @@ def _build_neutral_tool_catalog(specs: list[ToolSpec], choice: ToolChoice) -> st
             'Escape literal triple backticks in JSON strings as `\\u0060\\u0060\\u0060`.'
         )
     return "\n".join(lines)
+
+
+def _build_neutral_tool_catalog(specs: list[ToolSpec], choice: ToolChoice) -> str:
+    if prompt_filter.is_enabled():
+        return _build_neutral_tool_catalog_impl(specs, choice)
+    try:
+        key = (
+            choice.mode,
+            tuple(choice.allowed),
+            tuple(
+                (t.name, t.description, orjson.dumps(t.parameters) if t.parameters else b"")
+                for t in specs
+            ),
+        )
+    except TypeError:
+        return _build_neutral_tool_catalog_impl(specs, choice)
+    cached = _TOOL_CATALOG_CACHE.get(key)
+    if cached is not None:
+        _TOOL_CATALOG_CACHE.move_to_end(key)
+        return cached
+    rendered = _build_neutral_tool_catalog_impl(specs, choice)
+    _TOOL_CATALOG_CACHE[key] = rendered
+    if len(_TOOL_CATALOG_CACHE) > _TOOL_CATALOG_CACHE_MAX:
+        _TOOL_CATALOG_CACHE.popitem(last=False)
+    return rendered
 
 
 def prompt_with_tools(bundle: PromptBundle, tools: ToolContext, *, minimal: bool = False, delta_only: bool = False) -> str:
@@ -376,14 +550,50 @@ def _store_cached_chat(
         _CHAT_CACHE.popitem(last=False)
 
 
-def _supports_chat_kwarg(fn) -> bool:
+@lru_cache(maxsize=128)
+def _func_supports_kwarg(func: Any, name: str) -> bool:
     try:
-        sig = inspect.signature(fn)
-        return "chat" in sig.parameters or any(
+        sig = inspect.signature(func)
+        return name in sig.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
     except (TypeError, ValueError):
         return False
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    target = getattr(fn, "__func__", fn)
+    try:
+        return _func_supports_kwarg(target, name)
+    except TypeError:
+        try:
+            sig = inspect.signature(fn)
+            return name in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            return False
+
+
+def _supports_chat_kwarg(fn: Any) -> bool:
+    return _supports_kwarg(fn, "chat")
+
+
+def _expect_context_token(service: Any) -> bool:
+    if getattr(service, "fixture_port", None) is not None:
+        return True
+    return os.environ.get("GPOOL_EXPECT_CONTEXT_TOKEN", "").strip() == "1"
+
+
+def _client_gen_kwargs(fn: Any, service: Any, chat_obj: Any) -> dict[str, Any]:
+    extra_kw: dict[str, Any] = {}
+    if chat_obj is not None:
+        extra_kw["chat"] = chat_obj
+    if _supports_kwarg(fn, "compute_deltas"):
+        extra_kw["compute_deltas"] = False
+    if _supports_kwarg(fn, "expect_context_token") and not _expect_context_token(service):
+        extra_kw["expect_context_token"] = False
+    return extra_kw
 
 
 def finalize_tools(result: GenerationResult, tools: ToolContext) -> GenerationResult:
@@ -418,6 +628,23 @@ def check_output(service: GeminiService, output) -> tuple[str, str]:
     return text, thoughts
 
 
+def check_output_incremental(
+    service: Any,
+    output: Any,
+    widget_stripper: _IncrementalWidgetStripper,
+    text_guard: _IncrementalOutputGuard,
+    thought_guard: _IncrementalOutputGuard,
+) -> tuple[str, str]:
+    if output.images or output.videos or output.media:
+        raise ValueError("Media output is disabled.")
+    text = widget_stripper.feed(output.text or "")
+    thoughts = output.thoughts or ""
+    text_guard.check(service, text)
+    if thoughts:
+        thought_guard.check(service, thoughts)
+    return text, thoughts
+
+
 def _service_op(service: Any, *, generate: bool, published=None, alias: str | None = None):
     if hasattr(service, "slots"):
         return service.operation(generate=generate, published=published, alias=alias)
@@ -443,7 +670,8 @@ async def run_generation(
     req_id: str = "",
 ) -> GenerationResult:
     max_attempts = max(1, len(getattr(service, "slots", [None])))
-    used_alias = await _pick_account(service, requested, bundle.prefix_key, allow_balance=True)
+    prefix_key = bundle.prefix_key if _CHAT_CACHE else ""
+    used_alias = await _pick_account(service, requested, prefix_key, allow_balance=True)
     if diag is not None and hasattr(service, "accounts_without_model"):
         diag["model_skipped"] = service.accounts_without_model(requested)
     # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
@@ -457,7 +685,7 @@ async def run_generation(
             async with _service_op(service, generate=True, alias=used_alias) as (client, _):
                 resolved = model_for(client, requested, reasoning_effort)
                 can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content)
-                cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, bundle.prefix_key) if can_chat else None
+                cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, prefix_key) if (can_chat and prefix_key) else None
                 use_delta = cached_chat is not None and bool(bundle.delta_prompt)
                 chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
 
@@ -466,7 +694,7 @@ async def run_generation(
                     diag["wire_chars"] = len(wire)
                     diag["cache_hit"] = use_delta
 
-                extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
+                extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
                 started = time.monotonic()
                 try:
                     output = await client.generate_content(
@@ -478,12 +706,12 @@ async def run_generation(
                     # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once,
                     # unless the failure belongs to the account or session.
                     _note_delta_failure(diag, exc, wire, started)
-                    _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
+                    _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                     if extra_used or not _stale_chat_retryable(exc):
                         raise
                     extra_used = True
                     chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                    extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
+                    extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
                     wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=False)
                     if diag is not None:
                         diag["wire_chars"] = len(wire)
@@ -501,8 +729,9 @@ async def run_generation(
                     if diag is not None:
                         diag["refusal_retried"] = True
                         diag["cache_hit"] = False
+                        diag["minimal_chars"] = len(bundle.minimal_prompt)
                     chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                    extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
+                    extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
                     wire_min = prompt_with_tools(bundle, tools, minimal=True)
                     if diag is not None:
                         diag["wire_chars"] = len(wire_min)
@@ -542,7 +771,8 @@ async def stream_generation(
     req_id: str = "",
 ) -> AsyncIterator[tuple[GenerationResult, bool]]:
     max_attempts = max(1, len(getattr(service, "slots", [None])))
-    used_alias = await _pick_account(service, requested, bundle.prefix_key, allow_balance=True)
+    prefix_key = bundle.prefix_key if _CHAT_CACHE else ""
+    used_alias = await _pick_account(service, requested, prefix_key, allow_balance=True)
     if diag is not None and hasattr(service, "accounts_without_model"):
         diag["model_skipped"] = service.accounts_without_model(requested)
     # One extra upstream request per client request at most: a stale-chat fallback or a refusal retry.
@@ -563,11 +793,11 @@ async def stream_generation(
                     pending_first: GenerationResult | None = None
                     yielded_to_caller = False
                     refused_on_first = False
-                    can_retry_minimal = not attempt_minimal and bool(bundle.minimal_prompt) and not extra_used
+                    can_retry_minimal = not attempt_minimal and bundle.can_build_minimal and not extra_used
 
                     cached_chat = (
-                        _lookup_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
-                        if (can_chat and not attempt_minimal)
+                        _lookup_cached_chat(used_alias, resolved.served_name, prefix_key)
+                        if (can_chat and not attempt_minimal and prefix_key)
                         else None
                     )
                     use_delta = cached_chat is not None and bool(bundle.delta_prompt)
@@ -578,10 +808,13 @@ async def stream_generation(
                         diag["wire_chars"] = len(wire)
                         diag["cache_hit"] = use_delta
 
-                    extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
+                    extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
                     delta_stale = False
                     output_rejected = False
                     started = time.monotonic()
+                    widget_stripper = _IncrementalWidgetStripper()
+                    text_guard = _IncrementalOutputGuard()
+                    thought_guard = _IncrementalOutputGuard()
                     try:
                         stream = client.generate_content_stream(
                             wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
@@ -589,17 +822,20 @@ async def stream_generation(
                         async with aclosing(stream):
                             async for output in stream:
                                 try:
-                                    text, thoughts = check_output(service, output)
+                                    text, thoughts = check_output_incremental(
+                                        service, output, widget_stripper, text_guard, thought_guard
+                                    )
                                 except Exception:
                                     output_rejected = True
                                     raise
                                 result = GenerationResult(text, resolved, thoughts=thoughts)
                                 if can_retry_minimal and not yielded_to_caller and not thoughts.strip():
-                                    if _is_refusal(text):
+                                    if _is_refusal(text) and bundle.minimal_prompt:
                                         refused_on_first = True
                                         extra_used = True
                                         if diag is not None:
                                             diag["refusal_retried"] = True
+                                            diag["minimal_chars"] = len(bundle.minimal_prompt)
                                         break
                                     if _might_be_refusal_prefix(text):
                                         pending_first = result
@@ -617,7 +853,7 @@ async def stream_generation(
                         # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once if
                         # nothing reached the caller yet and the failure does not belong to the account or session.
                         _note_delta_failure(diag, exc, wire, started)
-                        _evict_cached_chat(used_alias, resolved.served_name, bundle.prefix_key)
+                        _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                         if yielded_any or extra_used or not _stale_chat_retryable(exc):
                             raise
                         extra_used = True
@@ -627,18 +863,23 @@ async def stream_generation(
                         result = None
                         pending_first = None
                         chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                        extra_kw = {"chat": chat_obj} if chat_obj is not None else {}
+                        extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
                         wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=False)
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
                             diag["cache_hit"] = False
+                        widget_stripper.reset()
+                        text_guard.reset()
+                        thought_guard.reset()
                         try:
                             stream_fb = client.generate_content_stream(
                                 wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                             )
                             async with aclosing(stream_fb):
                                 async for output in stream_fb:
-                                    text, thoughts = check_output(service, output)
+                                    text, thoughts = check_output_incremental(
+                                        service, output, widget_stripper, text_guard, thought_guard
+                                    )
                                     result = GenerationResult(text, resolved, thoughts=thoughts)
                                     yielded_to_caller = True
                                     yielded_any = True

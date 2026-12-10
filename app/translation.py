@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from . import prompt_filter
 
@@ -30,6 +30,8 @@ _REMINDER_BLOCK_RE = re.compile(
     r"<(?:system-reminder|system-update)\b[^>]*>([\s\S]*?)</(?:system-reminder|system-update)>",
     re.I,
 )
+_REMINDER_TAG_HINT_RE = re.compile(r"<(?:system-reminder|system-update)\b", re.I)
+_MAX_CACHE_TEXT_LEN = 524288
 
 _BUILT_IN_PREAMBLE_RE = re.compile(
     r"(?i)(?:\byou are an ai agent running in opencode\b"
@@ -55,13 +57,108 @@ _NEUTRAL_ROLE_LINE = (
 )
 
 
-@dataclass
 class PromptBundle:
-    prompt: str
-    minimal_prompt: str = ""
-    delta_prompt: str = ""
-    prefix_key: str = ""
-    full_key: str = ""
+    """Translated prompt views with lazy cached evaluation for low-frequency fields."""
+
+    __slots__ = (
+        "prompt",
+        "_minimal_prompt",
+        "_minimal_builder",
+        "_delta_prompt",
+        "_prefix_key",
+        "_delta_builder",
+        "_full_key",
+        "_full_key_builder",
+    )
+
+    def __init__(
+        self,
+        prompt: str,
+        minimal_prompt: str = "",
+        delta_prompt: str = "",
+        prefix_key: str = "",
+        full_key: str = "",
+        *,
+        _minimal_builder: Callable[[], str] | None = None,
+        _delta_builder: Callable[[], tuple[str, str]] | None = None,
+        _full_key_builder: Callable[[], str] | None = None,
+    ) -> None:
+        self.prompt = prompt
+        self._minimal_prompt: str | None = None if _minimal_builder is not None else minimal_prompt
+        self._minimal_builder = _minimal_builder
+        self._delta_prompt: str | None = None if _delta_builder is not None else delta_prompt
+        self._prefix_key: str | None = None if _delta_builder is not None else prefix_key
+        self._delta_builder = _delta_builder
+        self._full_key: str | None = None if _full_key_builder is not None else full_key
+        self._full_key_builder = _full_key_builder
+
+    @property
+    def can_build_minimal(self) -> bool:
+        return self._minimal_builder is not None or bool(self._minimal_prompt)
+
+    @property
+    def minimal_prompt(self) -> str:
+        if self._minimal_prompt is None:
+            builder = self._minimal_builder
+            self._minimal_builder = None
+            self._minimal_prompt = builder() if builder is not None else ""
+        return self._minimal_prompt
+
+    @minimal_prompt.setter
+    def minimal_prompt(self, value: str) -> None:
+        self._minimal_builder = None
+        self._minimal_prompt = value
+
+    def _ensure_delta(self) -> None:
+        if self._delta_prompt is None or self._prefix_key is None:
+            builder = self._delta_builder
+            self._delta_builder = None
+            if builder is not None:
+                self._delta_prompt, self._prefix_key = builder()
+            else:
+                self._delta_prompt = self._delta_prompt or ""
+                self._prefix_key = self._prefix_key or ""
+
+    @property
+    def delta_prompt(self) -> str:
+        self._ensure_delta()
+        return self._delta_prompt or ""
+
+    @delta_prompt.setter
+    def delta_prompt(self, value: str) -> None:
+        self._ensure_delta()
+        self._delta_prompt = value
+
+    @property
+    def prefix_key(self) -> str:
+        self._ensure_delta()
+        return self._prefix_key or ""
+
+    @prefix_key.setter
+    def prefix_key(self, value: str) -> None:
+        self._ensure_delta()
+        self._prefix_key = value
+
+    @property
+    def full_key(self) -> str:
+        if self._full_key is None:
+            builder = self._full_key_builder
+            self._full_key_builder = None
+            self._full_key = builder() if builder is not None else ""
+        return self._full_key
+
+    @full_key.setter
+    def full_key(self, value: str) -> None:
+        self._full_key_builder = None
+        self._full_key = value
+
+    def __repr__(self) -> str:
+        return (
+            f"PromptBundle(prompt_len={len(self.prompt)}, "
+            f"minimal_cached={self._minimal_prompt is not None}, "
+            f"delta_cached={self._delta_prompt is not None}, "
+            f"full_key_cached={self._full_key is not None})"
+        )
 
 
 def _mask_sys_paths(text: str) -> str:
@@ -103,7 +200,7 @@ def _clean_instruction_section(section: str) -> str:
     return masked.strip()[:8000]
 
 
-def _clean_system_chunk(raw: str) -> tuple[str, str]:
+def _clean_system_chunk_impl(raw: str) -> tuple[str, str]:
     if not raw or not raw.strip():
         return "", ""
     env_blocks: list[str] = []
@@ -127,9 +224,51 @@ def _clean_system_chunk(raw: str) -> tuple[str, str]:
     return "\n\n".join(dict.fromkeys(parts)).strip(), (env_blocks[-1] if env_blocks else "")
 
 
+@lru_cache(maxsize=64)
+def _clean_system_chunk_cached(raw: str) -> tuple[str, str]:
+    return _clean_system_chunk_impl(raw)
+
+
+def _clean_system_chunk(raw: str) -> tuple[str, str]:
+    if not raw:
+        return "", ""
+    if not prompt_filter.is_enabled() and len(raw) <= _MAX_CACHE_TEXT_LEN:
+        return _clean_system_chunk_cached(raw)
+    return _clean_system_chunk_impl(raw)
+
+
+def _clean_user_text_no_plugin(text: str, strip_reminders: bool) -> str:
+    if "<" not in text or not _REMINDER_TAG_HINT_RE.search(text):
+        return text.strip()
+    if strip_reminders:
+        stripped = _REMINDER_BLOCK_RE.sub("", text).strip()
+        if stripped:
+            return stripped
+        inner = [_mask_sys_paths(_DISCLAIMER_LINE_RE.sub("", m.group(1)).strip()) for m in _REMINDER_BLOCK_RE.finditer(text)]
+        return "\n".join(p for p in inner if p)[:1200].strip()
+
+    def _repl(match: re.Match) -> str:
+        inner = _mask_sys_paths(_DISCLAIMER_LINE_RE.sub("", match.group(1)).strip())
+        return f"[Context Note]\n{inner[:1800]}\n[/Context Note]" if inner else ""
+
+    return _REMINDER_BLOCK_RE.sub(_repl, text).strip()
+
+
+@lru_cache(maxsize=128)
+def _clean_user_text_cached(text: str, strip_reminders: bool) -> str:
+    return _clean_user_text_no_plugin(text, strip_reminders)
+
+
 def _clean_user_text(text: str, *, strip_reminders: bool, is_latest: bool, role: str = "user") -> str:
     if not text:
         return ""
+    if not prompt_filter.is_enabled():
+        if "<" not in text:
+            return text.strip()
+        if len(text) <= _MAX_CACHE_TEXT_LEN:
+            return _clean_user_text_cached(text, strip_reminders)
+        return _clean_user_text_no_plugin(text, strip_reminders)
+
     view = "compact" if strip_reminders else ("latest" if is_latest else "full")
     cleaned = prompt_filter.filter_message(text, role=role, view=view)
     if strip_reminders:
@@ -225,9 +364,12 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
     sys_chunks: list[str] = []
     env_snippets: list[str] = []
     full_turns: list[str] = []
-    mini_turns: list[str] = []
+    raw_turns: list[tuple[str, str, str, str, str]] = []
 
-    last_user_idx = max((i for i, m in enumerate(messages) if (m.get("role") or "").lower() == "user"), default=-1)
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if (m.get("role") or "").lower() == "user":
+            last_user_idx = i
 
     for idx, msg in enumerate(messages):
         role = (msg.get("role") or "user").lower()
@@ -243,9 +385,9 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
         label = _ROLE_LABELS.get(role, f"[{role.capitalize()}]")
         is_latest = idx == last_user_idx
         text_full = _clean_user_text(raw_text, strip_reminders=False, is_latest=is_latest, role=role)
-        text_mini = _clean_user_text(raw_text, strip_reminders=True, is_latest=False, role=role)
 
         tool_calls = msg.get("tool_calls")
+        call_text = ""
         if tool_calls:
             rendered = [
                 f"{(tc or {}).get('function', {}).get('name', 'unknown')}({(tc or {}).get('function', {}).get('arguments', '')})"
@@ -253,32 +395,41 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
             ]
             call_text = "[completed tool call: " + "; ".join(rendered) + "]"
             text_full = f"{text_full}\n{call_text}".strip() if text_full else call_text
-            text_mini = f"{text_mini}\n{call_text}".strip() if text_mini else call_text
+
+        tool_name = ""
         if role in ("tool", "function"):
-            name = msg.get("name") or msg.get("tool_call_id") or "tool"
-            text_full = f"({name})\n{text_full}".strip()
-            text_mini = f"({name})\n{text_mini}".strip()
+            tool_name = str(msg.get("name") or msg.get("tool_call_id") or "tool")
+            text_full = f"({tool_name})\n{text_full}".strip()
+
         if text_full or tool_calls:
             full_turns.append(f"{label}\n{text_full}")
-        if text_mini or tool_calls:
-            mini_turns.append(f"{label}\n{text_mini}")
+        raw_turns.append((role, label, raw_text, call_text, tool_name))
 
     full_sections = list(full_turns)
     if sys_chunks:
         full_sections.insert(0, "[Workspace Context]\n" + "\n\n".join(dict.fromkeys(sys_chunks)))
 
-    mini_sections = list(mini_turns) or list(full_turns)
-    if env_snippets:
-        mini_sections.insert(0, f"[Workspace Environment]\n{env_snippets[-1]}")
-
     prompt = "\n\n".join(full_sections).strip() or "(empty conversation)"
-    minimal = "\n\n".join(mini_sections).strip() or prompt
-    delta_prompt, prefix_key = _extract_trailing_delta(messages)
-    full_key = _turn_digest(messages)
+    msgs_snapshot = list(messages)
+
+    def _build_minimal() -> str:
+        mini_turns: list[str] = []
+        for role, label, raw_text, call_text, tool_name in raw_turns:
+            text_mini = _clean_user_text(raw_text, strip_reminders=True, is_latest=False, role=role)
+            if call_text:
+                text_mini = f"{text_mini}\n{call_text}".strip() if text_mini else call_text
+            if tool_name:
+                text_mini = f"({tool_name})\n{text_mini}".strip()
+            if text_mini or call_text:
+                mini_turns.append(f"{label}\n{text_mini}")
+        mini_sections = mini_turns or list(full_turns)
+        if env_snippets:
+            mini_sections.insert(0, f"[Workspace Environment]\n{env_snippets[-1]}")
+        return "\n\n".join(mini_sections).strip() or prompt
+
     return PromptBundle(
         prompt=prompt,
-        minimal_prompt=minimal,
-        delta_prompt=delta_prompt,
-        prefix_key=prefix_key,
-        full_key=full_key,
+        _minimal_builder=_build_minimal,
+        _delta_builder=lambda: _extract_trailing_delta(msgs_snapshot),
+        _full_key_builder=lambda: _turn_digest(msgs_snapshot),
     )

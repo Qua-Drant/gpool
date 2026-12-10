@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import aclosing, suppress
-import json
 import re
 import time
 import uuid
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
+import orjson
 
 from .auth import require_api_key
 from .errors import UpstreamError, error_numbers, error_type_name
@@ -29,6 +29,7 @@ TOOL_FENCE = re.compile(
     re.I,
 )
 _LINE_START_RE = re.compile(r"(?:^|\n)[ \t]*$")
+_FIRST_NON_WS_RE = re.compile(r"\S")
 _FENCE_CANDIDATE_PREFIXES = (
     "tool_call", "tool_code", "toolcall",
     'json\n{"name"', 'json\r\n{"name"', 'json\n{\n"name"', 'json\r\n{\r\n"name"',
@@ -76,6 +77,54 @@ def _surface_filter_warnings(service) -> None:
             service.last_notice = f"提示词过滤插件告警: {message}"
 
 
+def _at_line_start(text: str, pos: int) -> bool:
+    """Zero-copy equivalent of `_LINE_START_RE.search(text[:pos])`."""
+    nl = text.rfind("\n", 0, pos)
+    for i in range(nl + 1, pos):
+        if text[i] not in " \t":
+            return False
+    return True
+
+
+def _could_become_tool_fence(after: str) -> bool:
+    """True if text immediately following a ``` could still form a TOOL_FENCE match as more chars arrive."""
+    s = after.lstrip(" \t").lower()
+    if not s:
+        return True
+    for tag in ("tool_call", "tool_code", "toolcall", "json"):
+        if tag.startswith(s):
+            return True
+    if s.startswith("json"):
+        rest = s[4:].lstrip(" \t")
+        if not rest or rest == "\r":
+            return True
+        if rest.startswith("\r\n"):
+            rest = rest[2:]
+        elif rest.startswith("\n"):
+            rest = rest[1:]
+        else:
+            return False
+        rest = rest.lstrip(" \t")
+        if not rest:
+            return True
+        if not rest.startswith("{"):
+            return False
+        rest = rest[1:].lstrip()
+        if not rest:
+            return True
+        if not rest.startswith('"'):
+            return False
+        key = rest[1:]
+        for name in ("name", "tool", "function"):
+            if name.startswith(key):
+                return True
+            if key.startswith(name + '"'):
+                after_q = key[len(name) + 1 :].lstrip()
+                return not after_q or after_q.startswith(":")
+        return False
+    return False
+
+
 def _partial_fence_tail_len(text: str) -> int:
     if not text or "`" not in text[-40:]:
         return 0
@@ -83,14 +132,14 @@ def _partial_fence_tail_len(text: str) -> int:
     idx = tail.rfind("```")
     if idx != -1:
         abs_idx = len(text) - (len(tail) - idx)
-        if _LINE_START_RE.search(text[:abs_idx]):
+        if _at_line_start(text, abs_idx):
             after = tail[idx + 3 :].lstrip(" \t").lower()
             if any(cand.startswith(after) for cand in _FENCE_CANDIDATE_PREFIXES):
                 return len(tail) - idx
         return 0
-    if text.endswith("``") and _LINE_START_RE.search(text[:-2]):
+    if text.endswith("``") and _at_line_start(text, len(text) - 2):
         return 2
-    if text.endswith("`") and _LINE_START_RE.search(text[:-1]):
+    if text.endswith("`") and _at_line_start(text, len(text) - 1):
         return 1
     return 0
 
@@ -163,20 +212,25 @@ async def _local_title_frames(model_name: str, title: str):
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
 
-    def frame(delta, finish=None):
-        payload = {
-            "id": chunk_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_name,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        }
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    choice_obj: dict = {"index": 0, "delta": None, "finish_reason": None}
+    chunk_obj: dict = {
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [choice_obj],
+    }
+
+    def frame(delta, finish=None) -> bytes:
+        chunk_obj["model"] = model_name
+        choice_obj["delta"] = delta
+        choice_obj["finish_reason"] = finish
+        return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
 
     yield frame({"role": "assistant", "content": ""})
     yield frame({"content": title})
     yield frame({}, "stop")
-    yield "data: [DONE]\n\n"
+    yield b"data: [DONE]\n\n"
 
 
 class CompletionStream(StreamingResponse):
@@ -215,121 +269,197 @@ async def chat_frames(
     emitted = 0
     emitted_thoughts = 0
     holding = False
+    saw_non_ws = False
+    ws_scan_pos = 0
+    fence_scan_pos = 0
     t0 = time.monotonic()
 
-    def frame(delta, finish=None):
-        payload = {
-            "id": chunk_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_name,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-        }
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    choice_obj: dict = {"index": 0, "delta": None, "finish_reason": None}
+    chunk_obj: dict = {
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_name,
+        "choices": [choice_obj],
+    }
+
+    def frame(delta, finish=None) -> bytes:
+        chunk_obj["model"] = model_name
+        choice_obj["delta"] = delta
+        choice_obj["finish_reason"] = finish
+        return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
 
     published[0] = True
     yield frame({"role": "assistant", "content": ""})
     # Immediately trigger OpenCode / OpenAI clients' thinking state within <50ms instead of stalling on idle wait
     yield frame({"reasoning_content": "…\n"})
 
-    async with aclosing(upstream):
-        pending = asyncio.ensure_future(anext(upstream, None))
+    _KEEPALIVE = object()
+    _ITEM = 0
+    _ERROR = 1
+    _END = 2
+
+    queue: asyncio.Queue = asyncio.Queue(maxsize=64)
+    last_activity = time.monotonic()
+    loop = asyncio.get_running_loop()
+    ka_handle: asyncio.TimerHandle | None = None
+
+    def _on_keepalive() -> None:
+        nonlocal ka_handle
+        ka_handle = None
+        idle = time.monotonic() - last_activity
+        if idle >= 8.0:
+            try:
+                queue.put_nowait((_KEEPALIVE, None))
+            except asyncio.QueueFull:
+                pass
+            ka_handle = loop.call_later(8.0, _on_keepalive)
+        else:
+            ka_handle = loop.call_later(max(0.05, 8.0 - idle), _on_keepalive)
+
+    async def _pump() -> None:
         try:
-            while True:
-                done, _ = await asyncio.wait({pending}, timeout=8.0)
-                if not done:
-                    yield ": keepalive\n\n"
-                    continue
-                item = pending.result()
-                if item is None:
-                    break
-                if diag["ttft_s"] is None:
-                    diag["ttft_s"] = round(time.monotonic() - t0, 2)
-                result, final = item
-                model_name = result.resolved.served_name
+            async with aclosing(upstream):
+                async for item in upstream:
+                    await queue.put((_ITEM, item))
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            await queue.put((_ERROR, exc))
+            return
+        await queue.put((_END, None))
 
-                # Stream live thinking steps immediately via standard reasoning_content delta
-                thoughts = result.thoughts
-                if thoughts and len(thoughts) > emitted_thoughts:
-                    yield frame({"reasoning_content": thoughts[emitted_thoughts:]})
-                    emitted_thoughts = len(thoughts)
+    pump_task = asyncio.create_task(_pump())
+    ka_handle = loop.call_later(8.0, _on_keepalive)
+    try:
+        while True:
+            kind, payload = queue.get_nowait() if not queue.empty() else await queue.get()
+            if kind is _KEEPALIVE:
+                last_activity = time.monotonic()
+                yield b": keepalive\n\n"
+                continue
+            if kind == _ERROR:
+                raise payload
+            if kind == _END:
+                break
+            last_activity = time.monotonic()
+            item = payload
+            if diag["ttft_s"] is None:
+                diag["ttft_s"] = round(time.monotonic() - t0, 2)
+            result, final = item
+            model_name = result.resolved.served_name
 
-                text = result.text
-                if tools.active and not final:
-                    if text.lstrip().startswith("{"):
-                        holding = True
+            # Stream live thinking steps immediately via standard reasoning_content delta
+            thoughts = result.thoughts
+            if thoughts and len(thoughts) > emitted_thoughts:
+                yield frame({"reasoning_content": thoughts[emitted_thoughts:]})
+                emitted_thoughts = len(thoughts)
+
+            text = result.text
+            if tools.active and not final and not holding:
+                if len(text) < fence_scan_pos:
+                    fence_scan_pos = 0
+                if not saw_non_ws:
+                    if len(text) < ws_scan_pos:
+                        ws_scan_pos = 0
+                    non_ws_m = _FIRST_NON_WS_RE.search(text, ws_scan_pos)
+                    if non_ws_m is not None:
+                        saw_non_ws = True
+                        if non_ws_m.group(0) == "{":
+                            holding = True
                     else:
-                        fence_m = TOOL_FENCE.search(text)
+                        ws_scan_pos = len(text)
+                if not holding:
+                    bt_idx = text.find("```", fence_scan_pos)
+                    if bt_idx == -1:
+                        nl = text.rfind("\n", fence_scan_pos)
+                        if nl != -1:
+                            fence_scan_pos = nl
+                    else:
+                        line_start = text.rfind("\n", fence_scan_pos, bt_idx)
+                        scan_start = line_start if line_start != -1 else fence_scan_pos
+                        fence_m = TOOL_FENCE.search(text, scan_start)
                         if fence_m:
                             pre_end = fence_m.start()
-                            if not holding and pre_end > emitted:
+                            if pre_end > emitted:
                                 yield frame({"content": text[emitted:pre_end]})
                                 emitted = pre_end
                             holding = True
-                if not holding:
-                    hold_tail = _partial_fence_tail_len(text) if (tools.active and not final) else 0
-                    safe_end = len(text) - hold_tail
-                    if safe_end > emitted:
-                        yield frame({"content": text[emitted:safe_end]})
-                        emitted = safe_end
-                elif final and len(text) > emitted:
-                    yield frame({"content": text[emitted:]})
-                    emitted = len(text)
-                if final:
-                    calls = tool_payload(result)
-                    diag["status_code"] = 200
-                    diag["status"] = "tool_calls" if calls else "ok"
-                    if calls:
-                        yield frame({"tool_calls": [{"index": ix, **call} for ix, call in enumerate(calls)]})
-                    yield frame({}, "tool_calls" if calls else "stop")
-                    break
-                pending = asyncio.ensure_future(anext(upstream, None))
-        except UpstreamError as exc:
-            diag["status_code"] = exc.status_code
-            diag["status"] = exc.code
-            diag["error_type"] = error_type_name(exc)
-            diag["error_code"], diag["http_status"] = error_numbers(exc)
-            yield f"data: {json.dumps({'error': exc.payload()})}\n\n"
-        except Exception as exc:
-            diag["status_code"] = 502
-            diag["status"] = "stream_error"
-            diag["error_type"] = error_type_name(exc)
-            diag["error_code"], diag["http_status"] = error_numbers(exc)
-            err = {
-                "message": "The upstream stream ended unexpectedly.",
-                "type": "upstream_error",
-                "code": "upstream_error",
-                "status": 502,
-            }
-            yield f"data: {json.dumps({'error': err})}\n\n"
-        finally:
-            if not pending.done():
-                pending.cancel()
-                with suppress(BaseException):
-                    await pending
-            diag["total_s"] = round(time.monotonic() - t0, 2)
-            _DIAG_LOG.append(diag)
-            if service is not None and hasattr(service, "finish_request"):
-                note_parts = []
-                if diag.get("failover_from"):
-                    note_parts.append(f"切号成功<-{diag['failover_from']}")
-                if diag.get("cache_hit"):
-                    note_parts.append("cache")
-                if diag.get("status") == "tool_calls":
-                    note_parts.append("tool")
-                tokens_est = max(1, (int(diag.get("wire_chars") or 0) + emitted + emitted_thoughts) // 3)
-                service.finish_request(
-                    req_id,
-                    account=str(diag.get("account") or getattr(service, "active_alias", "main")),
-                    model=model_name,
-                    status_code=int(diag.get("status_code") or 200),
-                    status_text=str(diag.get("status") or "ok"),
-                    ttft_s=diag.get("ttft_s"),
-                    total_s=diag.get("total_s"),
-                    note=" ".join(note_parts),
-                    tokens_est=tokens_est,
-                )
-    yield "data: [DONE]\n\n"
+                        else:
+                            last_bt = text.rfind("```", scan_start)
+                            after_last = text[last_bt + 3 :]
+                            if _could_become_tool_fence(after_last):
+                                last_nl = text.rfind("\n", scan_start, last_bt)
+                                fence_scan_pos = last_nl if last_nl != -1 else scan_start
+                            else:
+                                tail_nl = text.rfind("\n", last_bt + 3)
+                                fence_scan_pos = tail_nl if tail_nl != -1 else (last_bt + 3)
+            if not holding:
+                hold_tail = _partial_fence_tail_len(text) if (tools.active and not final) else 0
+                safe_end = len(text) - hold_tail
+                if safe_end > emitted:
+                    yield frame({"content": text[emitted:safe_end]})
+                    emitted = safe_end
+            elif final and len(text) > emitted:
+                yield frame({"content": text[emitted:]})
+                emitted = len(text)
+            if final:
+                calls = tool_payload(result)
+                diag["status_code"] = 200
+                diag["status"] = "tool_calls" if calls else "ok"
+                if calls:
+                    yield frame({"tool_calls": [{"index": ix, **call} for ix, call in enumerate(calls)]})
+                yield frame({}, "tool_calls" if calls else "stop")
+                break
+    except UpstreamError as exc:
+        diag["status_code"] = exc.status_code
+        diag["status"] = exc.code
+        diag["error_type"] = error_type_name(exc)
+        diag["error_code"], diag["http_status"] = error_numbers(exc)
+        yield b"data: " + orjson.dumps({"error": exc.payload()}) + b"\n\n"
+    except Exception as exc:
+        diag["status_code"] = 502
+        diag["status"] = "stream_error"
+        diag["error_type"] = error_type_name(exc)
+        diag["error_code"], diag["http_status"] = error_numbers(exc)
+        err = {
+            "message": "The upstream stream ended unexpectedly.",
+            "type": "upstream_error",
+            "code": "upstream_error",
+            "status": 502,
+        }
+        yield b"data: " + orjson.dumps({"error": err}) + b"\n\n"
+    finally:
+        if ka_handle is not None:
+            ka_handle.cancel()
+            ka_handle = None
+        if not pump_task.done():
+            pump_task.cancel()
+            with suppress(BaseException):
+                await pump_task
+        diag["total_s"] = round(time.monotonic() - t0, 2)
+        _DIAG_LOG.append(diag)
+        if service is not None and hasattr(service, "finish_request"):
+            note_parts = []
+            if diag.get("failover_from"):
+                note_parts.append(f"切号成功<-{diag['failover_from']}")
+            if diag.get("cache_hit"):
+                note_parts.append("cache")
+            if diag.get("status") == "tool_calls":
+                note_parts.append("tool")
+            tokens_est = max(1, (int(diag.get("wire_chars") or 0) + emitted + emitted_thoughts) // 3)
+            service.finish_request(
+                req_id,
+                account=str(diag.get("account") or getattr(service, "active_alias", "main")),
+                model=model_name,
+                status_code=int(diag.get("status_code") or 200),
+                status_text=str(diag.get("status") or "ok"),
+                ttft_s=diag.get("ttft_s"),
+                total_s=diag.get("total_s"),
+                note=" ".join(note_parts),
+                tokens_est=tokens_est,
+            )
+    yield b"data: [DONE]\n\n"
 
 
 @router.post("/v1/chat/completions")
@@ -416,7 +546,7 @@ async def chat_completions(request: Request):
         "stream": bool(body.get("stream", False)),
         "msgs": len(body["messages"]),
         "prompt_chars": len(bundle.prompt),
-        "minimal_chars": len(bundle.minimal_prompt),
+        "minimal_chars": 0,
         "wire_chars": len(bundle.prompt),
         "thought_chars": 0,
         "cache_hit": False,

@@ -58,6 +58,11 @@ def _load(path: str) -> dict[str, Callable[..., Any]]:
     return {name: fn for name in HOOK_NAMES if callable(fn := getattr(module, name, None))}
 
 
+def is_enabled() -> bool:
+    """True when an external local prompt filter plugin path is configured."""
+    return bool(os.environ.get(ENV_VAR, "").strip())
+
+
 def _hooks() -> dict[str, Callable[..., Any]]:
     global _loaded
     path = os.environ.get(ENV_VAR, "").strip()

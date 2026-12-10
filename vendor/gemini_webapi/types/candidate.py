@@ -1,3 +1,6 @@
+# Modified 2026-12-10 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Added `&` precheck to Candidate.decode_html and IncrementalHtmlUnescaper
+# helper for lossless O(L) streaming HTML entity decoding.
 import html
 from textwrap import shorten
 
@@ -7,6 +10,117 @@ from .citation import Citation
 from .image import GeneratedImage, Image, WebImage
 from .research import DeepResearchDocument, DeepResearchPlan
 from .video import GeneratedMedia, GeneratedVideo
+
+_ENTITY_BREAK_CHARS = frozenset(";\t\n\f <")
+
+
+class IncrementalHtmlUnescaper:
+    """Lossless incremental `html.unescape` for cumulative streaming text.
+
+    Commits only the prefix guaranteed not to end inside a partial HTML character reference
+    (e.g. `&am` before `p;` arrives), and falls back to full `html.unescape` if the prefix
+    ever changes or shrinks.
+    """
+
+    __slots__ = ("_prev_raw", "_safe_len", "_safe_unescaped", "_modified")
+
+    def __init__(self) -> None:
+        self._prev_raw = ""
+        self._safe_len = 0
+        self._safe_unescaped = ""
+        self._modified = False
+
+    @staticmethod
+    def _safe_cut(text: str, start: int = 0) -> int:
+        last_amp = text.rfind("&", start)
+        if last_amp == -1:
+            return len(text)
+        for i in range(last_amp + 1, len(text)):
+            if text[i] in _ENTITY_BREAK_CHARS:
+                return len(text)
+        return last_amp
+
+    def feed(self, raw: str) -> str:
+        if not raw:
+            self._prev_raw = ""
+            self._safe_len = 0
+            self._safe_unescaped = ""
+            self._modified = False
+            return ""
+
+        prev_raw = self._prev_raw
+        safe_len = self._safe_len
+        n = len(raw)
+
+        # Fast prefix check: verify raw extends prev_raw (or at least its committed safe prefix).
+        prefix_ok = False
+        if prev_raw:
+            if n >= len(prev_raw) and raw.startswith(prev_raw):
+                prefix_ok = True
+            elif safe_len > 0 and n >= safe_len and raw.startswith(prev_raw[:safe_len]):
+                prefix_ok = True
+
+        if prefix_ok:
+            if safe_len == n:
+                return raw if not self._modified else self._safe_unescaped
+            if raw.find("&", safe_len) == -1:
+                self._prev_raw = raw
+                self._safe_len = n
+                if not self._modified:
+                    return raw
+                res = self._safe_unescaped + raw[safe_len:]
+                self._safe_unescaped = res
+                return res
+            cut = self._safe_cut(raw, safe_len)
+            if not self._modified and safe_len > 0:
+                self._safe_unescaped = raw[:safe_len]
+            if cut == n:
+                delta = raw[safe_len:]
+                unesc_delta = html.unescape(delta)
+                res = self._safe_unescaped + unesc_delta
+                self._prev_raw = raw
+                self._safe_len = n
+                self._safe_unescaped = res
+                self._modified = self._modified or (unesc_delta != delta)
+                return res
+            if cut > safe_len:
+                committed = raw[safe_len:cut]
+                unesc_committed = html.unescape(committed)
+                self._safe_unescaped = self._safe_unescaped + unesc_committed
+                self._safe_len = cut
+                self._prev_raw = raw
+                self._modified = True
+                return self._safe_unescaped + html.unescape(raw[cut:])
+            self._prev_raw = raw
+            self._modified = True
+            return self._safe_unescaped + html.unescape(raw[safe_len:])
+
+        # First frame or prefix changed/shortened -> full decode.
+        if "&" not in raw:
+            self._prev_raw = raw
+            self._safe_len = n
+            self._safe_unescaped = ""
+            self._modified = False
+            return raw
+        cut = self._safe_cut(raw, 0)
+        if cut == n:
+            res = html.unescape(raw)
+            self._prev_raw = raw
+            self._safe_len = n
+            self._modified = res != raw
+            self._safe_unescaped = res if self._modified else ""
+            return res
+        if cut > 0:
+            self._prev_raw = raw
+            self._safe_len = cut
+            self._safe_unescaped = html.unescape(raw[:cut])
+            self._modified = True
+            return self._safe_unescaped + html.unescape(raw[cut:])
+        self._prev_raw = raw
+        self._safe_len = 0
+        self._safe_unescaped = ""
+        self._modified = True
+        return html.unescape(raw)
 
 
 class Candidate(BaseModel):
@@ -63,7 +177,7 @@ class Candidate(BaseModel):
     @classmethod
     def decode_html(cls, value: str) -> str:
         """Auto unescape HTML entities in text/thoughts if any."""
-        if value:
+        if value and "&" in value:
             value = html.unescape(value)
         return value
 
