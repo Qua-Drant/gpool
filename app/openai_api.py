@@ -394,11 +394,6 @@ async def chat_frames(
         choice_obj["finish_reason"] = finish
         return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
 
-    published[0] = True
-    yield frame({"role": "assistant", "content": ""})
-    # Immediately trigger OpenCode / OpenAI clients' thinking state within <50ms instead of stalling on idle wait
-    yield frame({"reasoning_content": "…\n"})
-
     _KEEPALIVE = object()
     _ITEM = 0
     _ERROR = 1
@@ -408,6 +403,7 @@ async def chat_frames(
     last_activity = time.monotonic()
     loop = asyncio.get_running_loop()
     ka_handle: asyncio.TimerHandle | None = None
+    pump_task: asyncio.Task | None = None
 
     def _on_keepalive() -> None:
         nonlocal ka_handle
@@ -434,9 +430,14 @@ async def chat_frames(
             return
         await queue.put((_END, None))
 
-    pump_task = asyncio.create_task(_pump())
-    ka_handle = loop.call_later(8.0, _on_keepalive)
     try:
+        published[0] = True
+        yield frame({"role": "assistant", "content": ""})
+        # Immediately trigger OpenCode / OpenAI clients' thinking state within <50ms instead of stalling on idle wait
+        yield frame({"reasoning_content": "…\n"})
+
+        pump_task = asyncio.create_task(_pump())
+        ka_handle = loop.call_later(8.0, _on_keepalive)
         while True:
             kind, payload = queue.get_nowait() if not queue.empty() else await queue.get()
             if kind is _KEEPALIVE:
@@ -517,11 +518,17 @@ async def chat_frames(
                     yield frame({"tool_calls": [{"index": ix, **call} for ix, call in enumerate(calls)]})
                 yield frame({}, "tool_calls" if calls else "stop")
                 break
+    except ClientDisconnectedError:
+        diag["status_code"] = 499
+        diag["status"] = "client_disconnected"
+        return
     except UpstreamError as exc:
         diag["status_code"] = exc.status_code
         diag["status"] = exc.code
         diag["error_type"] = error_type_name(exc)
         diag["error_code"], diag["http_status"] = error_numbers(exc)
+        if exc.retry_after is not None:
+            diag["retry_after_s"] = int(exc.retry_after)
         yield b"data: " + orjson.dumps({"error": exc.payload()}) + b"\n\n"
     except Exception as exc:
         diag["status_code"] = 502
@@ -539,10 +546,13 @@ async def chat_frames(
         if ka_handle is not None:
             ka_handle.cancel()
             ka_handle = None
-        if not pump_task.done():
+        if pump_task is not None and not pump_task.done():
             pump_task.cancel()
             with suppress(BaseException):
                 await pump_task
+        if diag.get("status") == "pending" or not diag.get("status_code"):
+            diag["status_code"] = 499
+            diag["status"] = "client_disconnected"
         diag["total_s"] = round(time.monotonic() - t0, 2)
         _DIAG_LOG.append(diag)
         if service is not None and hasattr(service, "finish_request"):
@@ -677,7 +687,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "refusal_retried": False,
         "ttft_s": None,
         "total_s": None,
-        "status_code": 200,
+        "status_code": 0,
         "status": "pending",
         "error_type": "",
         "error_code": None,
@@ -735,6 +745,9 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             diag["error_code"], diag["http_status"] = error_numbers(exc)
             raise
         finally:
+            if diag.get("status") == "pending" or not diag.get("status_code"):
+                diag["status_code"] = 499
+                diag["status"] = "client_disconnected"
             diag["total_s"] = round(time.monotonic() - t0, 2)
             _DIAG_LOG.append(diag)
             if hasattr(service, "finish_request"):

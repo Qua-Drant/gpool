@@ -180,7 +180,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_503_BACKOFF_BASE_S` | `8.0` | 上游返回 HTTP `503` 时的首次退避冷却基数（秒，`1..120`，不触发 `needs_renew`）。 |
 | `GPOOL_503_BACKOFF_MAX_S` | `60.0` | 连续上游 HTTP `503` 指数退避的冷却上限（秒，`base..300`）。 |
 | `GPOOL_LIMIT_CONCURRENCY` | `64` | Uvicorn 本地并发 HTTP 连接上限（`16..512`）。 |
-| `GPOOL_RETRYABLE_503` | `0` | 控制 HTTP `503` 响应的 `x-should-retry` 头（`0` 为 `false` 并附 `Retry-After` 防 SDK 重试放大；`1` 为 `true`）。 |
+| `GPOOL_RETRYABLE_503` | `0` | 控制非流式 HTTP `503` 响应的 `x-should-retry` 与 `Retry-After` 响应头（`0` 为 `false` 并附 `Retry-After` 防 SDK 重试放大；`1` 为 `true`；流式 `503` 在初始 `200 OK` 后通过 SSE 错误事件返回）。 |
 | `GPOOL_RESERVED_ACCOUNTS` | *（未设置）* | 逗号分隔的保留账号别名，自动从默认 `/v1/...` 均衡与切号中排除，但仍可通过 `/a/<scope>/v1` 或 `X-GPool-Account` 显式直达。 |
 | `GPOOL_PROMPT_FILTER` | *（未设置）* | 可选，指向本机一个 `.py` 提示词过滤插件文件路径。 |
 

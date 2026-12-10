@@ -667,6 +667,14 @@ def _service_op(service: Any, *, generate: bool, published=None, alias: str | No
     return service.operation(generate=generate, published=published)
 
 
+def _effective_cache_aliases(service: Any, allowed_aliases: tuple[str, ...] | None) -> tuple[str, ...] | None:
+    if allowed_aliases is not None:
+        return allowed_aliases
+    if hasattr(service, "default_pool_slots"):
+        return tuple(s.alias for s in service.default_pool_slots())
+    return None
+
+
 async def _pick_account(
     service: Any,
     requested: str,
@@ -676,7 +684,8 @@ async def _pick_account(
     allowed_aliases: tuple[str, ...] | None = None,
 ) -> str:
     if hasattr(service, "select_account_for_request") and allow_balance:
-        sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=allowed_aliases)
+        cache_aliases = _effective_cache_aliases(service, allowed_aliases)
+        sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=cache_aliases)
         if allowed_aliases is not None:
             return await service.select_account_for_request(
                 sticky_alias=sticky,
@@ -704,6 +713,7 @@ async def _acquire_attempt_slot(
     *,
     allowed_aliases: tuple[str, ...] | None,
     pinned_alias: str | None,
+    queue_scope_key: str,
     disconnect_check: Callable[[], Awaitable[bool]] | None,
     diag: dict[str, Any] | None,
 ) -> tuple[str, Any]:
@@ -713,14 +723,17 @@ async def _acquire_attempt_slot(
                 sticky_alias=pinned_alias,
                 model=requested,
                 allowed_aliases=(pinned_alias,),
+                queue_scope_key=queue_scope_key,
                 disconnect_check=disconnect_check,
             )
         else:
-            sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=allowed_aliases)
+            cache_aliases = _effective_cache_aliases(service, allowed_aliases)
+            sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=cache_aliases)
             lease = await service.acquire_slot(
                 sticky_alias=sticky,
                 model=requested,
                 allowed_aliases=allowed_aliases,
+                queue_scope_key=queue_scope_key,
                 disconnect_check=disconnect_check,
             )
         if diag is not None:
@@ -763,6 +776,7 @@ async def run_generation(
     upstream_failover_used = False
     failover_used = False
     pinned_alias: str | None = None
+    queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
     for attempt in range(max_attempts):
         used_alias, lease = await _acquire_attempt_slot(
             service,
@@ -770,6 +784,7 @@ async def run_generation(
             prefix_key,
             allowed_aliases=allowed_aliases,
             pinned_alias=pinned_alias,
+            queue_scope_key=queue_scope_key,
             disconnect_check=disconnect_check,
             diag=diag,
         )
@@ -845,6 +860,8 @@ async def run_generation(
                     _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
                     if hasattr(service, "record_upstream_success"):
                         service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
+                    if diag is not None:
+                        diag["retry_after_s"] = None
                     return final_res
             finally:
                 _release_attempt_slot(service, lease)
@@ -955,6 +972,7 @@ async def stream_generation(
     upstream_failover_used = False
     failover_used = False
     pinned_alias: str | None = None
+    queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
     for attempt in range(max_attempts):
         used_alias, lease = await _acquire_attempt_slot(
             service,
@@ -962,6 +980,7 @@ async def stream_generation(
             prefix_key,
             allowed_aliases=allowed_aliases,
             pinned_alias=pinned_alias,
+            queue_scope_key=queue_scope_key,
             disconnect_check=disconnect_check,
             diag=diag,
         )
@@ -1091,6 +1110,8 @@ async def stream_generation(
                         _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
                         if hasattr(service, "record_upstream_success"):
                             service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
+                        if diag is not None:
+                            diag["retry_after_s"] = None
                         yielded_any = True
                         yield (final_res, True)
                         return

@@ -180,7 +180,7 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 | `GPOOL_503_BACKOFF_BASE_S` | `8.0` | Initial per-account exponential backoff seconds on upstream HTTP `503` (`1..120`, never marks `needs_renew`). |
 | `GPOOL_503_BACKOFF_MAX_S` | `60.0` | Maximum per-account exponential backoff seconds on consecutive upstream HTTP `503` (`base..300`). |
 | `GPOOL_LIMIT_CONCURRENCY` | `64` | Uvicorn concurrent HTTP connection limit (`16..512`). |
-| `GPOOL_RETRYABLE_503` | `0` | Controls `x-should-retry` on HTTP `503` responses (`0` = `false` + `Retry-After` to avoid SDK retry amplification; `1` = `true`). |
+| `GPOOL_RETRYABLE_503` | `0` | Controls `x-should-retry` on non-streaming HTTP `503` responses (`0` = `false` + `Retry-After` to avoid SDK retry amplification; `1` = `true`). Streaming `503` failures are delivered as SSE error events after the initial `200 OK` header. |
 | `GPOOL_RESERVED_ACCOUNTS` | *(unset)* | Comma-separated account aliases excluded from unscoped `/v1/...` scheduling and failover while remaining reachable via `/a/<scope>/v1` or `X-GPool-Account`. |
 | `GPOOL_PROMPT_FILTER` | *(unset)* | Optional path to a local `.py` prompt filter plugin loaded at startup. |
 

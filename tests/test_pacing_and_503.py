@@ -18,6 +18,7 @@ from app.errors import UpstreamError
 from app.gemini_service import SessionState
 from app.generation import ToolContext, run_generation, stream_generation
 from app.main import create_app
+from app.openai_api import chat_frames
 from app.pool import AccountPool, UPSTREAM_503_COOLDOWN_REASON
 from app.tools import ToolChoice
 from app.translation import PromptBundle
@@ -591,3 +592,218 @@ def test_main_build_pool_injects_conservative_production_defaults(monkeypatch):
     assert bare.min_interval_s == 0.0
     assert bare.max_queue_depth == 0
     assert bare.queue_timeout_s == 0.0
+
+
+# ---- 10. G1: Aborted streaming / cancelled non-streaming must record 499 and preserve cooldown/needs_renew ----
+
+async def test_g1_stream_disconnect_during_queue_records_499_and_preserves_1155_and_503():
+    pool, events, _ = _make_pool(
+        [("main", [["should-not-run"]])],
+        auto_failover=False,
+        queue_timeout_s=30.0,
+        backoff_503_base_s=10.0,
+    )
+    # Mark main as needing renew + 1155 cooldown (wait in queue until stream closes).
+    pool.record_upstream_error("main", error_code=1155)
+    pool.record_upstream_error("main", error_code=1155)
+    main_slot = pool.get_slot("main")
+    main_slot.service.cooldown_until = time.monotonic() + 20.0
+    assert main_slot.needs_renew is True
+
+    published = [False]
+    diag = {
+        "account": "main",
+        "route_scope": "",
+        "ttft_s": None,
+        "total_s": None,
+        "status_code": 0,
+        "status": "pending",
+        "wire_chars": 10,
+        "thought_chars": 0,
+    }
+    req_id = "req-g1-stream"
+    pool.begin_request(req_id, MODEL_COMMON, "main")
+    upstream = stream_generation(pool, MODEL_COMMON, _bundle(), _tools(), published, diag=diag, req_id=req_id)
+    frames = chat_frames(upstream, MODEL_COMMON, published, _tools(), diag, service=pool, req_id=req_id)
+
+    # Consume initial role & thinking placeholder frames, start waiting for frame 3 so pump enters queue, then close.
+    await frames.__anext__()
+    await frames.__anext__()
+    third = asyncio.create_task(frames.__anext__())
+    await asyncio.sleep(0.05)
+    assert pool._queued_total == 1
+    third.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await third
+    await frames.aclose()
+    await upstream.aclose()
+
+    assert events == []
+    assert pool._queued_total == 0
+    assert diag["status_code"] == 499
+    assert diag["status"] == "client_disconnected"
+    assert main_slot.needs_renew is True
+    assert main_slot.service.cooldown_remaining_s() > 0
+    assert main_slot.service.cooldown_reason == "连续1155·需续期"
+    assert list(pool.event_log)[-1]["status_code"] == 499
+    assert "恢复正常" not in pool.last_notice
+
+
+async def test_g1_non_streaming_cancelled_error_records_499_and_preserves_503_cooldown():
+    pool, events, _ = _make_pool(
+        [("main", [["should-not-run"]])],
+        auto_failover=False,
+        queue_timeout_s=30.0,
+        backoff_503_base_s=10.0,
+    )
+    pool.record_upstream_overloaded("main")
+    main_slot = pool.get_slot("main")
+    assert main_slot.consecutive_503 == 1
+    assert main_slot.service.cooldown_remaining_s() > 0
+
+    token = "f" * 64
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000), raise_app_exceptions=False)
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    body = {"model": MODEL_COMMON, "stream": False, "messages": [{"role": "user", "content": "hi"}]}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        task = asyncio.create_task(http.post("/v1/chat/completions", headers=headers, json=body))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.03)
+        diag = (await http.get("/v1/diag", headers=headers)).json()["recent_requests"][-1]
+
+    assert events == []
+    assert diag["status_code"] == 499
+    assert diag["status"] == "client_disconnected"
+    assert main_slot.consecutive_503 == 1
+    assert main_slot.service.cooldown_remaining_s() > 0
+    assert main_slot.service.cooldown_reason == UPSTREAM_503_COOLDOWN_REASON
+
+
+# ---- 11. G2: Default /v1 failover retry keeps default queue scope (anti-starvation) ----
+
+async def test_g2_default_pool_failover_retry_not_starved_by_full_scoped_queue():
+    release_alt1 = asyncio.Event()
+    release_alt2 = asyncio.Event()
+    pool, _, _ = _make_pool(
+        [
+            ("main", [APIError("503", status_code=503)]),
+            ("alt1", [("wait_event", release_alt1, ["alt1-busy"]), ["alt1-failover-ok"]]),
+            ("alt2", [("wait_event", release_alt2, ["b1"]), ["b2"], ["b3"]]),
+        ],
+        per_account_concurrency=1,
+        max_queue_depth=2,
+        queue_timeout_s=5.0,
+        load_balance=False,
+        auto_failover=True,
+        reserved_accounts=("alt2",),
+    )
+    pool.active_alias = "main"
+
+    # Occupy alt1 (1 in-flight) and saturate scoped /a/alt2/v1 queue (1 in-flight + 2 queued = 2/2).
+    t_alt1 = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt1",)))
+    t_b1 = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt2",)))
+    await asyncio.sleep(0.02)
+    t_b2 = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt2",)))
+    t_b3 = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt2",)))
+    await asyncio.sleep(0.03)
+
+    # Default /v1 request hits main 503 -> fails over to busy alt1 -> must wait in default headroom, NOT 503 queue_full!
+    diag: dict = {}
+    t_def = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools(), diag=diag))
+    await asyncio.sleep(0.04)
+    assert not t_def.done()
+    assert pool._queued_by_scope.get("", 0) == 1
+
+    release_alt1.set()
+    release_alt2.set()
+    res_def = await t_def
+    await asyncio.gather(t_alt1, t_b1, t_b2, t_b3)
+    assert res_def.text == "alt1-failover-ok"
+    assert diag["account"] == "alt1"
+    # S4: retry_after_s must be cleared back to None when failover succeeds with 200.
+    assert diag.get("retry_after_s") is None
+
+
+# ---- 12. G3: Streaming queue wakes immediately when a short-cooled slot thaws ----
+
+async def test_g3_stream_queue_wakes_on_short_cooldown_thaw_while_other_slot_busy():
+    release_main = asyncio.Event()
+    pool, _, _ = _make_pool(
+        [
+            ("main", [("wait_event", release_main, ["slow-main"])]),
+            ("alt1", [["fast-thawed-alt1"]]),
+        ],
+        per_account_concurrency=1,
+        max_queue_depth=4,
+        queue_timeout_s=1.5,
+        backoff_503_base_s=0.12,
+        backoff_503_max_s=1.0,
+    )
+    pool.record_upstream_overloaded("alt1")
+    t_main = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools()))
+    await asyncio.sleep(0.02)
+
+    t0 = time.monotonic()
+    chunks = []
+    async for res, is_final in stream_generation(pool, MODEL_COMMON, _bundle(), _tools(), [False], diag={}):
+        if is_final:
+            chunks.append(res.text)
+    elapsed = time.monotonic() - t0
+
+    assert chunks == ["fast-thawed-alt1"]
+    assert elapsed < 0.8
+    assert not t_main.done()
+
+    release_main.set()
+    assert (await t_main).text == "slow-main"
+
+
+# ---- 13. S1 & S2: base=1.0s single 503 not double-counted; stream diag records retry_after_s ----
+
+async def test_s1_base_1s_single_503_not_double_counted_during_failover():
+    pool, _, _ = _make_pool(
+        [
+            ("alt1", [APIError("503", status_code=503)]),
+            ("main", [["ok-main"]]),
+        ],
+        auto_failover=True,
+        load_balance=False,
+        backoff_503_base_s=1.0,
+        backoff_503_max_s=60.0,
+        pacing_jitter_s=0.0,
+    )
+    diag: dict = {}
+    res = await run_generation(pool, MODEL_COMMON, _bundle(), _tools(), diag=diag)
+    assert res.text == "ok-main"
+    assert pool.get_slot("alt1").consecutive_503 == 1
+    assert diag.get("retry_after_s") is None
+
+
+async def test_s2_stream_all_cooling_503_records_retry_after_in_diag():
+    pool, _, _ = _make_pool(
+        [("main", [["never"]])],
+        auto_failover=False,
+        queue_timeout_s=0.05,
+        backoff_503_base_s=15.0,
+    )
+    pool.record_upstream_overloaded("main")
+
+    token = "f" * 64
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000), raise_app_exceptions=False)
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    body = {"model": MODEL_COMMON, "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        resp = await http.post("/v1/chat/completions", headers=headers, json=body)
+        assert resp.status_code == 200
+        assert '"upstream_overloaded"' in resp.text
+        diag = (await http.get("/v1/diag", headers=headers)).json()["recent_requests"][-1]
+        assert diag["status_code"] == 503
+        assert (diag["retry_after_s"] or 0) >= 14
+

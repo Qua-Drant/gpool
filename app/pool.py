@@ -369,9 +369,11 @@ class AccountPool:
         if status == "active":
             self.last_notice = f"活跃账号: {self.active_alias} · 监听 127.0.0.1:{self.port}"
             return "active"
-        # If preferred slot failed and auto_failover is enabled, try standby slots before giving up.
+        # If preferred slot failed and auto_failover is enabled, prefer default-pool slots before reserved ones.
         if self.auto_failover and len(self.slots) > 1:
-            for slot in self.slots:
+            default_set = set(s.alias for s in default_slots)
+            fallback_order = list(default_slots) + [s for s in self.slots if s.alias not in default_set]
+            for slot in fallback_order:
                 if slot.alias == self.active_alias:
                     continue
                 alt_status = await self.ensure_active(slot.alias)
@@ -646,11 +648,15 @@ class AccountPool:
         sticky_alias: str | None = None,
         model: str = "",
         allowed_aliases: tuple[str, ...] | None = None,
+        queue_scope_key: str | None = None,
         disconnect_check: Callable[[], Awaitable[bool]] | None = None,
     ) -> SlotLease:
         """Centralized pool scheduler: atomically select, reserve, pace, queue, or fast-fail within scope."""
         is_scoped = allowed_aliases is not None
-        scope_key = "" if not is_scoped else ",".join(sorted(allowed_aliases))
+        if queue_scope_key is not None:
+            scope_key = queue_scope_key
+        else:
+            scope_key = "" if not is_scoped else ",".join(sorted(allowed_aliases))
         start_mono = time.monotonic()
         deadline = (start_mono + self.queue_timeout_s) if self.queue_timeout_s > 0.0 else None
         enqueued = False
@@ -824,14 +830,27 @@ class AccountPool:
                 else:
                     if deadline is not None and now >= deadline:
                         raise overload_error(QUEUE_TIMEOUT, retry_after=max(1.0, self.min_interval_s or 2.0))
+                    cooling_waits = [
+                        s.service.cooldown_until - now
+                        for s in active_serving
+                        if s.service.cooldown_until > now
+                    ]
                     paced_waits = [
                         s.service.next_dispatch_at - now
                         for s in uncooled_serving
                         if s.in_flight_load() < s.service.max_concurrency and s.service.next_dispatch_at > now
                     ]
                     if paced_waits:
-                        wait_s = min(paced_waits)
-                        waiting_for_pacing_only = True
+                        min_paced = min(paced_waits)
+                        if cooling_waits and min(cooling_waits) < min_paced:
+                            wait_s = min(cooling_waits)
+                            waiting_for_pacing_only = False
+                        else:
+                            wait_s = min_paced
+                            waiting_for_pacing_only = True
+                    elif cooling_waits:
+                        wait_s = min(cooling_waits)
+                        waiting_for_pacing_only = False
                     else:
                         wait_s = (deadline - now) if deadline is not None else 5.0
 
@@ -1019,7 +1038,7 @@ class AccountPool:
             failed.needs_renew = True
             failed.renew_reason = "会话已失效"
         elif error_code == "upstream_overloaded":
-            if failed.service.cooldown_remaining_s() == 0:
+            if failed.service.cooldown_until <= now:
                 self.record_upstream_overloaded(failed_alias)
             elif not failed.last_error:
                 failed.last_error = format_safe_upstream_error(None, 503)

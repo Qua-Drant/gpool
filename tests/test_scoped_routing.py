@@ -489,3 +489,76 @@ async def test_local_title_fastpath_on_scoped_route_attributes_to_scope():
         assert diag["route_scope"] == "alt2"
     assert calls == []
     assert pool.active_alias == "main"
+
+
+# ---- 7. S3: activate_initial prefers non-reserved slots; unscoped _CHAT_CACHE skips reserved ----
+
+async def test_s3_activate_initial_failover_prefers_non_reserved_over_reserved(monkeypatch):
+    pool = AccountPool(auto_failover=True, reserved_accounts=("alt2",))
+    pool.add_slot("main", "ps1", "ts1", {})
+    pool.add_slot("alt2", "ps2", "ts2", {})
+    pool.add_slot("alt1", "ps3", "ts3", {})
+
+    attempted: list[str] = []
+
+    async def fake_ensure_active(alias: str, *, quiet: bool = False) -> str:
+        attempted.append(alias)
+        if alias == "main":
+            return "session_expired"
+        slot = pool.get_slot(alias)
+        slot.service.state = SessionState.ACTIVE
+        return "active"
+
+    monkeypatch.setattr(pool, "ensure_active", fake_ensure_active)
+
+    status = await pool.activate_initial("main")
+    assert status == "active"
+    assert pool.active_alias == "alt1"
+    assert attempted == ["main", "alt1"]
+
+
+async def test_s3_unscoped_chat_cache_lookup_skips_reserved_account():
+    pool, calls, _ = _make_pool(
+        [
+            ("main", PRO_MODELS, None),
+            ("alt1", PRO_MODELS, None),
+            ("alt2", PRO_MODELS, None),
+        ],
+        reserved_accounts=("alt2",),
+    )
+    pool.get_slot("main").service.last_used_at = 1.0
+    pool.get_slot("alt1").service.last_used_at = 100.0
+    http, headers = _http_client(pool)
+    turn1 = [{"role": "user", "content": "same prefix turn 1"}]
+    turn2 = [
+        {"role": "user", "content": "same prefix turn 1"},
+        {"role": "assistant", "content": "reply-from-main"},
+        {"role": "user", "content": "follow-up turn 2"},
+    ]
+
+    async with http:
+        # Turn 1 routes to main (LRU), populates _CHAT_CACHE for main.
+        r1 = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL_COMMON, "stream": False, "messages": turn1},
+        )
+        assert r1.status_code == 200
+        # Make alt1 least recently used so plain LRU would miss main's cache if sticky is shadowed by reserved alt2.
+        pool.get_slot("alt1").service.last_used_at = 0.0
+        pool.get_slot("main").service.last_used_at = 200.0
+        main_key = next(k for k in generation._CHAT_CACHE.keys() if k[0] == "main")
+        generation._CHAT_CACHE[("alt2", main_key[1], main_key[2])] = _FakeChat("reserved-shadow")
+        generation._CHAT_CACHE.move_to_end(("alt2", main_key[1], main_key[2]))
+
+        # Unscoped lookup must skip reserved alt2, find main's sticky entry, and hit main's cache!
+        r2 = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL_COMMON, "stream": False, "messages": turn2},
+        )
+        assert r2.status_code == 200
+        diag = (await http.get("/v1/diag", headers=headers)).json()["recent_requests"][-1]
+        assert diag["account"] == "main"
+        assert diag["cache_hit"] is True
+
