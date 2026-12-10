@@ -1,8 +1,8 @@
 """Model availability from the account's model policy, not from replies.
 
-The user status RPC lists model rows (`part_body[15]`) and a model policy (`part_body[24]`). A chat policy entry
-carrying an upgrade entry (HEADER[14]) means the web app offers that model to this plan only as an upgrade, so the
-model must not be selectable or routed to, even though it is listed.
+The user status RPC lists model rows (`part_body[15]`) and a model policy (`part_body[24]`). The web app's chat
+model picker is built from the policy's chat entries. A listed row whose mode has no chat entry, or only entries
+carrying an upgrade entry (HEADER[14]), is not offered to the account, so it must not be selectable or routed to.
 """
 
 from __future__ import annotations
@@ -66,6 +66,17 @@ def test_a_listed_model_the_policy_offers_only_as_an_upgrade_is_locked():
     assert (hydrogen.locked, hydrogen.is_available) == (False, True)
 
 
+def test_a_listed_model_missing_from_the_chat_policy_is_locked():
+    # A plan whose chat picker offers Auto and Hydrogen only, while its model rows also list Neon.
+    models = _models([_policy_entry(6, "Auto"), _policy_entry(1, "Hydrogen"), _policy_entry(3, "Neon", surface=TASK)])
+
+    neon = models["Neon model title used in the menu"]
+    assert (neon.locked, neon.is_available) == (True, False)
+    assert neon.policy_flags == {"chat_entries": 0, "upgrade_entries": 0, "levels": [], "locked": True}
+    assert models["Auto model title used in the menu"].is_available is True
+    assert models["4 Hydrogen model title used in the menu"].is_available is True
+
+
 def test_a_mode_with_any_normal_chat_entry_stays_available():
     models = _models([_policy_entry(3, "Neon", upgrade=True), _policy_entry(3, "Neon")])
 
@@ -74,15 +85,15 @@ def test_a_mode_with_any_normal_chat_entry_stays_available():
     assert neon.policy_flags["upgrade_entries"] == 1
 
 
-def test_upgrade_entries_on_other_surfaces_or_variants_do_not_lock_the_row():
+def test_a_policy_without_plain_chat_entries_locks_nothing():
+    # Only task-surface and variant entries: the policy says nothing about the chat picker, so keep the list.
     models = _models([
         _policy_entry(3, "Neon", upgrade=True, surface=TASK),
         _policy_entry(3, "Neon", upgrade=True, variant="variantkey"),
     ])
 
-    neon = models["Neon model title used in the menu"]
-    assert (neon.locked, neon.is_available) == (False, True)
-    assert neon.policy_flags["chat_entries"] == 0
+    assert all(m.is_available and not m.locked for m in models.values())
+    assert models["Neon model title used in the menu"].policy_flags["chat_entries"] == 0
 
 
 def test_without_a_policy_every_listed_model_stays_available():

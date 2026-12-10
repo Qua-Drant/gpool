@@ -15,6 +15,8 @@ _ROW_TEXT_SLOTS = frozenset({0, 1, 2, 10, 11, 12, 19})
 # Model policy (user status `part_body[24]`): `[name, [entry, ...]]`, each entry `[HEADER, LEVELS, TASK, [SURFACE]]`.
 # HEADER[1] is the model mode (a model row's slot 17), HEADER[3] a variant key and HEADER[14] an upgrade entry
 # `[1, "<model id>"]`: the web app shows that model with an upgrade prompt because the account's plan lacks it.
+# The web app's chat model picker is built from the chat entries, so a listed row whose mode has no chat entry
+# (or only upgrade entries) is not offered to the account, and requests for it fail upstream.
 POLICY_SURFACE_CHAT = 1
 
 
@@ -44,9 +46,10 @@ class AvailableModel(BaseModel):
         Internal model number mirrored into generation request payloads.
     is_available: `bool`, optional
         Whether this session may select the model. False for all but the default model of a guest
-        session, and for a model the account's model policy only offers as an upgrade. Defaults to `True`.
+        session, and for a model the account's chat model policy does not offer. Defaults to `True`.
     locked: `bool`, optional
-        True when the model policy only offers this model as an upgrade for the account's plan.
+        True when the account has a chat model policy and it offers this model's mode only as an
+        upgrade or not at all.
     row_flags: `dict[str, Any]`, optional
         Short non-text slots of the raw model row, by slot index, for diagnostics.
     policy_flags: `dict[str, Any]`, optional
@@ -205,16 +208,19 @@ class AvailableModel(BaseModel):
 
     @staticmethod
     def policy_flags_for(policy: list[dict[str, Any]], mode: int) -> dict[str, Any]:
-        """Summarise the chat policy entries for a model mode; `locked` when every one is an upgrade entry."""
-        chat = [
-            e for e in policy
-            if e["mode"] == mode and e["surface"] == POLICY_SURFACE_CHAT and not e["variant"]
-        ]
+        """Summarise the chat policy entries for a model mode.
+
+        `locked` when the account has chat policy entries at all but none of them offers this mode except as
+        an upgrade. Without any chat entry (no policy, or a guest policy without surfaces) nothing is locked.
+        """
+        chat_all = [e for e in policy if e["surface"] == POLICY_SURFACE_CHAT and not e["variant"]]
+        chat = [e for e in chat_all if e["mode"] == mode]
+        offered = any(not e["upgrade"] for e in chat)
         return {
             "chat_entries": len(chat),
             "upgrade_entries": sum(1 for e in chat if e["upgrade"]),
             "levels": sorted({lv for e in chat for lv in e["levels"]}),
-            "locked": bool(chat) and all(e["upgrade"] for e in chat),
+            "locked": bool(chat_all) and not offered,
         }
 
     @staticmethod
