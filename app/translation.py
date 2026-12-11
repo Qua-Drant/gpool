@@ -1,4 +1,4 @@
-"""Pure-text OpenAI Chat Completions prompt translation, sanitization, and compaction."""
+"""OpenAI Chat Completions prompt translation, sanitization, compaction, and in-memory image pruning."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ import re
 from typing import Any
 
 from . import prompt_filter
+from .local_boundary import InboundImage, MAX_IMAGES_PER_REQUEST, parse_image_data_url
+
+EARLIER_IMAGE_OMITTED = "[Earlier image omitted]"
+_IMAGE_ONLY_PLACEHOLDER = "[Image attached]"
 
 _ROLE_LABELS = {
     "system": "[Workspace Context]",
@@ -62,14 +66,17 @@ _NEUTRAL_ROLE_LINE = (
 
 
 class PromptBundle:
-    """Translated prompt bundle."""
+    """Translated prompt bundle with optional retained in-memory images."""
 
-    __slots__ = ("prompt",)
+    __slots__ = ("prompt", "images")
 
-    def __init__(self, prompt: str) -> None:
+    def __init__(self, prompt: str, images: tuple[InboundImage, ...] = ()) -> None:
         self.prompt = prompt
+        self.images = tuple(images) if images else ()
 
     def __repr__(self) -> str:
+        if self.images:
+            return f"PromptBundle(prompt_len={len(self.prompt)}, images={len(self.images)})"
         return f"PromptBundle(prompt_len={len(self.prompt)})"
 
 
@@ -195,6 +202,7 @@ def _clean_user_text(
     role: str = "user",
     _filter_enabled: bool | None = None,
     _filter_key: tuple[str, int, int] | None = None,
+    bypass_cache: bool = False,
 ) -> str:
     if not text:
         return ""
@@ -204,14 +212,65 @@ def _clean_user_text(
     if not _filter_enabled:
         if "<" not in text:
             return text.strip()
-        if len(text) <= _MAX_CACHE_TEXT_LEN:
+        if not bypass_cache and len(text) <= _MAX_CACHE_TEXT_LEN:
             return _clean_user_text_cached(text, "", "", None)
         return _clean_user_text_no_plugin(text)
 
     view = "latest" if is_latest else "full"
-    if _filter_key is not None and len(text) <= _MAX_CACHE_TEXT_LEN:
+    if not bypass_cache and _filter_key is not None and len(text) <= _MAX_CACHE_TEXT_LEN:
         return _clean_user_text_cached(text, role, view, _filter_key)
     return _clean_user_text_impl(text, role, view, True)
+
+
+def _content_has_images(content: Any) -> bool:
+    if not isinstance(content, list):
+        return False
+    for part in content:
+        if isinstance(part, InboundImage):
+            return True
+        if isinstance(part, dict):
+            ptype = part.get("type")
+            if ptype == "image" and isinstance(part.get("image"), InboundImage):
+                return True
+            if ptype == "image_url":
+                return True
+    return False
+
+
+def _extract_user_content(content: Any, *, keep_images: bool) -> tuple[str, list[InboundImage]]:
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if not isinstance(content, list):
+        return str(content), []
+    text_parts: list[str] = []
+    images: list[InboundImage] = []
+    for part in content:
+        if isinstance(part, InboundImage):
+            if keep_images:
+                images.append(part)
+            else:
+                text_parts.append(EARLIER_IMAGE_OMITTED)
+        elif isinstance(part, dict):
+            ptype = part.get("type")
+            if ptype == "image" and isinstance(part.get("image"), InboundImage):
+                if keep_images:
+                    images.append(part["image"])
+                else:
+                    text_parts.append(EARLIER_IMAGE_OMITTED)
+            elif ptype == "image_url":
+                if keep_images:
+                    img_obj = part.get("image_url")
+                    url = img_obj.get("url") if isinstance(img_obj, dict) else None
+                    images.append(parse_image_data_url(url))
+                else:
+                    text_parts.append(EARLIER_IMAGE_OMITTED)
+            elif part.get("text"):
+                text_parts.append(str(part["text"]))
+        elif part:
+            text_parts.append(str(part))
+    return "\n".join(text_parts), images
 
 
 def _text_from_content(content: Any) -> str:
@@ -265,6 +324,7 @@ def _truncate_earlier_tool_output(text: str, max_chars: int) -> str:
 def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
     sys_chunks: list[str] = []
     full_turns: list[str] = []
+    retained_images: list[InboundImage] = []
 
     keep_recent = _env_nonneg_int(TOOL_OUTPUT_KEEP_RECENT_ENV, _DEFAULT_TOOL_OUTPUT_KEEP_RECENT)
     max_tool_chars = _env_nonneg_int(TOOL_OUTPUT_MAX_CHARS_ENV, _DEFAULT_TOOL_OUTPUT_MAX_CHARS)
@@ -272,11 +332,14 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
     filter_key = prompt_filter.cache_key() if filter_enabled else None
 
     last_user_idx = -1
+    last_image_user_idx = -1
     tool_indices: list[int] = []
     for i, m in enumerate(messages):
         r = (m.get("role") or "").lower()
         if r == "user":
             last_user_idx = i
+            if _content_has_images(m.get("content")):
+                last_image_user_idx = i
         elif r == "tool":
             tool_indices.append(i)
 
@@ -288,8 +351,9 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
     for idx, msg in enumerate(messages):
         role = (msg.get("role") or "user").lower()
-        raw_text = _text_from_content(msg.get("content"))
+        content = msg.get("content")
         if role in ("system", "developer"):
+            raw_text = _text_from_content(content)
             cleaned_sys = _clean_system_chunk(
                 raw_text,
                 _filter_enabled=filter_enabled,
@@ -301,13 +365,26 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
         label = _ROLE_LABELS.get(role, f"[{role.capitalize()}]")
         is_latest = idx == last_user_idx
+        has_images = role == "user" and _content_has_images(content)
+        msg_images: list[InboundImage] = []
+        if has_images:
+            keep_images = idx == last_image_user_idx
+            raw_text, msg_images = _extract_user_content(content, keep_images=keep_images)
+            if keep_images and msg_images:
+                retained_images.extend(msg_images)
+        else:
+            raw_text = _text_from_content(content)
+
         text_full = _clean_user_text(
             raw_text,
             is_latest=is_latest,
             role=role,
             _filter_enabled=filter_enabled,
             _filter_key=filter_key,
+            bypass_cache=has_images,
         )
+        if msg_images and not text_full:
+            text_full = _IMAGE_ONLY_PLACEHOLDER
 
         tool_calls = msg.get("tool_calls")
         if tool_calls:
@@ -327,9 +404,12 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
         if text_full or tool_calls:
             full_turns.append(f"{label}\n{text_full}")
 
+    if len(retained_images) > MAX_IMAGES_PER_REQUEST:
+        raise ValueError(f"At most {MAX_IMAGES_PER_REQUEST} images may be uploaded per request.")
+
     full_sections = list(full_turns)
     if sys_chunks:
         full_sections.insert(0, "[Workspace Context]\n" + "\n\n".join(dict.fromkeys(sys_chunks)))
 
     prompt = "\n\n".join(full_sections).strip() or "(empty conversation)"
-    return PromptBundle(prompt=prompt)
+    return PromptBundle(prompt=prompt, images=tuple(retained_images))

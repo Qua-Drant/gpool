@@ -2,7 +2,8 @@
 # AGPL-3.0 §5(a) summary: Added TOOL_FLAG_INDEX / MODEL_TOOL_FLAGS (StreamGenerate field 49=40 for 4 Neon
 # and 4 Carbon), TOOL_FLAG_REQUIRING_TEMP_CLEANUP, temporary-chat memory-isolation constants
 # (TEMPORARY_MEMORY_FLAG_INDEX=68, MODEL_HEADER_TEMPORARY_FLAG_INDEX=7), optional temporary flag
-# support in build_model_header, and removed deprecated Model enum, loguru import, and unused RPC/Field/Endpoint constants.
+# support in build_model_header, Endpoint.UPLOAD and Headers.UPLOAD for zero-disk in-memory image
+# uploads, and removed deprecated Model enum, loguru import, and unused RPC/Field/Endpoint constants.
 import re
 from enum import Enum, IntEnum, StrEnum
 
@@ -86,6 +87,7 @@ class Endpoint(StrEnum):
     INIT = "https://gemini.google.com/app"
     GENERATE = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
     ROTATE_COOKIES = "https://accounts.google.com/RotateCookies"
+    UPLOAD = "https://content-push.googleapis.com/upload"
     BATCH_EXEC = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
 
 
@@ -116,6 +118,9 @@ _ROTATE_COOKIES_HEADERS = {
     "Content-Type": "application/json",
     "Origin": "https://accounts.google.com",
 }
+_UPLOAD_HEADERS = {
+    "X-Tenant-Id": "bard-storage",
+}
 _BATCH_EXEC_HEADERS = {
     MODEL_HEADER_KEY: "[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]",
     "x-goog-ext-73010989-jspb": "[0]",
@@ -127,6 +132,7 @@ class Headers(Enum):
     SAME_DOMAIN = _SAME_DOMAIN_HEADERS
     GEMINI = _GEMINI_HEADERS
     ROTATE_COOKIES = _ROTATE_COOKIES_HEADERS
+    UPLOAD = _UPLOAD_HEADERS
     BATCH_EXEC = _BATCH_EXEC_HEADERS
 
 

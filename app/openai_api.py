@@ -148,6 +148,8 @@ def _try_local_title(messages: list[dict], tools_active: bool) -> str | None:
     saving 50% of upstream quota calls and avoiding Google's per-account anti-burst queue delay."""
     if tools_active or len(messages) < 2:
         return None
+    if any(isinstance(m.get("content"), list) for m in messages):
+        return None
     sys_text = "\n".join(
         str(m.get("content") or "") for m in messages if m.get("role") in ("system", "developer")
     )
@@ -327,8 +329,12 @@ async def list_models_scoped(scope: str, request: Request) -> dict:
     return await _list_models_impl(request, path_scope=scope)
 
 
-def estimate_tokens(*parts: str) -> int:
-    """Conservatively estimate token count for mixed English/code/CJK text as a non-negative integer."""
+IMAGE_TOKEN_ESTIMATE = 300
+
+
+def estimate_tokens(*parts: str, image_count: int = 0) -> int:
+    """Conservatively estimate token count for mixed English/code/CJK text and attached images."""
+    image_tokens = max(0, int(image_count)) * IMAGE_TOKEN_ESTIMATE
     ascii_half = 0
     extra_bytes = 0
     for part in parts:
@@ -344,10 +350,10 @@ def estimate_tokens(*parts: str) -> int:
             extra_bytes += ex
             ascii_half += max(0, 2 * eff_len - ex)
     if ascii_half <= 0 and extra_bytes <= 0:
-        return 0
+        return image_tokens
     if extra_bytes <= 0:
-        return (ascii_half // 2 + 2) // 3
-    return (5 * ascii_half + 18 * extra_bytes + 29) // 30
+        return (ascii_half // 2 + 2) // 3 + image_tokens
+    return (5 * ascii_half + 18 * extra_bytes + 29) // 30 + image_tokens
 
 
 def _usage_payload(prompt_tokens: int, completion_tokens: int) -> dict[str, int]:
@@ -364,7 +370,8 @@ def _estimate_prompt_tokens(bundle, tools: ToolContext) -> int:
     parts = [bundle.prompt]
     if tools.active:
         parts.append(_build_neutral_tool_catalog(tools.specs, tools.choice))
-    return estimate_tokens(*parts)
+    images = getattr(bundle, "images", ()) or ()
+    return estimate_tokens(*parts, image_count=len(images))
 
 
 def _estimate_completion_tokens(result) -> int:
@@ -798,7 +805,10 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             )
         )
 
+    msg_count = len(body["messages"])
     bundle = messages_to_prompt(body["messages"])
+    # Release raw/pruned message blocks once translated so earlier-turn image bytes are not pinned during generation.
+    body.pop("messages", None)
     _surface_filter_warnings(service)
     if not bundle.prompt:
         raise UpstreamError("The request must contain plain text.", 400, "text_only")
@@ -820,7 +830,8 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "refusal_retry_from": "",
         "model": body["model"],
         "stream": bool(body.get("stream", False)),
-        "msgs": len(body["messages"]),
+        "msgs": msg_count,
+        "images": len(bundle.images),
         "prompt_chars": len(bundle.prompt),
         "wire_chars": len(bundle.prompt),
         "thought_chars": 0,

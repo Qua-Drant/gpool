@@ -1,5 +1,6 @@
 # Modified 2026-12-11 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
-# AGPL-3.0 §5(a) summary: Removed retired decorators, research, delta-parsing, and upload filename exports.
+# AGPL-3.0 §5(a) summary: Removed retired decorators, research, delta-parsing, and upload filename exports;
+# exported zero-disk in-memory upload_file_bytes helper alongside fail-closed upload_file stub.
 # flake8: noqa
 
 from .citation import citation_numbers, extract_citations
@@ -21,4 +22,4 @@ from .rotate_1psidts import (
     rotate_1psidts,
     save_cookies,
 )
-from .upload_file import upload_file
+from .upload_file import upload_file, upload_file_bytes

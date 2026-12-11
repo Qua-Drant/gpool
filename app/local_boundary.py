@@ -1,16 +1,93 @@
 from __future__ import annotations
 
+import base64
+import binascii
+from dataclasses import dataclass
+import hashlib
 import json
 import math
 import re
+from typing import Any
+
 from fastapi import HTTPException, Request
 import orjson
 
-MAX_BODY = 16 * 1024 * 1024
+MAX_BODY = 24 * 1024 * 1024
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMAGES_PER_REQUEST = 4
+_MAX_IMAGE_B64_LEN = ((MAX_IMAGE_BYTES + 2) // 3) * 4
+ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+IMAGE_MIME_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 MAX_TOOLS = 128
 NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 CONTENT_TYPE = re.compile(r"^application/json(?:\s*;.*)?$", re.I)
 _BAD_TEXT_CHARS_RE = re.compile(r"[\x00\ud800-\udfff]")
+_DATA_IMAGE_HEADER_RE = re.compile(r"^data:(image/[a-z0-9.+-]+);base64$", re.I)
+
+
+@dataclass(frozen=True, slots=True)
+class InboundImage:
+    """Immutable in-memory validated image payload."""
+
+    data: bytes
+    mime_type: str
+    sha256: str
+
+    def __repr__(self) -> str:
+        return (
+            f"InboundImage(mime_type={self.mime_type!r}, "
+            f"size={len(self.data)}, sha256={self.sha256[:12]!r})"
+        )
+
+
+def _matches_magic_bytes(data: bytes, mime_type: str) -> bool:
+    if mime_type == "image/png":
+        return len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime_type == "image/jpeg":
+        return len(data) >= 3 and data[:3] == b"\xff\xd8\xff"
+    if mime_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if mime_type == "image/gif":
+        return len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a")
+    return False
+
+
+def parse_image_data_url(url: Any) -> InboundImage:
+    """Strictly validate and decode a data:image/{png,jpeg,webp,gif};base64 URL purely in memory."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("Image URL must be a non-empty base64 data URI.")
+    header, sep, b64_payload = url.partition(",")
+    if not sep:
+        raise ValueError("Only base64 data:image/{png,jpeg,webp,gif} URLs are supported.")
+    match = _DATA_IMAGE_HEADER_RE.fullmatch(header)
+    if match is None:
+        raise ValueError("Only base64 data:image/{png,jpeg,webp,gif} URLs are supported.")
+    mime_type = match.group(1).lower()
+    if mime_type not in ALLOWED_IMAGE_MIMES:
+        raise ValueError(f"Unsupported image MIME type: {mime_type}.")
+    if not b64_payload:
+        raise ValueError("Image base64 payload must not be empty.")
+    if len(b64_payload) > _MAX_IMAGE_B64_LEN:
+        raise ValueError("Image exceeds the 8 MiB per-image limit.")
+    if not b64_payload.isascii():
+        raise ValueError("Invalid base64 image data.")
+    try:
+        raw = base64.b64decode(b64_payload, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("Invalid base64 image data.") from None
+    if not raw:
+        raise ValueError("Image data must not be empty.")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds the 8 MiB per-image limit.")
+    if not _matches_magic_bytes(raw, mime_type):
+        raise ValueError("Image binary header does not match declared MIME type.")
+    digest = hashlib.sha256(raw).hexdigest()
+    return InboundImage(data=raw, mime_type=mime_type, sha256=digest)
 
 
 def fail(status: int, code: str, message: str):
@@ -45,7 +122,12 @@ def decode_json(text: str | bytes | bytearray | memoryview):
         return json.loads(s, parse_constant=reject_constant)
 
 
-def normalize_content(content, *, _no_surrogates: bool = False) -> str:
+def normalize_content(
+    content,
+    *,
+    role: str = "user",
+    _no_surrogates: bool = False,
+) -> str | list[dict[str, Any]]:
     if content is None:
         return ""
     cleaned = clean_text(content, _no_surrogates=_no_surrogates)
@@ -53,18 +135,36 @@ def normalize_content(content, *, _no_surrogates: bool = False) -> str:
         return cleaned
     if isinstance(content, list):
         parts: list[str] = []
+        blocks: list[dict[str, Any]] = []
+        has_image = False
         for part in content:
             if isinstance(part, str):
-                parts.append(clean_text(part, _no_surrogates=_no_surrogates) or "")
+                text = clean_text(part, _no_surrogates=_no_surrogates) or ""
+                parts.append(text)
+                blocks.append({"type": "text", "text": text})
             elif isinstance(part, dict):
                 ptype = part.get("type", "text")
                 if ptype in ("text", "input_text", "output_text") and isinstance(part.get("text"), str):
-                    parts.append(clean_text(part["text"], _no_surrogates=_no_surrogates) or "")
+                    text = clean_text(part["text"], _no_surrogates=_no_surrogates) or ""
+                    parts.append(text)
+                    blocks.append({"type": "text", "text": text})
+                elif ptype == "image_url":
+                    if role != "user":
+                        reject("Image content blocks are only supported for user messages.")
+                    image_obj = part.get("image_url")
+                    if not isinstance(image_obj, dict) or not isinstance(image_obj.get("url"), str):
+                        reject("Malformed image_url content block.")
+                    try:
+                        inbound = parse_image_data_url(image_obj["url"])
+                    except ValueError as exc:
+                        reject(str(exc))
+                    has_image = True
+                    blocks.append({"type": "image", "image": inbound})
                 else:
-                    reject("Only text content blocks are supported.")
+                    reject("Only text and user data:image/* image_url content blocks are supported.")
             else:
                 reject("Invalid message content block.")
-        return "\n".join(parts)
+        return blocks if has_image else "\n".join(parts)
     reject("Invalid message content.")
 
 
@@ -146,6 +246,7 @@ async def validated_body(request: Request) -> dict:
     if not isinstance(messages, list) or not messages:
         reject("Field 'messages' must be a non-empty list.")
 
+    last_image_turn_count = 0
     for message in messages:
         if not isinstance(message, dict):
             reject("Each message must be an object.")
@@ -162,9 +263,20 @@ async def validated_body(request: Request) -> dict:
         if content is None and role == "assistant" and calls:
             message["content"] = None
         else:
-            message["content"] = normalize_content(content, _no_surrogates=used_orjson)
+            normalized = normalize_content(content, role=role, _no_surrogates=used_orjson)
+            message["content"] = normalized
+            if role == "user" and isinstance(normalized, list):
+                img_count = sum(
+                    1
+                    for item in normalized
+                    if isinstance(item, dict) and item.get("type") == "image"
+                )
+                if img_count > 0:
+                    last_image_turn_count = img_count
         if role == "tool":
             call_id = message.get("tool_call_id")
             if not isinstance(call_id, str) or not call_id:
                 reject("Tool result message requires tool_call_id.")
+    if last_image_turn_count > MAX_IMAGES_PER_REQUEST:
+        reject(f"At most {MAX_IMAGES_PER_REQUEST} images may be uploaded per request.")
     return body
