@@ -75,18 +75,90 @@ def test_offline_probe_uses_checkout_vendor_even_with_stale_shadow(tmp_path: Pat
     assert data["production_mode_with_missing_cookies"] is True
 
 
-def test_setup_script_installs_editable_vendor_after_gpool():
-    script = (REPO_ROOT / "scripts" / "setup.ps1").read_text(encoding="utf-8")
-    gpool_idx = script.find('-e "${RepoRoot}[dev]"')
-    vendor_idx = script.find("-e $VendorDir")
-    assert gpool_idx != -1, "missing editable gpool install in setup.ps1"
-    assert vendor_idx != -1, "missing editable vendor install in setup.ps1"
-    assert vendor_idx > gpool_idx, (
-        "editable vendor install must run after gpool[dev], otherwise pyproject.toml's "
-        "direct-URL dependency overwrites it with a static site-packages copy"
+def test_pyproject_packages_vendor_directly_without_direct_url_and_slims_deps():
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = data.get("project", {}).get("dependencies", [])
+    dev_deps = data.get("project", {}).get("optional-dependencies", {}).get("dev", [])
+    hatch_meta = data.get("tool", {}).get("hatch", {}).get("metadata", {})
+    wheel_packages = data.get("tool", {}).get("hatch", {}).get("build", {}).get("targets", {}).get("wheel", {}).get("packages", [])
+
+    # Root-cause fix: no direct URL gemini-webapi dependency that can overwrite vendor/ in site-packages
+    assert not any("gemini-webapi" in dep.lower() or "@" in dep for dep in deps), deps
+    assert not hatch_meta.get("allow-direct-references"), hatch_meta
+    assert "app" in wheel_packages
+    assert "vendor/gemini_webapi" in wheel_packages
+
+    # Runtime dependency slimming: httpx moves to [dev], uvicorn drops [standard] extras
+    assert not any(dep.lower().startswith("httpx") for dep in deps), deps
+    assert any(dep.lower().startswith("httpx") for dep in dev_deps), dev_deps
+    assert not any("uvicorn[standard]" in dep.lower() for dep in deps), deps
+    assert any(dep.startswith("uvicorn>=") or dep.startswith("uvicorn==") for dep in deps), deps
+
+
+def test_setup_script_single_step_install_and_legacy_vendor_cleanup():
+    setup_path = REPO_ROOT / "scripts" / "setup.ps1"
+    script = setup_path.read_text(encoding="utf-8")
+
+    # Single-step editable install of gpool[dev], no legacy two-step -e $VendorDir workaround
+    assert '-e "${RepoRoot}[dev]"' in script
+    assert "-e $VendorDir" not in script
+
+    # Must detect and safely uninstall any legacy standalone gemini-webapi distribution before installing
+    uninstall_idx = script.find("pip uninstall")
+    install_idx = script.find('-e "${RepoRoot}[dev]"')
+    assert uninstall_idx != -1, "setup.ps1 must uninstall legacy standalone gemini-webapi distribution when present"
+    assert "gemini-webapi" in script[uninstall_idx : uninstall_idx + 120]
+    assert uninstall_idx < install_idx
+
+    # Deterministic Windows PowerShell 5.1 AST syntax verification
+    cmd = (
+        "$errs = $null; "
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{setup_path}', [ref]$null, [ref]$errs); "
+        "if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
     )
-    vendor_line = next(ln for ln in script.splitlines() if "-e $VendorDir" in ln)
-    assert "--no-deps" in vendor_line
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", cmd],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_ci_workflow_is_zero_credential_offline_windows_py312():
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    assert ci_path.is_file(), "missing .github/workflows/ci.yml"
+    text = ci_path.read_text(encoding="utf-8")
+
+    assert "push:" in text and "pull_request:" in text
+    assert "contents: read" in text
+    assert "write" not in text.lower().split("permissions:", 1)[1].splitlines()[1]
+    assert "runs-on: windows-latest" in text
+    assert '"3.12"' in text or "'3.12'" in text
+    assert '-e ".[dev]"' in text
+    assert "-e .\\vendor" not in text and "-e ./vendor" not in text
+    assert "gemini_webapi.__file__" in text
+    assert "pytest -q" in text
+    assert "python -B -m app --offline-probe" in text
+    assert "python scripts/check_sanitized.py" in text
+    assert "Start-GeminiPool.ps1" in text and "scripts/setup.ps1" in text
+    assert "secrets." not in text
+
+
+def test_readmes_document_single_step_install_and_prompt_filter_hot_reload():
+    en = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    zh = (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+
+    for doc in (en, zh):
+        assert "--no-deps -e .\\vendor" not in doc
+        assert '-e ".[dev]"' in doc
+
+    # S1: edits to the configured plugin file hot-reload on next request; restart only when changing env var path
+    assert "restart `gpool` after edits" not in en
+    assert "next request" in en and "GPOOL_PROMPT_FILTER" in en
+    assert "修改插件后需重启网关" not in zh
+    assert "下一次请求自动热生效" in zh and "仅切换环境变量路径时需重启" in zh
 
 
 def test_pyproject_pytest_pythonpath_includes_vendor():

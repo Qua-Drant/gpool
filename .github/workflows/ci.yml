@@ -1,0 +1,77 @@
+name: Offline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  offline-checks:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+
+      - name: Install gpool and dev dependencies (single-step editable)
+        run: python -m pip install --disable-pip-version-check -e ".[dev]"
+
+      - name: Verify vendored gemini_webapi resolves to checkout vendor/
+        working-directory: ${{ runner.temp }}
+        run: |
+          @'
+          import os
+          from pathlib import Path
+          import gemini_webapi
+
+          expected = (Path(os.environ["GITHUB_WORKSPACE"]) / "vendor" / "gemini_webapi" / "__init__.py").resolve()
+          actual = Path(gemini_webapi.__file__).resolve()
+          assert actual == expected, f"Expected {expected}, got {actual}"
+          print(f"[OK] gemini_webapi.__file__ -> {actual}")
+          '@ | python -B -
+
+      - name: Run unit and integration tests
+        run: pytest -q
+
+      - name: Run offline loopback probe
+        run: python -B -m app --offline-probe
+
+      - name: Run repository sanitization gate
+        run: python scripts/check_sanitized.py
+
+      - name: Validate PowerShell AST
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($file in @("Start-GeminiPool.ps1", "scripts/setup.ps1")) {
+              $fullPath = (Resolve-Path -LiteralPath $file).Path
+              $tokens = $null
+              $errors = $null
+              $null = [System.Management.Automation.Language.Parser]::ParseFile($fullPath, [ref]$tokens, [ref]$errors)
+              if ($errors -and $errors.Count -gt 0) {
+                  foreach ($err in $errors) {
+                      Write-Error "$($file):$($err.Extent.StartLineNumber): $($err.Message)"
+                  }
+                  exit 1
+              }
+              Write-Host "[OK] PowerShell AST clean: $file"
+          }

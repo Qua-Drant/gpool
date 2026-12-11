@@ -28,7 +28,7 @@ cd gpool
 .\scripts\setup.ps1
 ```
 
-`.\scripts\setup.ps1` creates `.venv`, installs `gpool` with `dev` test dependencies, and installs the hardened local `.\vendor` (`gemini-webapi`) package in editable mode. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` and `--no-deps -e .\vendor`.)*
+`.\scripts\setup.ps1` creates `.venv`, removes any legacy standalone `gemini-webapi` distribution if present, and performs a single-step editable install of `gpool` (which directly maps both `app` and the hardened local `.\vendor\gemini_webapi`) with `dev` test dependencies. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`.)*
 
 ### 2. First Launch & Isolated Chrome Sign-In
 
@@ -188,12 +188,12 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 | `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` | *(unset)* | Optional comma-separated per-account concurrency caps (`alias=1..4`, case-insensitive, e.g. `batch=1`; caps both standard routing and single-account adaptive recovery; invalid or non-positive entries log a warning and are ignored). |
 | `GPOOL_TOOL_OUTPUT_KEEP_RECENT` | `3` | Number of most recent tool outputs kept verbatim when translating long conversations; earlier oversized tool outputs are head/tail-truncated. Set `<= 0` (e.g. `0`) to disable truncation. |
 | `GPOOL_TOOL_OUTPUT_MAX_CHARS` | `3600` | Character threshold and cap for head/tail-truncating older tool outputs outside `GPOOL_TOOL_OUTPUT_KEEP_RECENT` (keeps up to 1500 head and 1500 tail chars plus an omission marker). Set `<= 0` to disable truncation. |
-| `GPOOL_PROMPT_FILTER` | *(unset)* | Optional path to a local `.py` prompt filter plugin loaded at startup. |
+| `GPOOL_PROMPT_FILTER` | *(unset)* | Optional path to a local `.py` prompt filter plugin. |
 
 <details>
 <summary>Optional: Local Prompt Filter Plugin Hooks (<code>GPOOL_PROMPT_FILTER</code>)</summary>
 
-Point `GPOOL_PROMPT_FILTER` to a trusted local `.py` file implementing any of these optional hooks (errors log one warning and pass text through unchanged; restart `gpool` after edits):
+Point `GPOOL_PROMPT_FILTER` to a trusted local `.py` file implementing any of these optional hooks (errors log one warning and pass text through unchanged; edits to the configured plugin file take effect automatically on the next request, and a restart is only needed when changing the `GPOOL_PROMPT_FILTER` path):
 
 | Hook | Input | Return |
 | --- | --- | --- |
