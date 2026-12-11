@@ -563,6 +563,8 @@ async def chat_frames(
                 note_parts.append("cache")
             if diag.get("status") == "tool_calls":
                 note_parts.append("tool")
+            if diag.get("refusal_unresolved"):
+                note_parts.append("refusal")
             tokens_est = max(1, (int(diag.get("wire_chars") or 0) + emitted + emitted_thoughts) // 3)
             service.finish_request(
                 req_id,
@@ -626,6 +628,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             "thought_chars": 0,
             "tools": [],
             "refusal_retried": False,
+            "refusal_unresolved": False,
             "tool_quota_retried": False,
             "ttft_s": 0.0,
             "total_s": 0.0,
@@ -686,6 +689,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "cache_hit": False,
         "tools": [s.name for s in tools.specs[:32]],
         "refusal_retried": False,
+        "refusal_unresolved": False,
         "tool_quota_retried": False,
         "ttft_s": None,
         "total_s": None,
@@ -758,6 +762,8 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                     note_parts.append(f"切号成功<-{diag['failover_from']}")
                 elif diag.get("cache_hit"):
                     note_parts.append("cache")
+                if diag.get("refusal_unresolved"):
+                    note_parts.append("refusal")
                 tokens_est = max(1, (int(diag.get("wire_chars") or 0) + int(diag.get("thought_chars") or 0)) // 3)
                 service.finish_request(
                     req_id,

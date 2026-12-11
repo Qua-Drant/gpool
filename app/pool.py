@@ -33,15 +33,27 @@ FAILOVER_ELIGIBLE_CODES = frozenset({
 })
 
 UPSTREAM_ERROR_1155_CODE = 1155
+UPSTREAM_ERROR_1211_CODE = 1211
 UPSTREAM_1155_COOLDOWN_THRESHOLD = 2
+UPSTREAM_1211_COOLDOWN_THRESHOLD = 2
 UPSTREAM_GENERIC_COOLDOWN_THRESHOLD = 3
 UPSTREAM_1155_COOLDOWN_S = 120.0
+UPSTREAM_1211_FIRST_COOLDOWN_S = 20.0
+UPSTREAM_1211_COOLDOWN_S = 120.0
 UPSTREAM_GENERIC_COOLDOWN_S = 90.0
 UPSTREAM_503_BACKOFF_BASE_S = 8.0
 UPSTREAM_503_BACKOFF_MAX_S = 60.0
 UPSTREAM_503_COOLDOWN_REASON = "503 过载"
+UPSTREAM_1211_FIRST_COOLDOWN_REASON = "1211退避"
+UPSTREAM_1211_RENEW_COOLDOWN_REASON = "连续1211·需续期"
 RENEW_TRIGGER_CODES = frozenset({"session_expired", "auth_error"})
-UPSTREAM_COOLDOWN_REASONS = frozenset({"连续1155·需续期", "连续上游报错", UPSTREAM_503_COOLDOWN_REASON})
+UPSTREAM_COOLDOWN_REASONS = frozenset({
+    "连续1155·需续期",
+    UPSTREAM_1211_FIRST_COOLDOWN_REASON,
+    UPSTREAM_1211_RENEW_COOLDOWN_REASON,
+    "连续上游报错",
+    UPSTREAM_503_COOLDOWN_REASON,
+})
 _DISCONNECT_POLL_S = 0.2
 
 
@@ -73,6 +85,7 @@ class AccountSlot:
     last_error: str = ""
     consecutive_upstream_errors: int = 0
     consecutive_error_1155: int = 0
+    consecutive_error_1211: int = 0
     consecutive_503: int = 0
     last_error_code: int | None = None
     needs_renew: bool = False
@@ -87,6 +100,7 @@ class AccountSlot:
         self.last_error = ""
         self.consecutive_upstream_errors = 0
         self.consecutive_error_1155 = 0
+        self.consecutive_error_1211 = 0
         self.consecutive_503 = 0
         self.last_error_code = None
         self.needs_renew = False
@@ -914,7 +928,7 @@ class AccountPool:
         notice = self.last_notice or ""
         if not alias or alias not in notice:
             return False
-        return any(tag in notice for tag in ("建议续期", "连续1155", "连续上游报错", "503 过载"))
+        return any(tag in notice for tag in ("建议续期", "连续1155", "连续1211", "1211退避", "上游 1211", "连续上游报错", "503 过载"))
 
     def record_upstream_success(self, alias: str, *, expected_error_epoch: int | None = None) -> bool:
         """Reset error counters, upstream cooldown, and renew hint if no newer fault occurred since start."""
@@ -966,7 +980,11 @@ class AccountPool:
         slot.service.cooldown_until = max(prev_until, target_until)
         if slot.needs_renew:
             if not slot.service.cooldown_reason:
-                slot.service.cooldown_reason = "连续1155·需续期"
+                slot.service.cooldown_reason = (
+                    UPSTREAM_1211_RENEW_COOLDOWN_REASON
+                    if "1211" in (slot.renew_reason or "")
+                    else "连续1155·需续期"
+                )
         elif prev_until > target_until and slot.service.cooldown_reason:
             pass
         else:
@@ -994,26 +1012,69 @@ class AccountPool:
         slot.last_error = format_safe_upstream_error(err_code, http_code)
         if err_code == UPSTREAM_ERROR_1155_CODE:
             slot.consecutive_error_1155 += 1
+            slot.consecutive_error_1211 = 0
+        elif err_code == UPSTREAM_ERROR_1211_CODE:
+            slot.consecutive_error_1211 += 1
+            slot.consecutive_error_1155 = 0
         else:
             slot.consecutive_error_1155 = 0
+            slot.consecutive_error_1211 = 0
 
         now = time.monotonic()
+        prev_until = slot.service.cooldown_until
         if slot.consecutive_error_1155 >= UPSTREAM_1155_COOLDOWN_THRESHOLD:
-            slot.service.cooldown_until = max(slot.service.cooldown_until, now + UPSTREAM_1155_COOLDOWN_S)
+            slot.service.cooldown_until = max(prev_until, now + UPSTREAM_1155_COOLDOWN_S)
             slot.service.cooldown_reason = "连续1155·需续期"
             slot.needs_renew = True
             slot.renew_reason = "连续1155报错"
             self.last_notice = f"{slot.alias} 连续1155报错已冷却，建议续期: {slot.alias} (↑/↓选中按 F2)"
+            self._notify_scheduler()
+            return True
+
+        if slot.consecutive_error_1211 >= UPSTREAM_1211_COOLDOWN_THRESHOLD:
+            slot.service.cooldown_until = max(prev_until, now + UPSTREAM_1211_COOLDOWN_S)
+            slot.service.cooldown_reason = UPSTREAM_1211_RENEW_COOLDOWN_REASON
+            slot.needs_renew = True
+            slot.renew_reason = "连续1211报错"
+            self.last_notice = f"{slot.alias} 连续1211报错已冷却，建议续期: {slot.alias} (↑/↓选中按 F2)"
+            self._notify_scheduler()
+            return True
+
+        if slot.consecutive_error_1211 == 1:
+            target_until = now + UPSTREAM_1211_FIRST_COOLDOWN_S
+            slot.service.cooldown_until = max(prev_until, target_until)
+            if slot.needs_renew:
+                if not slot.service.cooldown_reason:
+                    slot.service.cooldown_reason = (
+                        UPSTREAM_1211_RENEW_COOLDOWN_REASON
+                        if "1211" in (slot.renew_reason or "")
+                        else "连续1155·需续期"
+                    )
+            elif prev_until > target_until and slot.service.cooldown_reason:
+                pass
+            else:
+                slot.service.cooldown_reason = UPSTREAM_1211_FIRST_COOLDOWN_REASON
+                self.last_notice = f"{slot.alias} 上游 1211 报错，短退避 {int(UPSTREAM_1211_FIRST_COOLDOWN_S)}s 并切号"
+            self._notify_scheduler()
             return True
 
         if slot.consecutive_upstream_errors >= UPSTREAM_GENERIC_COOLDOWN_THRESHOLD:
-            slot.service.cooldown_until = max(slot.service.cooldown_until, now + UPSTREAM_GENERIC_COOLDOWN_S)
+            target_until = now + UPSTREAM_GENERIC_COOLDOWN_S
+            slot.service.cooldown_until = max(prev_until, target_until)
             if slot.needs_renew:
-                slot.service.cooldown_reason = "连续1155·需续期"
-                self.last_notice = f"{slot.alias} 连续1155报错已冷却，建议续期: {slot.alias} (↑/↓选中按 F2)"
+                if not slot.service.cooldown_reason:
+                    slot.service.cooldown_reason = (
+                        UPSTREAM_1211_RENEW_COOLDOWN_REASON
+                        if "1211" in (slot.renew_reason or "")
+                        else "连续1155·需续期"
+                    )
+                self.last_notice = f"{slot.alias} {slot.renew_reason or '连续上游报错'}已冷却，建议续期: {slot.alias} (↑/↓选中按 F2)"
+            elif prev_until > target_until and slot.service.cooldown_reason:
+                pass
             else:
                 slot.service.cooldown_reason = "连续上游报错"
                 self.last_notice = f"{slot.alias} 连续上游报错已冷却 {int(UPSTREAM_GENERIC_COOLDOWN_S)}s"
+            self._notify_scheduler()
             return True
 
         return False
@@ -1045,7 +1106,14 @@ class AccountPool:
         elif error_code == "upstream_error":
             if failed.service.cooldown_remaining_s() == 0:
                 failed.service.cooldown_until = now + UPSTREAM_GENERIC_COOLDOWN_S
-                failed.service.cooldown_reason = "连续1155·需续期" if failed.needs_renew else "连续上游报错"
+                if failed.needs_renew:
+                    failed.service.cooldown_reason = (
+                        UPSTREAM_1211_RENEW_COOLDOWN_REASON
+                        if "1211" in (failed.renew_reason or "")
+                        else "连续1155·需续期"
+                    )
+                else:
+                    failed.service.cooldown_reason = "连续上游报错"
             if not failed.last_error:
                 failed.last_error = "upstream_error"
         else:

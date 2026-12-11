@@ -22,7 +22,7 @@ from .errors import UpstreamError, classify_upstream, error_numbers, error_type_
 from .gemini_service import GeminiService
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
-from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1155_CODE
+from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE
 from .tools import ParsedToolCall, ToolChoice, ToolSpec, build_tool_instructions, parse_tool_calls
 from .translation import PromptBundle, _mask_sys_paths, _turn_digest
 
@@ -56,30 +56,33 @@ _REFUSAL_PREFIXES = (
     "i'm sorry, i can't fulfill",
     "i'm sorry, but i can't fulfill",
     "sorry, i can't fulfill",
+    "i encountered an error doing what you asked",
+    "i seem to be encountering an error",
 )
+_REFUSAL_MAX_CHARS = 240
 
 _TOOL_QUOTA_BUFFER_CHARS = 180
 _TOOL_QUOTA_HEAD_WINDOW = 220
 _TOOL_QUOTA_HINT_RE = re.compile(
-    r"(?:工具调用|剩余\s*0|额度为\s*0|上限|用尽|用完|耗尽|tool[- ]?call|search call|no longer permitted|quota|allowance|execution limit)",
+    r"(?:工具调用|剩余\s*0|额度为\s*0|上限|用尽|用完|耗尽|tool[-_ ]?call|search call|no longer permitted|no remaining|quota|allowance|execution limit)",
     re.I,
 )
 _TOOL_QUOTA_META_RE = re.compile(
-    r"(?:[「\"`'][^」\"`'\n]{0,40}(?:工具调用|tool[- ]?call|quota|limit)[^」\"`'\n]{0,40}[」\"`']"
-    r"|(?:误判|误认为|检测|排查|修复方案|并非|不是.{0,12}导致的|detect(?:or)?|regex|pattern|false\s+refusal|hallucinat))",
+    r"(?:[「\"'][^」\"'\n]{0,40}(?:工具调用|tool[-_ ]?call|quota|limit)[^」\"'\n]{0,40}[」\"']"
+    r"|(?:误判|误认为|误拒答|修复方案|并非|不是.{0,12}导致的|(?:检测|排查).{0,12}(?:误判|误拒答|拒答|额度误判)|detect(?:or)?|false\s+refusal|hallucinat|regex.{0,16}(?:detect|match|pattern|filter)))",
     re.I,
 )
 _FALSE_TOOL_QUOTA_ZH_RE = re.compile(
-    r"(?:(?:当前|本轮|本次|此)?(?:会话|运行环境)?工具调用(?:额度|次数|配额|上限)\s*"
+    r"(?:(?:当前|本轮|本次|此)?(?:会话|运行环境)?\s*(?:工具调用|`?tool[-_ ]?call`?\s*)(?:额度|次数|配额|上限)\s*"
     r"(?:已达上限|已达到上限|已用尽|已用完|已耗尽|为\s*0|归零)"
-    r"|工具调用(?:额度|次数|配额)[^。\n]{0,16}(?:剩余\s*0\s*次?|为\s*0|已达上限|已用尽|已用完|已耗尽))",
+    r"|(?:工具调用|`?tool[-_ ]?call`?\s*)(?:额度|次数|配额)[^。\n]{0,16}(?:剩余\s*0\s*次?|为\s*0|已达上限|已用尽|已用完|已耗尽))",
     re.I,
 )
 _FALSE_TOOL_QUOTA_EN_RE = re.compile(
-    r"(?:(?:execution|tool[- ]?call|tool|search)\s+(?:quota|limit|allowance|budget)\b[^.\n]{0,64}\b(?:reached|exhausted|exceeded|depleted|0|zero)\b"
-    r"|\b(?:0|zero)\s+remaining\s+(?:search|tool)(?:\s+or\s+(?:search|tool))?\s+calls?\b"
+    r"(?:(?:execution|tool[-_ ]?call|tool|search)\s+(?:quota|limit|allowance|budget)\b[^.\n]{0,64}\b(?:reached|exhausted|exceeded|depleted|0|zero)\b"
+    r"|\b(?:0|zero|no)\s+remaining\s+(?:search|tool)(?:\s+or\s+(?:search|tool))?\s+calls?\b"
     r"|\bfurther\s+tool(?:\s+and\s+search)?\s+calls?\s+are\s+no\s+longer\s+(?:permitted|allowed)\b"
-    r"|\b(?:reached|hit|exhausted|exceeded)\s+(?:the\s+|my\s+|our\s+)?(?:current\s+|session\s+|turn\s+)?(?:tool[- ]?call|tool|execution|search)\s+(?:quota|limit|allowance|cap)\b)",
+    r"|\b(?:reached|hit|exhausted|exceeded)\s+(?:the\s+|my\s+|our\s+|your\s+)?(?:current\s+|session\s+|turn\s+)?(?:tool[-_ ]?call|tool|execution|search)\s+(?:quota|limit|allowance|cap)\b)",
     re.I,
 )
 _TOOL_PROTOCOL_BOUNDARY_NOTE = (
@@ -135,14 +138,24 @@ _TOOL_CATALOG_CACHE: OrderedDict[Any, str] = OrderedDict()
 _TOOL_CATALOG_CACHE_MAX = 64
 
 
-def _is_refusal(text: str) -> bool:
+def _is_refusal(text: str, thoughts: str = "") -> bool:
+    if (thoughts or "").strip():
+        return False
     sample = (text or "").strip().lower()
-    return bool(sample) and any(sample.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
+    if not sample or len(sample) > _REFUSAL_MAX_CHARS:
+        return False
+    return any(sample.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
 
 
-def _might_be_refusal_prefix(text: str) -> bool:
+def _might_be_refusal_prefix(text: str, thoughts: str = "") -> bool:
+    if (thoughts or "").strip():
+        return False
     sample = (text or "").strip().lower()
-    return (not sample) or any(prefix.startswith(sample) for prefix in _REFUSAL_PREFIXES)
+    if not sample:
+        return True
+    if len(sample) > _REFUSAL_MAX_CHARS:
+        return False
+    return any(prefix.startswith(sample) or sample.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
 
 
 def _is_false_tool_quota_refusal(text: str) -> bool:
@@ -556,7 +569,7 @@ def _stale_chat_retryable(exc: BaseException) -> bool:
     if code in _NO_SAME_ACCOUNT_RETRY:
         return False
     err_code, http_status = error_numbers(exc)
-    return err_code != UPSTREAM_ERROR_1155_CODE and http_status != 503
+    return err_code not in (UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE) and http_status != 503
 
 
 def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
@@ -618,6 +631,10 @@ def _store_cached_chat(
     tools_active: bool = False,
     prefix_key: str = "",
 ) -> None:
+    if not result.tool_calls and _is_refusal(result.text, result.thoughts):
+        if prefix_key:
+            _evict_cached_chat(account_alias, model_name, prefix_key)
+        return
     if tools_active and not result.tool_calls and _is_false_tool_quota_refusal(result.text):
         if prefix_key:
             _evict_cached_chat(account_alias, model_name, prefix_key)
@@ -915,8 +932,10 @@ async def run_generation(
                             _note_error_type(diag, retry_exc)
                             raise
                     text, thoughts = check_output(service, output)
-                    if not extra_used and _is_refusal(text) and bundle.minimal_prompt:
+                    if not extra_used and _is_refusal(text, thoughts) and bundle.minimal_prompt:
                         extra_used = True
+                        if prefix_key:
+                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                         if diag is not None:
                             diag["refusal_retried"] = True
                             diag["cache_hit"] = False
@@ -955,6 +974,8 @@ async def run_generation(
                             final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
                     if diag is not None:
                         diag["thought_chars"] = len(final_res.thoughts)
+                        if not final_res.tool_calls and _is_refusal(final_res.text, final_res.thoughts):
+                            diag["refusal_unresolved"] = True
                     _note_stream_end(diag, chat_obj)
                     _store_cached_chat(
                         used_alias,
@@ -1112,7 +1133,6 @@ async def stream_generation(
                         result: GenerationResult | None = None
                         pending_first: GenerationResult | None = None
                         yielded_content = False
-                        refused_on_first = False
                         quota_refused = False
                         can_retry_minimal = retry_mode is None and bundle.can_build_minimal and not extra_used
                         can_retry_quota = retry_mode is None and tools.active and not extra_used
@@ -1164,17 +1184,14 @@ async def stream_generation(
                                         else (emitted_thoughts_prefix or thoughts)
                                     )
                                     result = GenerationResult(text, resolved, thoughts=combined_thoughts)
-                                    if can_retry_minimal and not yielded_content and not combined_thoughts.strip():
-                                        if _is_refusal(text) and bundle.minimal_prompt:
-                                            refused_on_first = True
-                                            extra_used = True
-                                            if diag is not None:
-                                                diag["refusal_retried"] = True
-                                                diag["minimal_chars"] = len(bundle.minimal_prompt)
-                                            break
-                                        if not quota_holding and _might_be_refusal_prefix(text):
-                                            pending_first = result
-                                            continue
+                                    if (
+                                        can_retry_minimal
+                                        and not yielded_content
+                                        and not _has_early_tool_fence(text)
+                                        and _might_be_refusal_prefix(text, combined_thoughts)
+                                    ):
+                                        pending_first = result
+                                        continue
                                     if quota_holding:
                                         if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
                                             local_thoughts_emitted = len(combined_thoughts)
@@ -1182,7 +1199,11 @@ async def stream_generation(
                                             yield (GenerationResult("", resolved, thoughts=combined_thoughts), False)
                                         if not text:
                                             continue
-                                        if _is_false_tool_quota_refusal(text) and not parse_tool_calls(text)[0]:
+                                        if (
+                                            _is_false_tool_quota_refusal(text)
+                                            and not _has_early_tool_fence(text)
+                                            and not parse_tool_calls(text)[0]
+                                        ):
                                             quota_refused = True
                                             extra_used = True
                                             if prefix_key:
@@ -1246,11 +1267,6 @@ async def stream_generation(
                                 _note_error_type(diag, retry_exc)
                                 raise
 
-                        if refused_on_first:
-                            if local_thoughts_emitted and result is not None:
-                                emitted_thoughts_prefix = result.thoughts
-                            retry_mode = "minimal"
-                            continue
                         if quota_refused:
                             if local_thoughts_emitted and result is not None:
                                 emitted_thoughts_prefix = result.thoughts
@@ -1261,6 +1277,25 @@ async def stream_generation(
                         if result is None:
                             raise ValueError("The upstream stream did not produce a reply.")
                         final_res = finalize_tools(result, tools)
+                        if (
+                            can_retry_minimal
+                            and not yielded_content
+                            and not extra_used
+                            and not final_res.tool_calls
+                            and _is_refusal(final_res.text, final_res.thoughts)
+                            and bundle.minimal_prompt
+                        ):
+                            extra_used = True
+                            if prefix_key:
+                                _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                            if diag is not None:
+                                diag["refusal_retried"] = True
+                                diag["cache_hit"] = False
+                                diag["minimal_chars"] = len(bundle.minimal_prompt)
+                            if local_thoughts_emitted:
+                                emitted_thoughts_prefix = final_res.thoughts
+                            retry_mode = "minimal"
+                            continue
                         if (
                             quota_holding
                             and can_retry_quota
@@ -1280,6 +1315,8 @@ async def stream_generation(
                             continue
                         if diag is not None:
                             diag["thought_chars"] = len(final_res.thoughts)
+                            if not final_res.tool_calls and _is_refusal(final_res.text, final_res.thoughts):
+                                diag["refusal_unresolved"] = True
                         _note_stream_end(diag, chat_obj)
                         _store_cached_chat(
                             used_alias,
