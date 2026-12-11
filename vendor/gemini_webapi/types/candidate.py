@@ -1,6 +1,6 @@
 # Modified 2026-12-10 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Added `&` precheck to Candidate.decode_html and IncrementalHtmlUnescaper
-# helper for lossless O(L) streaming HTML entity decoding.
+# helper for lossless O(L) streaming HTML entity decoding. Modified 2026-12-11: `error_card` flag.
 import html
 import re
 from textwrap import shorten
@@ -149,6 +149,9 @@ class Candidate(BaseModel):
         Research plan proposed by a deep research turn, if any.
     deep_research_document: `DeepResearchDocument`, optional
         Inline report document attached by a deep research turn, if any.
+    error_card: `bool`, optional
+        True when Gemini answered with an error card instead of a reply: the web app shows `text`
+        as a notice with a retry button.
 
     """
 
@@ -164,6 +167,7 @@ class Candidate(BaseModel):
     citations: list[Citation] = []
     deep_research_plan: DeepResearchPlan | None = None
     deep_research_document: DeepResearchDocument | None = None
+    error_card: bool = False
 
     def __str__(self) -> str:
         return shorten(self.text, width=100)

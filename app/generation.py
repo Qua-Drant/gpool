@@ -201,6 +201,27 @@ def _is_false_tool_quota_refusal(text: str) -> bool:
     return bool(_FALSE_TOOL_QUOTA_ZH_RE.search(head) or _FALSE_TOOL_QUOTA_EN_RE.search(head))
 
 
+def _output_error_card(output: Any) -> bool:
+    return getattr(output, "error_card", False) is True
+
+
+def _is_canned_reply(result: GenerationResult, thoughts: str | None = None) -> bool:
+    """An error card or a canned refusal sentence, either of which a fresh attempt may answer.
+
+    `thoughts` overrides `result.thoughts` when those carry thoughts from an earlier call.
+    """
+    if result.tool_calls:
+        return False
+    if result.error_card:
+        return True
+    return _is_refusal(result.text, result.thoughts if thoughts is None else thoughts)
+
+
+def _note_canned_reply(diag: dict[str, Any] | None, result: GenerationResult) -> None:
+    if diag is not None and result.error_card:
+        diag["error_card"] = True
+
+
 def _note_refusal_retry(diag: dict[str, Any] | None) -> None:
     if diag is not None:
         diag["refusal_retried"] = True
@@ -450,6 +471,8 @@ class GenerationResult:
     resolved: ResolvedModel
     thoughts: str = ""
     tool_calls: list[ParsedToolCall] = field(default_factory=list)
+    # Gemini answered with an error card (a notice with a retry button in the web app), not a reply.
+    error_card: bool = False
 
 
 def model_for(client, requested: str, reasoning_effort: str | None = None) -> ResolvedModel:
@@ -696,7 +719,7 @@ def _store_cached_chat(
     tools_active: bool = False,
     prefix_key: str = "",
 ) -> None:
-    if not result.tool_calls and _is_refusal(result.text, result.thoughts):
+    if _is_canned_reply(result):
         if prefix_key:
             _evict_cached_chat(account_alias, model_name, prefix_key)
         return
@@ -1031,7 +1054,9 @@ async def run_generation(
                             _note_error_type(diag, retry_exc)
                             raise
                     text, thoughts = check_output(service, output)
-                    final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                    final_res = finalize_tools(
+                        GenerationResult(text, resolved, thoughts=thoughts, error_card=_output_error_card(output)), tools
+                    )
                     if tools.active and not final_res.tool_calls and _is_false_tool_quota_refusal(final_res.text):
                         if prefix_key:
                             _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
@@ -1054,15 +1079,17 @@ async def run_generation(
                                 **extra_kw,
                             )
                             text, thoughts = check_output(service, output)
-                            final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                            final_res = finalize_tools(
+                                GenerationResult(text, resolved, thoughts=thoughts, error_card=_output_error_card(output)), tools
+                            )
                     # A stale-chat fallback reply is final, matching the streaming path that relays it unbuffered.
                     if (
                         not refusal_retry_used
                         and not delta_fell_back
                         and upstream_calls < _MAX_REFUSAL_RETRY_CALLS
-                        and not final_res.tool_calls
-                        and _is_refusal(final_res.text, final_res.thoughts)
+                        and _is_canned_reply(final_res)
                     ):
+                        _note_canned_reply(diag, final_res)
                         refusal_retry_used = True
                         if prefix_key:
                             _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
@@ -1085,10 +1112,13 @@ async def run_generation(
                             wire_same, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                         )
                         text, thoughts = check_output(service, output)
-                        final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                        final_res = finalize_tools(
+                            GenerationResult(text, resolved, thoughts=thoughts, error_card=_output_error_card(output)), tools
+                        )
                     if diag is not None:
                         diag["thought_chars"] = len(final_res.thoughts)
-                        if not final_res.tool_calls and _is_refusal(final_res.text, final_res.thoughts):
+                        if _is_canned_reply(final_res):
+                            _note_canned_reply(diag, final_res)
                             diag["refusal_unresolved"] = True
                     _note_stream_end(diag, chat_obj)
                     _store_cached_chat(
@@ -1272,6 +1302,8 @@ async def stream_generation(
                         result: GenerationResult | None = None
                         pending_first: GenerationResult | None = None
                         yielded_content = False
+                        # Thoughts may stream ahead of an error card; only visible text rules out replacing the reply.
+                        yielded_text = False
                         quota_refused = False
                         can_retry_quota = retry_mode is None and tools.active and not extra_used
                         quota_holding = can_retry_quota
@@ -1326,12 +1358,17 @@ async def stream_generation(
                                         if (emitted_thoughts_prefix and thoughts)
                                         else (emitted_thoughts_prefix or thoughts)
                                     )
-                                    result = GenerationResult(text, resolved, thoughts=combined_thoughts)
+                                    card = _output_error_card(output)
+                                    result = GenerationResult(
+                                        text, resolved, thoughts=combined_thoughts, error_card=card
+                                    )
                                     if (
                                         can_retry_refusal
-                                        and not yielded_content
                                         and not _has_early_tool_fence(text)
-                                        and _might_be_refusal_prefix(text, thoughts)
+                                        and (
+                                            (card and not yielded_text)
+                                            or (not yielded_content and _might_be_refusal_prefix(text, thoughts))
+                                        )
                                     ):
                                         pending_first = result
                                         continue
@@ -1360,6 +1397,7 @@ async def stream_generation(
                                             continue
                                         quota_holding = False
                                     yielded_content = True
+                                    yielded_text = yielded_text or bool(text)
                                     yielded_any = True
                                     pending_first = None
                                     if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
@@ -1405,8 +1443,11 @@ async def stream_generation(
                                             service, output, widget_stripper, text_guard, thought_guard
                                         )
                                         attempt_thoughts = thoughts
-                                        result = GenerationResult(text, resolved, thoughts=thoughts)
+                                        result = GenerationResult(
+                                            text, resolved, thoughts=thoughts, error_card=_output_error_card(output)
+                                        )
                                         yielded_content = True
+                                        yielded_text = True
                                         yielded_any = True
                                         yield (result, False)
                             except Exception as retry_exc:
@@ -1425,10 +1466,10 @@ async def stream_generation(
                         final_res = finalize_tools(result, tools)
                         if (
                             can_retry_refusal
-                            and not yielded_content
-                            and not final_res.tool_calls
-                            and _is_refusal(final_res.text, attempt_thoughts)
+                            and not yielded_text
+                            and _is_canned_reply(final_res, attempt_thoughts)
                         ):
+                            _note_canned_reply(diag, final_res)
                             refusal_retry_used = True
                             if prefix_key:
                                 _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
@@ -1467,7 +1508,8 @@ async def stream_generation(
                             continue
                         if diag is not None:
                             diag["thought_chars"] = len(final_res.thoughts)
-                            if not final_res.tool_calls and _is_refusal(final_res.text, attempt_thoughts):
+                            if _is_canned_reply(final_res, attempt_thoughts):
+                                _note_canned_reply(diag, final_res)
                                 diag["refusal_unresolved"] = True
                         _note_stream_end(diag, chat_obj)
                         _store_cached_chat(

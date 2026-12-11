@@ -3,7 +3,8 @@
 # added optional __Secure-1PSIDTS / extra_cookies / fixture_port support, strict verification checks,
 # and guaranteed stream/session cleanup on close. Modified 2026-12-10: bounded context-token grace
 # period, optional compute_deltas / expect_context_token controls, incremental HTML unescaping,
-# model_construct fast path, and _parse_candidate short-circuits.
+# model_construct fast path, and _parse_candidate short-circuits. Modified 2026-12-11: candidates flag
+# Gemini error cards instead of passing their notice off as a reply.
 import asyncio
 import builtins
 import codecs
@@ -101,6 +102,22 @@ POST_COMPLETE_IDLE_S = 0.15
 # A chat continues only with the context token frame, which can trail the completed answer,
 # so a chat stream keeps reading for it up to this long in total.
 CONTEXT_FRAME_GRACE_S = 4.0
+
+
+def is_error_card(candidate_data: Any) -> bool:
+    """An error card: the reply slot holds a card link and slot 22 the notice the web app shows with a retry button."""
+    if not isinstance(candidate_data, list) or len(candidate_data) <= 22:
+        return False
+    slot1 = candidate_data[1]
+    link = slot1[0] if isinstance(slot1, list) and slot1 else None
+    notice = candidate_data[22]
+    return (
+        isinstance(link, str)
+        and CARD_CONTENT_RE.match(link) is not None
+        and isinstance(notice, list)
+        and bool(notice)
+        and bool(notice[0])
+    )
 
 
 class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
@@ -1623,6 +1640,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                                     citations=citations,
                                                     deep_research_plan=deep_research_plan,
                                                     deep_research_document=deep_research_document,
+                                                    error_card=is_error_card(candidate_data),
                                                 )
                                             )
 

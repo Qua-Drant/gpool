@@ -1,3 +1,5 @@
+# Modified 2026-12-11 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Added the `error_card` property.
 from textwrap import shorten
 
 from pydantic import BaseModel
@@ -68,6 +70,10 @@ class ModelOutput(BaseModel):
     @property
     def citations(self) -> list[Citation]:
         return self.candidates[self.chosen].citations
+
+    @property
+    def error_card(self) -> bool:
+        return self.candidates[self.chosen].error_card
 
     @property
     def deep_research_plan(self) -> DeepResearchPlan | None:
