@@ -214,9 +214,63 @@ async def _run_offline_probe() -> int:
     return 0 if (good and refused == 10061) else 1
 
 
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, val))
+
+
+def _env_float(name: str, default: float, *, low: float, high: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if val != val:  # NaN guard
+        return default
+    return max(low, min(high, val))
+
+
+def _env_reserved_accounts() -> tuple[str, ...]:
+    raw = os.environ.get("GPOOL_RESERVED_ACCOUNTS", "").strip()
+    if not raw:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(","):
+        alias = item.strip()
+        if alias and re.fullmatch(r"[A-Za-z0-9_-]{1,24}", alias) and alias not in seen:
+            seen.add(alias)
+            out.append(alias)
+    return tuple(out)
+
+
 def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str]:
     auto_failover = bool(payload.get("auto_failover", True))
-    pool = AccountPool(fixture_port=None, auto_failover=auto_failover, port=port)
+    backoff_base = _env_float("GPOOL_503_BACKOFF_BASE_S", 8.0, low=1.0, high=120.0)
+    backoff_max = _env_float("GPOOL_503_BACKOFF_MAX_S", 60.0, low=backoff_base, high=300.0)
+    min_interval = _env_float("GPOOL_MIN_INTERVAL_S", 2.0, low=0.0, high=30.0)
+    pool = AccountPool(
+        fixture_port=None,
+        auto_failover=auto_failover,
+        port=port,
+        per_account_concurrency=_env_int("GPOOL_ACCOUNT_CONCURRENCY", 1, low=1, high=4),
+        min_interval_s=min_interval,
+        pacing_jitter_s=_env_float("GPOOL_PACING_JITTER_S", 0.25, low=0.0, high=5.0),
+        post_finish_gap_s=_env_float("GPOOL_POST_FINISH_GAP_S", 0.5 if min_interval > 0 else 0.0, low=0.0, high=10.0),
+        max_queue_depth=_env_int("GPOOL_MAX_QUEUE_DEPTH", 24, low=0, high=256),
+        queue_timeout_s=_env_float("GPOOL_QUEUE_TIMEOUT_S", 90.0, low=0.0, high=600.0),
+        backoff_503_base_s=backoff_base,
+        backoff_503_max_s=backoff_max,
+        reserved_accounts=_env_reserved_accounts(),
+    )
     accounts = payload.get("accounts")
     preferred = str(payload.get("active") or "").strip()
 
@@ -239,6 +293,7 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
             alias = preferred or "main"
             pool.add_slot(alias, psid, psidts, jar)
             preferred = alias
+    pool.validate_reserved_accounts()
     return pool, preferred
 
 
@@ -260,6 +315,7 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
         return 10
 
     app = create_app(token=token, service=pool)
+    limit_concurrency = _env_int("GPOOL_LIMIT_CONCURRENCY", 64, low=16, high=512)
     config = uvicorn.Config(
         app,
         host=HOST,
@@ -271,7 +327,7 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
         access_log=False,
         log_config=None,
         timeout_graceful_shutdown=3,
-        limit_concurrency=32,
+        limit_concurrency=limit_concurrency,
     )
     server = uvicorn.Server(config)
 

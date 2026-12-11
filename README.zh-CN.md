@@ -128,12 +128,15 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 
 | 端点 | 用途 |
 | --- | --- |
-| `GET /v1/models` | 返回当前活跃账号对话策略下真正可用的模型列表。 |
+| `GET /v1/models` | 返回默认池对话策略下真正可用的模型列表。 |
 | `POST /v1/chat/completions` | OpenAI 兼容对话补全（SSE 流式、`reasoning_content` 思考流、工具调用、`<1ms` 本地标题快路径）。 |
-| `GET /v1/status` | 实时内存态网关快照（活跃槽位、双窗口额度、P95 延迟、健康率、近期日志）。 |
-| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录。 |
+| `GET /a/<scope>/v1/models` | 返回指定单号（`/a/work/v1/models`）或逗号分隔子池（`/a/work,backup/v1/models`）的可用模型并集。 |
+| `POST /a/<scope>/v1/chat/completions` | 按单号或子池隔离的对话补全（标准 OpenAI `base_url` 零改动兼容；绝不改写全局活跃槽位，也绝不跨出 `<scope>` 切号）。 |
+| `GET /v1/status` | 实时内存态网关快照（活跃槽位、双窗口额度、P95 延迟、健康率、排队数、近期日志）。 |
+| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录（含 `route_scope`、`queue_wait_ms`、`paced_ms`、`retry_after_s`）。 |
 
 - **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-4-hydrogen`、`gemini-neon`、`gemini-carbon`，支持 `auto` / `default` 回落至 `gemini-auto`）。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-4-hydrogen-deep`）才开启 Deep Think 扩展思考。
+- **绑定账号 / 子池隔离路由**：仅支持配置 `base_url` + `api_key` + `model` 的标准 OpenAI 客户端，直接把 `base_url` 设为 `http://127.0.0.1:48963/a/work/v1`（单号绑定）或 `http://127.0.0.1:48963/a/work,backup/v1`（子池内均衡与切号）即可；支持自定义请求头的客户端也可用 `X-GPool-Account: work` 或 `work,backup` 访问 `/v1/...`（路径与请求头同时给出且不一致时返回 `400`）。如需让默认 `/v1/...` 也避开专职槽位实现双向隔离，可设置 `GPOOL_RESERVED_ACCOUNTS`（例如 `GPOOL_RESERVED_ACCOUNTS=backup`）。
 
 ### 终端看板 4 视图与快捷键
 
@@ -168,6 +171,17 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_TOKEN` | *（读取 DPAPI 文件）* | 可选，显式指定 64 位小写十六进制 Token（优先于 `.sessions\.token.sec`）。 |
 | `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | *（直连）* | 可选上游代理地址（如 `http://127.0.0.1:<PROXY_PORT>`）。默认直连，绝不自动探测任何本机端口。 |
 | `GPOOL_PREWARM_ACCOUNTS` | `1` | 网关就绪后以 `1.5s` 错峰节奏在后台保守预热备用号。设为 `0`（`false`/`no`/`off`）可关闭预热、退回纯按需惰性激活；会话保活固定维持 `180s`。 |
+| `GPOOL_ACCOUNT_CONCURRENCY` | `1` | 单个账号允许的最大并发上游请求数（`1..4`）。默认 `1`，防止同号并发冲击上游触发 `503` 过载。 |
+| `GPOOL_MIN_INTERVAL_S` | `2.0` | 单账号相邻两次发车的最小时间间隔（秒，`0..30`）。 |
+| `GPOOL_PACING_JITTER_S` | `0.25` | 发车随机抖动上限（秒，`0..5`），用于打散并发批量请求的同步共振。 |
+| `GPOOL_POST_FINISH_GAP_S` | `0.5` | 单次请求结束后复用同一槽位前的保底间隔（秒，`0..10`）。 |
+| `GPOOL_MAX_QUEUE_DEPTH` | `24` | 单作用域最大排队深度（`0..256`；默认 `/v1` 始终保留专属名额，防止隔离作用域排满饿死默认池）。 |
+| `GPOOL_QUEUE_TIMEOUT_S` | `90.0` | 单请求在本地队列中的最大等待时长（秒，`0..600`），超时返回 `503 gateway_queue_timeout`。 |
+| `GPOOL_503_BACKOFF_BASE_S` | `8.0` | 上游返回 HTTP `503` 时的首次退避冷却基数（秒，`1..120`，不触发 `needs_renew`）。 |
+| `GPOOL_503_BACKOFF_MAX_S` | `60.0` | 连续上游 HTTP `503` 指数退避的冷却上限（秒，`base..300`）。 |
+| `GPOOL_LIMIT_CONCURRENCY` | `64` | Uvicorn 本地并发 HTTP 连接上限（`16..512`）。 |
+| `GPOOL_RETRYABLE_503` | `0` | 控制非流式 HTTP `503` 响应的 `x-should-retry` 与 `Retry-After` 响应头（`0` 为 `false` 并附 `Retry-After` 防 SDK 重试放大；`1` 为 `true`；流式 `503` 在初始 `200 OK` 后通过 SSE 错误事件返回）。 |
+| `GPOOL_RESERVED_ACCOUNTS` | *（未设置）* | 逗号分隔的保留账号别名，自动从默认 `/v1/...` 均衡与切号中排除，但仍可通过 `/a/<scope>/v1` 或 `X-GPool-Account` 显式直达。 |
 | `GPOOL_PROMPT_FILTER` | *（未设置）* | 可选，指向本机一个 `.py` 提示词过滤插件文件路径。 |
 
 <details>

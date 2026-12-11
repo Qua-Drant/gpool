@@ -128,12 +128,15 @@ All endpoints bind strictly to `127.0.0.1`, enforce `Host: 127.0.0.1:<port>`, an
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/models` | Lists models currently available under the active account's web chat policy. |
+| `GET /v1/models` | Lists models currently available under the default pool's web chat policy. |
 | `POST /v1/chat/completions` | OpenAI-compatible chat completions (SSE streaming, `reasoning_content`, tool calls, `<1ms` local title fast-path). |
-| `GET /v1/status` | Live in-memory pool snapshot (active slot, quotas, P95 latency, health, recent logs). |
-| `GET /v1/diag` | Redacted in-memory diagnostics for the last 15 requests. |
+| `GET /a/<scope>/v1/models` | Lists models available for a pinned account (`/a/work/v1/models`) or comma-separated sub-pool (`/a/work,backup/v1/models`). |
+| `POST /a/<scope>/v1/chat/completions` | Account-pinned or sub-pool-isolated chat completions (standard OpenAI `base_url` compatible; never mutates global active slot or fails over outside `<scope>`). |
+| `GET /v1/status` | Live in-memory pool snapshot (active slot, quotas, P95 latency, health, queue depth, recent logs). |
+| `GET /v1/diag` | Redacted in-memory diagnostics for the last 15 requests (including `route_scope`, `queue_wait_ms`, `paced_ms`, `retry_after_s`). |
 
 - **Model names & reasoning suffix**: Models are discovered dynamically per account (commonly `gemini-4-hydrogen`, `gemini-neon`, `gemini-carbon`, plus `auto` / `default` fallback to `gemini-auto`). Fast native thinking is the default; append **`-deep`** (e.g. `gemini-4-hydrogen-deep`) to opt into extended Deep Think mode.
+- **Scoped account / sub-pool routing**: Any standard OpenAI client that only configures `base_url` + `api_key` + `model` can pin traffic to a single slot (`http://127.0.0.1:48963/a/work/v1`) or a comma-separated sub-pool (`http://127.0.0.1:48963/a/work,backup/v1`). Clients that support custom headers may alternatively pass `X-GPool-Account: work` or `work,backup` against `/v1/...` (conflicting path and header scopes are rejected with `400`). To keep dedicated batch slots out of default `/v1/...` load balancing, set `GPOOL_RESERVED_ACCOUNTS` (for example `GPOOL_RESERVED_ACCOUNTS=backup`).
 
 ### TUI 4 Views & Hotkeys
 
@@ -168,6 +171,17 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 | `GPOOL_TOKEN` | *(DPAPI file)* | Optional 64-char lowercase hex Bearer token override (takes precedence over `.sessions\.token.sec`). |
 | `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` | *(direct)* | Optional upstream proxy URL (e.g. `http://127.0.0.1:<PROXY_PORT>`). Direct connection by default; never probes local ports. |
 | `GPOOL_PREWARM_ACCOUNTS` | `1` | Conservative staggered background prewarm (`1.5s` stagger) of standby slots after startup. Set to `0` (`false`/`no`/`off`) to keep standby slots strictly lazy-on-demand. Keepalive stays at `180s`. |
+| `GPOOL_ACCOUNT_CONCURRENCY` | `1` | Maximum concurrent upstream generations per account (`1..4`). Default `1` prevents burst-induced upstream `503` overload. |
+| `GPOOL_MIN_INTERVAL_S` | `2.0` | Minimum dispatch interval in seconds between consecutive requests on the same account (`0..30`). |
+| `GPOOL_PACING_JITTER_S` | `0.25` | Upper bound of random dispatch jitter in seconds (`0..5`) to desynchronize parallel bursts. |
+| `GPOOL_POST_FINISH_GAP_S` | `0.5` | Minimum cool-off gap in seconds after a generation finishes before reusing the same slot (`0..10`). |
+| `GPOOL_MAX_QUEUE_DEPTH` | `24` | Maximum queued requests per scope (`0..256`; default `/v1` always keeps dedicated headroom so scoped queues cannot starve it). |
+| `GPOOL_QUEUE_TIMEOUT_S` | `90.0` | Maximum seconds a request may wait in the local queue before returning `503 gateway_queue_timeout` (`0..600`). |
+| `GPOOL_503_BACKOFF_BASE_S` | `8.0` | Initial per-account exponential backoff seconds on upstream HTTP `503` (`1..120`, never marks `needs_renew`). |
+| `GPOOL_503_BACKOFF_MAX_S` | `60.0` | Maximum per-account exponential backoff seconds on consecutive upstream HTTP `503` (`base..300`). |
+| `GPOOL_LIMIT_CONCURRENCY` | `64` | Uvicorn concurrent HTTP connection limit (`16..512`). |
+| `GPOOL_RETRYABLE_503` | `0` | Controls `x-should-retry` on non-streaming HTTP `503` responses (`0` = `false` + `Retry-After` to avoid SDK retry amplification; `1` = `true`). Streaming `503` failures are delivered as SSE error events after the initial `200 OK` header. |
+| `GPOOL_RESERVED_ACCOUNTS` | *(unset)* | Comma-separated account aliases excluded from unscoped `/v1/...` scheduling and failover while remaining reachable via `/a/<scope>/v1` or `X-GPool-Account`. |
 | `GPOOL_PROMPT_FILTER` | *(unset)* | Optional path to a local `.py` prompt filter plugin loaded at startup. |
 
 <details>

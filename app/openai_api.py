@@ -10,13 +10,14 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 import orjson
 
 from .auth import require_api_key
-from .errors import UpstreamError, error_numbers, error_type_name
+from .errors import ClientDisconnectedError, MISSING, UpstreamError, detached, error_numbers, error_type_name
+from .gemini_service import SessionState
 from .generation import ToolContext, run_generation, stream_generation
-from .local_boundary import NAME, validated_body
+from .local_boundary import NAME, fail, validated_body
 from .prompt_filter import drain_warnings, filter_message
 from .tools import choice_from_openai, tools_from_openai
 from .translation import _mask_sys_paths, messages_to_prompt
@@ -40,7 +41,76 @@ _SECRET_SHAPE_RE = re.compile(
 )
 _TITLE_MSG_TAG_RE = re.compile(r"<message>([\s\S]*?)</message>", re.I)
 _REMINDER_RE = re.compile(r"<(?:system-reminder|system-update)\b[^>]*>[\s\S]*?</(?:system-reminder|system-update)>", re.I)
+_SCOPE_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$", re.ASCII)
+_SCOPE_MAX_LEN = 128
+_SCOPE_MAX_ITEMS = 16
 _DIAG_LOG: deque[dict] = deque(maxlen=15)
+
+
+def _parse_scope_string(raw: str, *, allow_outer_ws: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw, str):
+        fail(400, "invalid_account_scope", "Invalid account route scope.")
+    text = raw.strip() if allow_outer_ws else raw
+    if not text or len(text) > _SCOPE_MAX_LEN:
+        fail(400, "invalid_account_scope", "Account route scope must be 1..128 ASCII characters.")
+    parts = text.split(",")
+    if len(parts) > _SCOPE_MAX_ITEMS:
+        fail(400, "invalid_account_scope", "Account route scope exceeds maximum alias count.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if not _SCOPE_ALIAS_RE.fullmatch(part):
+            fail(400, "invalid_account_scope", "Account alias in route scope contains invalid characters.")
+        if part not in seen:
+            seen.add(part)
+            deduped.append(part)
+    return tuple(deduped)
+
+
+def _resolve_request_scope(
+    request: Request,
+    service,
+    *,
+    path_scope: str | None = None,
+) -> tuple[tuple[str, ...] | None, str, str]:
+    """Validate optional path/header account scope against known pool aliases (fail-closed)."""
+    raw_headers = request.headers.getlist("x-gpool-account")
+    if len(raw_headers) > 1:
+        fail(400, "invalid_account_scope", "Duplicate X-GPool-Account header.")
+    header_scope = raw_headers[0] if raw_headers else None
+
+    if path_scope is None and header_scope is None:
+        return None, "", "default"
+
+    if path_scope is not None and header_scope is not None:
+        p_aliases = _parse_scope_string(path_scope, allow_outer_ws=False)
+        h_aliases = _parse_scope_string(header_scope, allow_outer_ws=True)
+        if set(p_aliases) != set(h_aliases):
+            fail(400, "conflicting_account_scope", "Path account scope conflicts with X-GPool-Account header.")
+        aliases = p_aliases
+        source = "path"
+    elif path_scope is not None:
+        aliases = _parse_scope_string(path_scope, allow_outer_ws=False)
+        source = "path"
+    else:
+        aliases = _parse_scope_string(header_scope or "", allow_outer_ws=True)
+        source = "header"
+
+    if hasattr(service, "_by_alias"):
+        missing = [a for a in aliases if a not in service._by_alias]
+    else:
+        known = getattr(service, "alias", "main")
+        missing = [a for a in aliases if a != known]
+    if missing:
+        fail(404, "unknown_account_scope", "Requested account scope was not found in the active pool.")
+    return aliases, ",".join(aliases), source
+
+
+def _format_log_note(route_scope: str, *parts: str) -> str:
+    items = [p for p in parts if p]
+    if route_scope:
+        items.insert(0, f"[{route_scope}]")
+    return " ".join(items)
 
 
 def _try_local_title(messages: list[dict], tools_active: bool) -> str | None:
@@ -173,16 +243,50 @@ async def get_status(request: Request) -> dict:
     }
 
 
+async def _list_models_impl(request: Request, *, path_scope: str | None = None) -> dict:
+    service = request.app.state.gemini
+    allowed_aliases, _, _ = _resolve_request_scope(request, service, path_scope=path_scope)
+
+    if not hasattr(service, "scoped_slots") or (
+        allowed_aliases is None and not getattr(service, "reserved_aliases", None)
+    ):
+        async with service.operation() as (client, _):
+            data = []
+            for model in client.list_models() or []:
+                if NAME.fullmatch(model.model_name) and model.is_available:
+                    service.guard_output(model.model_name)
+                    data.append({"id": model.model_name, "object": "model", "created": 0, "owned_by": "gemini"})
+        return {"object": "list", "data": data}
+
+    candidates = service.scoped_slots(allowed_aliases)
+    if not candidates:
+        raise detached(MISSING)
+    await service.ensure_scope_ready(allowed_aliases)
+
+    active_candidates = [s for s in candidates if s.service.state is SessionState.ACTIVE]
+    if not active_candidates:
+        candidates[0].service.check()
+
+    seen_ids: set[str] = set()
+    data = []
+    for slot in active_candidates:
+        async with slot.service.operation() as (client, _):
+            for model in client.list_models() or []:
+                if NAME.fullmatch(model.model_name) and model.is_available and model.model_name not in seen_ids:
+                    service.guard_output(model.model_name)
+                    seen_ids.add(model.model_name)
+                    data.append({"id": model.model_name, "object": "model", "created": 0, "owned_by": "gemini"})
+    return {"object": "list", "data": data}
+
+
 @router.get("/v1/models")
 async def list_models(request: Request) -> dict:
-    service = request.app.state.gemini
-    async with service.operation() as (client, _):
-        data = []
-        for model in client.list_models() or []:
-            if NAME.fullmatch(model.model_name) and model.is_available:
-                service.guard_output(model.model_name)
-                data.append({"id": model.model_name, "object": "model", "created": 0, "owned_by": "gemini"})
-    return {"object": "list", "data": data}
+    return await _list_models_impl(request)
+
+
+@router.get("/a/{scope}/v1/models")
+async def list_models_scoped(scope: str, request: Request) -> dict:
+    return await _list_models_impl(request, path_scope=scope)
 
 
 def tool_payload(result):
@@ -290,11 +394,6 @@ async def chat_frames(
         choice_obj["finish_reason"] = finish
         return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
 
-    published[0] = True
-    yield frame({"role": "assistant", "content": ""})
-    # Immediately trigger OpenCode / OpenAI clients' thinking state within <50ms instead of stalling on idle wait
-    yield frame({"reasoning_content": "…\n"})
-
     _KEEPALIVE = object()
     _ITEM = 0
     _ERROR = 1
@@ -304,6 +403,7 @@ async def chat_frames(
     last_activity = time.monotonic()
     loop = asyncio.get_running_loop()
     ka_handle: asyncio.TimerHandle | None = None
+    pump_task: asyncio.Task | None = None
 
     def _on_keepalive() -> None:
         nonlocal ka_handle
@@ -330,9 +430,14 @@ async def chat_frames(
             return
         await queue.put((_END, None))
 
-    pump_task = asyncio.create_task(_pump())
-    ka_handle = loop.call_later(8.0, _on_keepalive)
     try:
+        published[0] = True
+        yield frame({"role": "assistant", "content": ""})
+        # Immediately trigger OpenCode / OpenAI clients' thinking state within <50ms instead of stalling on idle wait
+        yield frame({"reasoning_content": "…\n"})
+
+        pump_task = asyncio.create_task(_pump())
+        ka_handle = loop.call_later(8.0, _on_keepalive)
         while True:
             kind, payload = queue.get_nowait() if not queue.empty() else await queue.get()
             if kind is _KEEPALIVE:
@@ -413,11 +518,17 @@ async def chat_frames(
                     yield frame({"tool_calls": [{"index": ix, **call} for ix, call in enumerate(calls)]})
                 yield frame({}, "tool_calls" if calls else "stop")
                 break
+    except ClientDisconnectedError:
+        diag["status_code"] = 499
+        diag["status"] = "client_disconnected"
+        return
     except UpstreamError as exc:
         diag["status_code"] = exc.status_code
         diag["status"] = exc.code
         diag["error_type"] = error_type_name(exc)
         diag["error_code"], diag["http_status"] = error_numbers(exc)
+        if exc.retry_after is not None:
+            diag["retry_after_s"] = int(exc.retry_after)
         yield b"data: " + orjson.dumps({"error": exc.payload()}) + b"\n\n"
     except Exception as exc:
         diag["status_code"] = 502
@@ -435,10 +546,13 @@ async def chat_frames(
         if ka_handle is not None:
             ka_handle.cancel()
             ka_handle = None
-        if not pump_task.done():
+        if pump_task is not None and not pump_task.done():
             pump_task.cancel()
             with suppress(BaseException):
                 await pump_task
+        if diag.get("status") == "pending" or not diag.get("status_code"):
+            diag["status_code"] = 499
+            diag["status"] = "client_disconnected"
         diag["total_s"] = round(time.monotonic() - t0, 2)
         _DIAG_LOG.append(diag)
         if service is not None and hasattr(service, "finish_request"):
@@ -458,31 +572,37 @@ async def chat_frames(
                 status_text=str(diag.get("status") or "ok"),
                 ttft_s=diag.get("ttft_s"),
                 total_s=diag.get("total_s"),
-                note=" ".join(note_parts),
+                note=_format_log_note(str(diag.get("route_scope") or ""), *note_parts),
                 tokens_est=tokens_est,
                 expected_error_epoch=diag.get("error_epoch"),
             )
     yield b"data: [DONE]\n\n"
 
 
-@router.post("/v1/chat/completions")
-async def chat_completions(request: Request):
-    body = await validated_body(request)
+async def _chat_completions_impl(request: Request, *, path_scope: str | None = None):
     service = request.app.state.gemini
-    if hasattr(service, "try_failover"):
-        try:
-            service.check()
-        except UpstreamError as exc:
-            if exc.code in ("session_expired", "server_verification_required", "session_circuit_open"):
-                await service.try_failover(getattr(service, "active_alias", "main"), exc.code, model=body["model"])
-    service.check()
+    allowed_aliases, route_scope, route_source = _resolve_request_scope(request, service, path_scope=path_scope)
+    body = await validated_body(request)
+    if hasattr(service, "ensure_scope_ready"):
+        await service.ensure_scope_ready(allowed_aliases, model=body["model"])
+    else:
+        if hasattr(service, "try_failover"):
+            try:
+                service.check()
+            except UpstreamError as exc:
+                if exc.code in ("session_expired", "server_verification_required", "session_circuit_open"):
+                    await service.try_failover(getattr(service, "active_alias", "main"), exc.code, model=body["model"])
+        service.check()
     tools = ToolContext(
         tools_from_openai(body.get("tools")),
         choice_from_openai(body.get("tool_choice")),
         request.app.state.read_target,
     )
     req_id = uuid.uuid4().hex[:10]
-    active_alias = getattr(service, "active_alias", None) or getattr(service, "alias", "main")
+    if allowed_aliases:
+        active_alias = allowed_aliases[0]
+    else:
+        active_alias = getattr(service, "active_alias", None) or getattr(service, "alias", "main")
 
     local_title = _try_local_title(body["messages"], tools.active)
     _surface_filter_warnings(service)
@@ -491,6 +611,11 @@ async def chat_completions(request: Request):
         _DIAG_LOG.append({
             "time": time.strftime("%H:%M:%S"),
             "account": active_alias,
+            "route_scope": route_scope,
+            "route_source": route_source,
+            "queue_wait_ms": 0.0,
+            "paced_ms": 0.0,
+            "retry_after_s": None,
             "model_skipped": [],
             "model": body["model"],
             "stream": bool(body.get("stream", False)),
@@ -519,7 +644,7 @@ async def chat_completions(request: Request):
                 status_text="local_title",
                 ttft_s=0.0,
                 total_s=0.0,
-                note="本地直出",
+                note=_format_log_note(route_scope, "本地直出"),
                 is_local_title=True,
             )
         if not body.get("stream", False):
@@ -543,6 +668,11 @@ async def chat_completions(request: Request):
     diag = {
         "time": time.strftime("%H:%M:%S"),
         "account": active_alias,
+        "route_scope": route_scope,
+        "route_source": route_source,
+        "queue_wait_ms": 0.0,
+        "paced_ms": 0.0,
+        "retry_after_s": None,
         "model_skipped": [],
         "failover_from": "",
         "model": body["model"],
@@ -557,7 +687,7 @@ async def chat_completions(request: Request):
         "refusal_retried": False,
         "ttft_s": None,
         "total_s": None,
-        "status_code": 200,
+        "status_code": 0,
         "status": "pending",
         "error_type": "",
         "error_code": None,
@@ -575,6 +705,10 @@ async def chat_completions(request: Request):
     effort = body.get("reasoning_effort")
     if not body.get("stream", False):
         t0 = time.monotonic()
+
+        async def _is_disconnected() -> bool:
+            return await request.is_disconnected()
+
         try:
             res = await run_generation(
                 service,
@@ -585,16 +719,24 @@ async def chat_completions(request: Request):
                 reasoning_effort=effort,
                 diag=diag,
                 req_id=req_id,
+                allowed_aliases=allowed_aliases,
+                disconnect_check=_is_disconnected,
             )
             diag["ttft_s"] = round(time.monotonic() - t0, 2)
             diag["status_code"] = 200
             diag["status"] = "tool_calls" if res.tool_calls else "ok"
             return completion(res)
+        except ClientDisconnectedError:
+            diag["status_code"] = 499
+            diag["status"] = "client_disconnected"
+            return Response(status_code=499)
         except UpstreamError as exc:
             diag["status_code"] = exc.status_code
             diag["status"] = exc.code
             diag["error_type"] = error_type_name(exc)
             diag["error_code"], diag["http_status"] = error_numbers(exc)
+            if exc.retry_after is not None:
+                diag["retry_after_s"] = int(exc.retry_after)
             raise
         except Exception as exc:
             diag["status_code"] = 502
@@ -603,10 +745,17 @@ async def chat_completions(request: Request):
             diag["error_code"], diag["http_status"] = error_numbers(exc)
             raise
         finally:
+            if diag.get("status") == "pending" or not diag.get("status_code"):
+                diag["status_code"] = 499
+                diag["status"] = "client_disconnected"
             diag["total_s"] = round(time.monotonic() - t0, 2)
             _DIAG_LOG.append(diag)
             if hasattr(service, "finish_request"):
-                note = f"切号成功<-{diag['failover_from']}" if diag.get("failover_from") else ("cache" if diag.get("cache_hit") else "")
+                note_parts = []
+                if diag.get("failover_from"):
+                    note_parts.append(f"切号成功<-{diag['failover_from']}")
+                elif diag.get("cache_hit"):
+                    note_parts.append("cache")
                 tokens_est = max(1, (int(diag.get("wire_chars") or 0) + int(diag.get("thought_chars") or 0)) // 3)
                 service.finish_request(
                     req_id,
@@ -616,7 +765,7 @@ async def chat_completions(request: Request):
                     status_text=str(diag.get("status") or "ok"),
                     ttft_s=diag.get("ttft_s"),
                     total_s=diag.get("total_s"),
-                    note=note,
+                    note=_format_log_note(route_scope, *note_parts),
                     tokens_est=tokens_est,
                     expected_error_epoch=diag.get("error_epoch"),
                 )
@@ -632,8 +781,19 @@ async def chat_completions(request: Request):
         reasoning_effort=effort,
         diag=diag,
         req_id=req_id,
+        allowed_aliases=allowed_aliases,
     )
     return CompletionStream(
         chat_frames(upstream, body["model"], published, tools, diag, service=service, req_id=req_id),
         upstream,
     )
+
+
+@router.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    return await _chat_completions_impl(request)
+
+
+@router.post("/a/{scope}/v1/chat/completions")
+async def chat_completions_scoped(scope: str, request: Request):
+    return await _chat_completions_impl(request, path_scope=scope)

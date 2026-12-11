@@ -98,7 +98,7 @@ class SessionState(Enum):
 
 
 class GeminiService:
-    def __init__(self, fixture_port: int | None, *, alias: str = "main"):
+    def __init__(self, fixture_port: int | None, *, alias: str = "main", max_concurrency: int = 2):
         self.fixture_port = fixture_port
         self.alias = alias
         self.state = SessionState.AWAITING_OPERATOR
@@ -107,7 +107,8 @@ class GeminiService:
         self._extra_cookies: dict[str, str] = {}
         self.lock = asyncio.Lock()
         self._rotate_lock = asyncio.Lock()
-        self.gen_sem = asyncio.Semaphore(2)
+        self.max_concurrency = max(1, min(4, int(max_concurrency)))
+        self.gen_sem = asyncio.Semaphore(self.max_concurrency)
         self.active_generations = 0
         self.idle_event = asyncio.Event()
         self.idle_event.set()
@@ -115,6 +116,7 @@ class GeminiService:
         self._last_rotated_mono = 0.0
         self.next_keepalive_at = 0.0
         self.last_used_at = 0.0
+        self.next_dispatch_at = 0.0
         self.first_fault_pending = False
         self.closed_to_reconnects = False
         self.keepalive_task: asyncio.Task | None = None
@@ -508,7 +510,14 @@ class GeminiService:
         if is_cred_leak:
             return False
         allowed = (
-            {"model_unavailable", "rate_limited", "usage_limit", "upstream_timeout", "upstream_error"}
+            {
+                "model_unavailable",
+                "rate_limited",
+                "usage_limit",
+                "upstream_timeout",
+                "upstream_error",
+                "upstream_overloaded",
+            }
             if self.fixture_port is None
             else {"model_unavailable"}
         )

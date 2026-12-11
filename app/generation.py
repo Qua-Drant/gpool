@@ -8,16 +8,17 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import inspect
 import json
+import math
 import os
 import re
 import time
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 from gemini_webapi.exceptions import ModelInvalidError
 import orjson
 
 from . import prompt_filter
-from .errors import UpstreamError, classify_upstream, error_numbers, error_type_name
+from .errors import UpstreamError, classify_upstream, error_numbers, error_type_name, retryable_503_enabled
 from .gemini_service import GeminiService
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
@@ -448,11 +449,19 @@ def _has_chat_context(chat: Any) -> bool:
     return bool(isinstance(meta, list) and any(x for x in meta))
 
 
-def _find_cached_chat_owner(requested_model: str, prefix_key: str) -> str | None:
+def _find_cached_chat_owner(
+    requested_model: str,
+    prefix_key: str,
+    *,
+    allowed_aliases: tuple[str, ...] | None = None,
+) -> str | None:
     if not prefix_key:
         return None
+    allowed_set = set(allowed_aliases) if allowed_aliases is not None else None
     req_norm = (requested_model or "").strip().lower()
     for (alias, mname, pkey), chat in reversed(_CHAT_CACHE.items()):
+        if allowed_set is not None and alias not in allowed_set:
+            continue
         if pkey == prefix_key and _has_chat_context(chat):
             if not req_norm or mname.lower() == req_norm or req_norm.startswith(mname.lower()):
                 return alias
@@ -468,6 +477,7 @@ _NO_SAME_ACCOUNT_RETRY = frozenset({
     "server_verification_required",
     "session_missing",
     "upstream_timeout",
+    "upstream_overloaded",
 }) | FAILOVER_ELIGIBLE_CODES
 
 
@@ -475,8 +485,8 @@ def _stale_chat_retryable(exc: BaseException) -> bool:
     code = exc.code if isinstance(exc, UpstreamError) else classify_upstream(exc).code
     if code in _NO_SAME_ACCOUNT_RETRY:
         return False
-    err_code, _ = error_numbers(exc)
-    return err_code != UPSTREAM_ERROR_1155_CODE
+    err_code, http_status = error_numbers(exc)
+    return err_code != UPSTREAM_ERROR_1155_CODE and http_status != 503
 
 
 def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
@@ -657,11 +667,88 @@ def _service_op(service: Any, *, generate: bool, published=None, alias: str | No
     return service.operation(generate=generate, published=published)
 
 
-async def _pick_account(service: Any, requested: str, prefix_key: str, *, allow_balance: bool = True) -> str:
+def _effective_cache_aliases(service: Any, allowed_aliases: tuple[str, ...] | None) -> tuple[str, ...] | None:
+    if allowed_aliases is not None:
+        return allowed_aliases
+    if hasattr(service, "default_pool_slots"):
+        return tuple(s.alias for s in service.default_pool_slots())
+    return None
+
+
+async def _pick_account(
+    service: Any,
+    requested: str,
+    prefix_key: str,
+    *,
+    allow_balance: bool = True,
+    allowed_aliases: tuple[str, ...] | None = None,
+) -> str:
     if hasattr(service, "select_account_for_request") and allow_balance:
-        sticky = _find_cached_chat_owner(requested, prefix_key)
+        cache_aliases = _effective_cache_aliases(service, allowed_aliases)
+        sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=cache_aliases)
+        if allowed_aliases is not None:
+            return await service.select_account_for_request(
+                sticky_alias=sticky,
+                model=requested,
+                allowed_aliases=allowed_aliases,
+            )
         return await service.select_account_for_request(sticky_alias=sticky, model=requested)
+    if allowed_aliases:
+        return allowed_aliases[0]
     return getattr(service, "active_alias", None) or getattr(service, "alias", "main")
+
+
+def _max_attempts_for(service: Any, allowed_aliases: tuple[str, ...] | None) -> int:
+    if allowed_aliases is not None:
+        return max(1, len(allowed_aliases))
+    if hasattr(service, "default_pool_slots"):
+        return max(1, len(service.default_pool_slots()))
+    return max(1, len(getattr(service, "slots", [None])))
+
+
+async def _acquire_attempt_slot(
+    service: Any,
+    requested: str,
+    prefix_key: str,
+    *,
+    allowed_aliases: tuple[str, ...] | None,
+    pinned_alias: str | None,
+    queue_scope_key: str,
+    disconnect_check: Callable[[], Awaitable[bool]] | None,
+    diag: dict[str, Any] | None,
+) -> tuple[str, Any]:
+    if hasattr(service, "acquire_slot"):
+        if pinned_alias is not None:
+            lease = await service.acquire_slot(
+                sticky_alias=pinned_alias,
+                model=requested,
+                allowed_aliases=(pinned_alias,),
+                queue_scope_key=queue_scope_key,
+                disconnect_check=disconnect_check,
+            )
+        else:
+            cache_aliases = _effective_cache_aliases(service, allowed_aliases)
+            sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=cache_aliases)
+            lease = await service.acquire_slot(
+                sticky_alias=sticky,
+                model=requested,
+                allowed_aliases=allowed_aliases,
+                queue_scope_key=queue_scope_key,
+                disconnect_check=disconnect_check,
+            )
+        if diag is not None:
+            diag["queue_wait_ms"] = round(float(diag.get("queue_wait_ms") or 0.0) + float(lease.queue_wait_ms or 0.0), 1)
+            diag["paced_ms"] = round(float(diag.get("paced_ms") or 0.0) + float(lease.paced_ms or 0.0), 1)
+        return lease.alias, lease
+    if pinned_alias is not None:
+        return pinned_alias, None
+    alias = await _pick_account(service, requested, prefix_key, allow_balance=True, allowed_aliases=allowed_aliases)
+    return alias, None
+
+
+def _release_attempt_slot(service: Any, lease: Any) -> None:
+    if lease is not None and hasattr(service, "release_slot"):
+        service.release_slot(lease)
 
 
 async def run_generation(
@@ -674,17 +761,33 @@ async def run_generation(
     reasoning_effort: str | None = None,
     diag: dict[str, Any] | None = None,
     req_id: str = "",
+    allowed_aliases: tuple[str, ...] | None = None,
+    disconnect_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> GenerationResult:
-    max_attempts = max(1, len(getattr(service, "slots", [None])))
+    max_attempts = _max_attempts_for(service, allowed_aliases)
     prefix_key = bundle.prefix_key if _CHAT_CACHE else ""
-    used_alias = await _pick_account(service, requested, prefix_key, allow_balance=True)
     if diag is not None and hasattr(service, "accounts_without_model"):
-        diag["model_skipped"] = service.accounts_without_model(requested)
+        if allowed_aliases is not None:
+            diag["model_skipped"] = service.accounts_without_model(requested, allowed_aliases=allowed_aliases)
+        else:
+            diag["model_skipped"] = service.accounts_without_model(requested)
     # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
     extra_used = False
     upstream_failover_used = False
     failover_used = False
+    pinned_alias: str | None = None
+    queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
     for attempt in range(max_attempts):
+        used_alias, lease = await _acquire_attempt_slot(
+            service,
+            requested,
+            prefix_key,
+            allowed_aliases=allowed_aliases,
+            pinned_alias=pinned_alias,
+            queue_scope_key=queue_scope_key,
+            disconnect_check=disconnect_check,
+            diag=diag,
+        )
         attempt_error_epoch = service.slot_error_epoch(used_alias) if hasattr(service, "slot_error_epoch") else None
         if diag is not None:
             diag["account"] = used_alias
@@ -692,73 +795,107 @@ async def run_generation(
         if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
             service.in_flight[req_id]["account"] = used_alias
         try:
-            async with _service_op(service, generate=True, alias=used_alias) as (client, _):
-                resolved = model_for(client, requested, reasoning_effort)
-                can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content)
-                cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, prefix_key) if (can_chat and prefix_key) else None
-                use_delta = cached_chat is not None and bool(bundle.delta_prompt)
-                chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
+            try:
+                async with _service_op(service, generate=True, alias=used_alias) as (client, _):
+                    resolved = model_for(client, requested, reasoning_effort)
+                    can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content)
+                    cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, prefix_key) if (can_chat and prefix_key) else None
+                    use_delta = cached_chat is not None and bool(bundle.delta_prompt)
+                    chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
 
-                wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=use_delta)
-                if diag is not None:
-                    diag["wire_chars"] = len(wire)
-                    diag["cache_hit"] = use_delta
-
-                extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                started = time.monotonic()
-                try:
-                    output = await client.generate_content(
-                        wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                    )
-                except Exception as exc:
-                    if not use_delta:
-                        raise
-                    # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once,
-                    # unless the failure belongs to the account or session.
-                    _note_delta_failure(diag, exc, wire, started)
-                    _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                    if extra_used or not _stale_chat_retryable(exc):
-                        raise
-                    extra_used = True
-                    chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                    extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                    wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=False)
+                    wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=use_delta)
                     if diag is not None:
                         diag["wire_chars"] = len(wire)
-                        diag["cache_hit"] = False
+                        diag["cache_hit"] = use_delta
+
+                    extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
+                    started = time.monotonic()
                     try:
                         output = await client.generate_content(
                             wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                         )
-                    except Exception as retry_exc:
-                        _note_error_type(diag, retry_exc)
-                        raise
-                text, thoughts = check_output(service, output)
-                if not extra_used and _is_refusal(text) and bundle.minimal_prompt:
-                    extra_used = True
-                    if diag is not None:
-                        diag["refusal_retried"] = True
-                        diag["cache_hit"] = False
-                        diag["minimal_chars"] = len(bundle.minimal_prompt)
-                    chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                    extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                    wire_min = prompt_with_tools(bundle, tools, minimal=True)
-                    if diag is not None:
-                        diag["wire_chars"] = len(wire_min)
-                    output = await client.generate_content(
-                        wire_min, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                    )
+                    except Exception as exc:
+                        if not use_delta:
+                            raise
+                        # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once,
+                        # unless the failure belongs to the account or session.
+                        _note_delta_failure(diag, exc, wire, started)
+                        _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                        if extra_used or not _stale_chat_retryable(exc):
+                            raise
+                        extra_used = True
+                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
+                        extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
+                        wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=False)
+                        if diag is not None:
+                            diag["wire_chars"] = len(wire)
+                            diag["cache_hit"] = False
+                        try:
+                            output = await client.generate_content(
+                                wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                            )
+                        except Exception as retry_exc:
+                            _note_error_type(diag, retry_exc)
+                            raise
                     text, thoughts = check_output(service, output)
-                if diag is not None:
-                    diag["thought_chars"] = len(thoughts)
-                final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
-                _note_stream_end(diag, chat_obj)
-                _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
-                if hasattr(service, "record_upstream_success"):
-                    service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
-                return final_res
+                    if not extra_used and _is_refusal(text) and bundle.minimal_prompt:
+                        extra_used = True
+                        if diag is not None:
+                            diag["refusal_retried"] = True
+                            diag["cache_hit"] = False
+                            diag["minimal_chars"] = len(bundle.minimal_prompt)
+                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
+                        extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
+                        wire_min = prompt_with_tools(bundle, tools, minimal=True)
+                        if diag is not None:
+                            diag["wire_chars"] = len(wire_min)
+                        output = await client.generate_content(
+                            wire_min, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                        )
+                        text, thoughts = check_output(service, output)
+                    if diag is not None:
+                        diag["thought_chars"] = len(thoughts)
+                    final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                    _note_stream_end(diag, chat_obj)
+                    _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
+                    if hasattr(service, "record_upstream_success"):
+                        service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
+                    if diag is not None:
+                        diag["retry_after_s"] = None
+                    return final_res
+            finally:
+                _release_attempt_slot(service, lease)
         except UpstreamError as exc:
-            if exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
+            if exc.code == "upstream_overloaded" and hasattr(service, "record_upstream_overloaded"):
+                backoff_s = service.record_upstream_overloaded(used_alias)
+                retry_after = max(1, math.ceil(backoff_s))
+                exc.retry_after = retry_after
+                exc.should_retry = retryable_503_enabled()
+                if diag is not None:
+                    diag["retry_after_s"] = retry_after
+                if (
+                    not extra_used
+                    and not upstream_failover_used
+                    and not failover_used
+                    and attempt + 1 < max_attempts
+                    and hasattr(service, "try_failover")
+                ):
+                    next_alias = await service.try_failover(
+                        used_alias,
+                        exc.code,
+                        model=requested,
+                        allowed_aliases=allowed_aliases,
+                    )
+                    if next_alias:
+                        extra_used = True
+                        upstream_failover_used = True
+                        failover_used = True
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = next_alias
+                        pinned_alias = next_alias
+                        continue
+            elif exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
                 err_code, http_status = error_numbers(exc)
                 should_failover = service.record_upstream_error(
                     used_alias,
@@ -773,7 +910,12 @@ async def run_generation(
                     and attempt + 1 < max_attempts
                     and hasattr(service, "try_failover")
                 ):
-                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    next_alias = await service.try_failover(
+                        used_alias,
+                        exc.code,
+                        model=requested,
+                        allowed_aliases=allowed_aliases,
+                    )
                     if next_alias:
                         extra_used = True
                         upstream_failover_used = True
@@ -781,17 +923,22 @@ async def run_generation(
                         if diag is not None:
                             diag["failover_from"] = used_alias
                             diag["account"] = next_alias
-                        used_alias = next_alias
+                        pinned_alias = next_alias
                         continue
             elif exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
                 if not upstream_failover_used and attempt + 1 < max_attempts:
-                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    next_alias = await service.try_failover(
+                        used_alias,
+                        exc.code,
+                        model=requested,
+                        allowed_aliases=allowed_aliases,
+                    )
                     if next_alias:
                         failover_used = True
                         if diag is not None:
                             diag["failover_from"] = used_alias
                             diag["account"] = next_alias
-                        used_alias = next_alias
+                        pinned_alias = next_alias
                         continue
                 elif hasattr(service, "record_failover_fault"):
                     service.record_failover_fault(used_alias, exc.code)
@@ -810,17 +957,33 @@ async def stream_generation(
     reasoning_effort: str | None = None,
     diag: dict[str, Any] | None = None,
     req_id: str = "",
+    allowed_aliases: tuple[str, ...] | None = None,
+    disconnect_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[tuple[GenerationResult, bool]]:
-    max_attempts = max(1, len(getattr(service, "slots", [None])))
+    max_attempts = _max_attempts_for(service, allowed_aliases)
     prefix_key = bundle.prefix_key if _CHAT_CACHE else ""
-    used_alias = await _pick_account(service, requested, prefix_key, allow_balance=True)
     if diag is not None and hasattr(service, "accounts_without_model"):
-        diag["model_skipped"] = service.accounts_without_model(requested)
+        if allowed_aliases is not None:
+            diag["model_skipped"] = service.accounts_without_model(requested, allowed_aliases=allowed_aliases)
+        else:
+            diag["model_skipped"] = service.accounts_without_model(requested)
     # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
     extra_used = False
     upstream_failover_used = False
     failover_used = False
+    pinned_alias: str | None = None
+    queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
     for attempt in range(max_attempts):
+        used_alias, lease = await _acquire_attempt_slot(
+            service,
+            requested,
+            prefix_key,
+            allowed_aliases=allowed_aliases,
+            pinned_alias=pinned_alias,
+            queue_scope_key=queue_scope_key,
+            disconnect_check=disconnect_check,
+            diag=diag,
+        )
         attempt_error_epoch = service.slot_error_epoch(used_alias) if hasattr(service, "slot_error_epoch") else None
         if diag is not None:
             diag["account"] = used_alias
@@ -829,128 +992,163 @@ async def stream_generation(
             service.in_flight[req_id]["account"] = used_alias
         yielded_any = False
         try:
-            async with _service_op(service, generate=True, published=response_started, alias=used_alias) as (client, _):
-                resolved = model_for(client, requested, reasoning_effort)
-                can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content_stream)
+            try:
+                async with _service_op(service, generate=True, published=response_started, alias=used_alias) as (client, _):
+                    resolved = model_for(client, requested, reasoning_effort)
+                    can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content_stream)
 
-                for attempt_minimal in (False, True):
-                    result: GenerationResult | None = None
-                    pending_first: GenerationResult | None = None
-                    yielded_to_caller = False
-                    refused_on_first = False
-                    can_retry_minimal = not attempt_minimal and bundle.can_build_minimal and not extra_used
+                    for attempt_minimal in (False, True):
+                        result: GenerationResult | None = None
+                        pending_first: GenerationResult | None = None
+                        yielded_to_caller = False
+                        refused_on_first = False
+                        can_retry_minimal = not attempt_minimal and bundle.can_build_minimal and not extra_used
 
-                    cached_chat = (
-                        _lookup_cached_chat(used_alias, resolved.served_name, prefix_key)
-                        if (can_chat and not attempt_minimal and prefix_key)
-                        else None
-                    )
-                    use_delta = cached_chat is not None and bool(bundle.delta_prompt)
-                    chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
-
-                    wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=use_delta)
-                    if diag is not None:
-                        diag["wire_chars"] = len(wire)
-                        diag["cache_hit"] = use_delta
-
-                    extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
-                    delta_stale = False
-                    output_rejected = False
-                    started = time.monotonic()
-                    widget_stripper = _IncrementalWidgetStripper()
-                    text_guard = _IncrementalOutputGuard()
-                    thought_guard = _IncrementalOutputGuard()
-                    try:
-                        stream = client.generate_content_stream(
-                            wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                        cached_chat = (
+                            _lookup_cached_chat(used_alias, resolved.served_name, prefix_key)
+                            if (can_chat and not attempt_minimal and prefix_key)
+                            else None
                         )
-                        async with aclosing(stream):
-                            async for output in stream:
-                                try:
-                                    text, thoughts = check_output_incremental(
-                                        service, output, widget_stripper, text_guard, thought_guard
-                                    )
-                                except Exception:
-                                    output_rejected = True
-                                    raise
-                                result = GenerationResult(text, resolved, thoughts=thoughts)
-                                if can_retry_minimal and not yielded_to_caller and not thoughts.strip():
-                                    if _is_refusal(text) and bundle.minimal_prompt:
-                                        refused_on_first = True
-                                        extra_used = True
-                                        if diag is not None:
-                                            diag["refusal_retried"] = True
-                                            diag["minimal_chars"] = len(bundle.minimal_prompt)
-                                        break
-                                    if _might_be_refusal_prefix(text):
-                                        pending_first = result
-                                        continue
-                                yielded_to_caller = True
-                                yielded_any = True
-                                pending_first = None
-                                yield (result, False)
-                        if result is None and pending_first is None:
-                            raise ValueError("The upstream stream did not produce a reply.")
-                    except Exception as exc:
-                        # Output guard failures (leaked credentials, media) must reach the session breaker untouched.
-                        if output_rejected or not use_delta:
-                            raise
-                        # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once if
-                        # nothing reached the caller yet and the failure does not belong to the account or session.
-                        _note_delta_failure(diag, exc, wire, started)
-                        _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                        if yielded_any or extra_used or not _stale_chat_retryable(exc):
-                            raise
-                        extra_used = True
-                        delta_stale = True
+                        use_delta = cached_chat is not None and bool(bundle.delta_prompt)
+                        chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
 
-                    if delta_stale:
-                        result = None
-                        pending_first = None
-                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                        extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
-                        wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=False)
+                        wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=use_delta)
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
-                            diag["cache_hit"] = False
-                        widget_stripper.reset()
-                        text_guard.reset()
-                        thought_guard.reset()
+                            diag["cache_hit"] = use_delta
+
+                        extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
+                        delta_stale = False
+                        output_rejected = False
+                        started = time.monotonic()
+                        widget_stripper = _IncrementalWidgetStripper()
+                        text_guard = _IncrementalOutputGuard()
+                        thought_guard = _IncrementalOutputGuard()
                         try:
-                            stream_fb = client.generate_content_stream(
+                            stream = client.generate_content_stream(
                                 wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                             )
-                            async with aclosing(stream_fb):
-                                async for output in stream_fb:
-                                    text, thoughts = check_output_incremental(
-                                        service, output, widget_stripper, text_guard, thought_guard
-                                    )
+                            async with aclosing(stream):
+                                async for output in stream:
+                                    try:
+                                        text, thoughts = check_output_incremental(
+                                            service, output, widget_stripper, text_guard, thought_guard
+                                        )
+                                    except Exception:
+                                        output_rejected = True
+                                        raise
                                     result = GenerationResult(text, resolved, thoughts=thoughts)
+                                    if can_retry_minimal and not yielded_to_caller and not thoughts.strip():
+                                        if _is_refusal(text) and bundle.minimal_prompt:
+                                            refused_on_first = True
+                                            extra_used = True
+                                            if diag is not None:
+                                                diag["refusal_retried"] = True
+                                                diag["minimal_chars"] = len(bundle.minimal_prompt)
+                                            break
+                                        if _might_be_refusal_prefix(text):
+                                            pending_first = result
+                                            continue
                                     yielded_to_caller = True
                                     yielded_any = True
+                                    pending_first = None
                                     yield (result, False)
-                        except Exception as retry_exc:
-                            _note_error_type(diag, retry_exc)
-                            raise
+                            if result is None and pending_first is None:
+                                raise ValueError("The upstream stream did not produce a reply.")
+                        except Exception as exc:
+                            # Output guard failures (leaked credentials, media) must reach the session breaker untouched.
+                            if output_rejected or not use_delta:
+                                raise
+                            # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once if
+                            # nothing reached the caller yet and the failure does not belong to the account or session.
+                            _note_delta_failure(diag, exc, wire, started)
+                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                            if yielded_any or extra_used or not _stale_chat_retryable(exc):
+                                raise
+                            extra_used = True
+                            delta_stale = True
 
-                    if refused_on_first:
-                        continue
-                    if result is None and pending_first is not None:
-                        result = pending_first
-                    if result is None:
-                        raise ValueError("The upstream stream did not produce a reply.")
-                    if diag is not None:
-                        diag["thought_chars"] = len(result.thoughts)
-                    final_res = finalize_tools(result, tools)
-                    _note_stream_end(diag, chat_obj)
-                    _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
-                    if hasattr(service, "record_upstream_success"):
-                        service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
-                    yielded_any = True
-                    yield (final_res, True)
-                    return
+                        if delta_stale:
+                            result = None
+                            pending_first = None
+                            chat_obj = client.start_chat(model=resolved.model) if can_chat else None
+                            extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
+                            wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=False)
+                            if diag is not None:
+                                diag["wire_chars"] = len(wire)
+                                diag["cache_hit"] = False
+                            widget_stripper.reset()
+                            text_guard.reset()
+                            thought_guard.reset()
+                            try:
+                                stream_fb = client.generate_content_stream(
+                                    wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                                )
+                                async with aclosing(stream_fb):
+                                    async for output in stream_fb:
+                                        text, thoughts = check_output_incremental(
+                                            service, output, widget_stripper, text_guard, thought_guard
+                                        )
+                                        result = GenerationResult(text, resolved, thoughts=thoughts)
+                                        yielded_to_caller = True
+                                        yielded_any = True
+                                        yield (result, False)
+                            except Exception as retry_exc:
+                                _note_error_type(diag, retry_exc)
+                                raise
+
+                        if refused_on_first:
+                            continue
+                        if result is None and pending_first is not None:
+                            result = pending_first
+                        if result is None:
+                            raise ValueError("The upstream stream did not produce a reply.")
+                        if diag is not None:
+                            diag["thought_chars"] = len(result.thoughts)
+                        final_res = finalize_tools(result, tools)
+                        _note_stream_end(diag, chat_obj)
+                        _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
+                        if hasattr(service, "record_upstream_success"):
+                            service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
+                        if diag is not None:
+                            diag["retry_after_s"] = None
+                        yielded_any = True
+                        yield (final_res, True)
+                        return
+            finally:
+                _release_attempt_slot(service, lease)
         except UpstreamError as exc:
-            if exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
+            if exc.code == "upstream_overloaded" and hasattr(service, "record_upstream_overloaded"):
+                backoff_s = service.record_upstream_overloaded(used_alias)
+                retry_after = max(1, math.ceil(backoff_s))
+                exc.retry_after = retry_after
+                exc.should_retry = retryable_503_enabled()
+                if diag is not None:
+                    diag["retry_after_s"] = retry_after
+                if (
+                    not yielded_any
+                    and not extra_used
+                    and not upstream_failover_used
+                    and not failover_used
+                    and attempt + 1 < max_attempts
+                    and hasattr(service, "try_failover")
+                ):
+                    next_alias = await service.try_failover(
+                        used_alias,
+                        exc.code,
+                        model=requested,
+                        allowed_aliases=allowed_aliases,
+                    )
+                    if next_alias:
+                        extra_used = True
+                        upstream_failover_used = True
+                        failover_used = True
+                        if diag is not None:
+                            diag["failover_from"] = used_alias
+                            diag["account"] = next_alias
+                        pinned_alias = next_alias
+                        continue
+            elif exc.code == "upstream_error" and hasattr(service, "record_upstream_error"):
                 err_code, http_status = error_numbers(exc)
                 should_failover = service.record_upstream_error(
                     used_alias,
@@ -966,7 +1164,12 @@ async def stream_generation(
                     and attempt + 1 < max_attempts
                     and hasattr(service, "try_failover")
                 ):
-                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    next_alias = await service.try_failover(
+                        used_alias,
+                        exc.code,
+                        model=requested,
+                        allowed_aliases=allowed_aliases,
+                    )
                     if next_alias:
                         extra_used = True
                         upstream_failover_used = True
@@ -974,17 +1177,22 @@ async def stream_generation(
                         if diag is not None:
                             diag["failover_from"] = used_alias
                             diag["account"] = next_alias
-                        used_alias = next_alias
+                        pinned_alias = next_alias
                         continue
             elif not yielded_any and exc.code in FAILOVER_ELIGIBLE_CODES and hasattr(service, "try_failover"):
                 if not upstream_failover_used and attempt + 1 < max_attempts:
-                    next_alias = await service.try_failover(used_alias, exc.code, model=requested)
+                    next_alias = await service.try_failover(
+                        used_alias,
+                        exc.code,
+                        model=requested,
+                        allowed_aliases=allowed_aliases,
+                    )
                     if next_alias:
                         failover_used = True
                         if diag is not None:
                             diag["failover_from"] = used_alias
                             diag["account"] = next_alias
-                        used_alias = next_alias
+                        pinned_alias = next_alias
                         continue
                 elif hasattr(service, "record_failover_fault"):
                     service.record_failover_fault(used_alias, exc.code)

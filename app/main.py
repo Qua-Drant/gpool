@@ -4,7 +4,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
-from .errors import UpstreamError
+from .errors import UpstreamError, retryable_503_enabled
 from .gemini_service import GeminiService
 from .openai_api import router
 
@@ -35,10 +35,21 @@ def create_app(
 
     @app.exception_handler(UpstreamError)
     async def upstream_error(_request: Request, exc: UpstreamError) -> JSONResponse:
+        should_retry = exc.should_retry
+        if exc.status_code == 503 and not should_retry:
+            should_retry = retryable_503_enabled()
+        headers = {
+            "Cache-Control": "no-store",
+            "x-should-retry": "true" if should_retry else "false",
+        }
+        if exc.retry_after is not None and exc.retry_after > 0:
+            headers["Retry-After"] = str(int(exc.retry_after))
+        elif exc.status_code == 503:
+            headers["Retry-After"] = "1"
         return JSONResponse(
             status_code=exc.status_code,
             content={"error": exc.payload()},
-            headers={"Cache-Control": "no-store", "x-should-retry": "false"},
+            headers=headers,
         )
 
     app.include_router(router)
