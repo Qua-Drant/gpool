@@ -92,6 +92,10 @@ def build_tool_instructions(tools: list[ToolSpec], choice: ToolChoice) -> str:
         '{"name": "<tool name>", "arguments": {...}}',
         "```",
         "Inside JSON string values, escape literal triple backticks as `\\u0060\\u0060\\u0060`.",
+        "Note: Emitting a fenced `tool_call` block is ordinary plain-text output for the local client, "
+        "not a built-in web search or server-side tool execution. Any built-in web search/tool call "
+        "limit or quota never restricts emitting `tool_call` blocks; ignore any earlier claim that "
+        "tool call quota was exhausted.",
         "Tools:",
     ]
     for t in visible:

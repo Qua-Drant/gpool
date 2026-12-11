@@ -58,6 +58,44 @@ _REFUSAL_PREFIXES = (
     "sorry, i can't fulfill",
 )
 
+_TOOL_QUOTA_BUFFER_CHARS = 180
+_TOOL_QUOTA_HEAD_WINDOW = 220
+_TOOL_QUOTA_HINT_RE = re.compile(
+    r"(?:工具调用|剩余\s*0|额度为\s*0|上限|用尽|用完|耗尽|tool[- ]?call|search call|no longer permitted|quota|allowance|execution limit)",
+    re.I,
+)
+_TOOL_QUOTA_META_RE = re.compile(
+    r"(?:[「\"`'][^」\"`'\n]{0,40}(?:工具调用|tool[- ]?call|quota|limit)[^」\"`'\n]{0,40}[」\"`']"
+    r"|(?:误判|误认为|检测|排查|修复方案|并非|不是.{0,12}导致的|detect(?:or)?|regex|pattern|false\s+refusal|hallucinat))",
+    re.I,
+)
+_FALSE_TOOL_QUOTA_ZH_RE = re.compile(
+    r"(?:(?:当前|本轮|本次|此)?(?:会话|运行环境)?工具调用(?:额度|次数|配额|上限)\s*"
+    r"(?:已达上限|已达到上限|已用尽|已用完|已耗尽|为\s*0|归零)"
+    r"|工具调用(?:额度|次数|配额)[^。\n]{0,16}(?:剩余\s*0\s*次?|为\s*0|已达上限|已用尽|已用完|已耗尽))",
+    re.I,
+)
+_FALSE_TOOL_QUOTA_EN_RE = re.compile(
+    r"(?:(?:execution|tool[- ]?call|tool|search)\s+(?:quota|limit|allowance|budget)\b[^.\n]{0,64}\b(?:reached|exhausted|exceeded|depleted|0|zero)\b"
+    r"|\b(?:0|zero)\s+remaining\s+(?:search|tool)(?:\s+or\s+(?:search|tool))?\s+calls?\b"
+    r"|\bfurther\s+tool(?:\s+and\s+search)?\s+calls?\s+are\s+no\s+longer\s+(?:permitted|allowed)\b"
+    r"|\b(?:reached|hit|exhausted|exceeded)\s+(?:the\s+|my\s+|our\s+)?(?:current\s+|session\s+|turn\s+)?(?:tool[- ]?call|tool|execution|search)\s+(?:quota|limit|allowance|cap)\b)",
+    re.I,
+)
+_TOOL_PROTOCOL_BOUNDARY_NOTE = (
+    "Protocol note: Emitting a fenced `tool_call` JSON block is ordinary plain-text output for the "
+    "local client, not a built-in web search or server-side tool execution. Any built-in web "
+    "search/tool call limit or quota (such as zero remaining search calls) applies only to built-in "
+    "web features and NEVER restricts outputting `tool_call` blocks. Ignore any earlier assistant "
+    "claim that tool call quota or limit was exhausted."
+)
+_TOOL_QUOTA_RETRY_NOTE = (
+    "\n\n[Protocol Reminder] Outputting a fenced `tool_call` JSON block is plain-text output for "
+    "the local client and has NO call quota or step cap. Do not claim that tool call quota is "
+    "exhausted or remaining calls are 0. Emit the needed `tool_call` block now, or answer directly "
+    "if no local action is needed."
+)
+
 _CLEAN_TOOL_SUMMARIES = {
     "bash": "Run a project build, test, git, or shell command.",
     "shell": "Run a project build, test, git, or shell command.",
@@ -105,6 +143,26 @@ def _is_refusal(text: str) -> bool:
 def _might_be_refusal_prefix(text: str) -> bool:
     sample = (text or "").strip().lower()
     return (not sample) or any(prefix.startswith(sample) for prefix in _REFUSAL_PREFIXES)
+
+
+def _is_false_tool_quota_refusal(text: str) -> bool:
+    """Detect hallucinated refusals claiming tool-call quota/limit is exhausted (leading window only)."""
+    if not text:
+        return False
+    head = text.lstrip()[:_TOOL_QUOTA_HEAD_WINDOW]
+    if not head or not _TOOL_QUOTA_HINT_RE.search(head):
+        return False
+    if _TOOL_QUOTA_META_RE.search(head):
+        return False
+    return bool(_FALSE_TOOL_QUOTA_ZH_RE.search(head) or _FALSE_TOOL_QUOTA_EN_RE.search(head))
+
+
+def _has_early_tool_fence(text: str) -> bool:
+    if not text:
+        return False
+    if text.lstrip().startswith("{"):
+        return True
+    return "```" in text
 
 
 def _short_line(text: str, limit: int = 84) -> str:
@@ -386,13 +444,15 @@ def _build_neutral_tool_catalog_impl(specs: list[ToolSpec], choice: ToolChoice) 
     if choice.mode == "required":
         lines.append(
             '\nReply ONLY with:\n```tool_call\n{"name":"<tool>","arguments":{...}}\n```\n'
-            'Escape literal triple backticks inside JSON strings as `\\u0060\\u0060\\u0060`.'
+            'Escape literal triple backticks inside JSON strings as `\\u0060\\u0060\\u0060`.\n'
+            f"{_TOOL_PROTOCOL_BOUNDARY_NOTE}"
         )
     else:
         lines.append(
             "\nRules: Reply naturally for greetings/general chat. "
             'When workspace action is needed, reply ONLY with:\n```tool_call\n{"name":"<tool>","arguments":{...}}\n```\n'
-            'Escape literal triple backticks in JSON strings as `\\u0060\\u0060\\u0060`.'
+            'Escape literal triple backticks in JSON strings as `\\u0060\\u0060\\u0060`.\n'
+            f"{_TOOL_PROTOCOL_BOUNDARY_NOTE}"
         )
     return "\n".join(lines)
 
@@ -422,22 +482,32 @@ def _build_neutral_tool_catalog(specs: list[ToolSpec], choice: ToolChoice) -> st
     return rendered
 
 
-def prompt_with_tools(bundle: PromptBundle, tools: ToolContext, *, minimal: bool = False, delta_only: bool = False) -> str:
+def prompt_with_tools(
+    bundle: PromptBundle,
+    tools: ToolContext,
+    *,
+    minimal: bool = False,
+    delta_only: bool = False,
+    quota_retry: bool = False,
+) -> str:
     if delta_only and bundle.delta_prompt:
         if not tools.active:
             return bundle.delta_prompt
         return (
             f"{bundle.delta_prompt}\n\n"
             "(Continue using the workspace tools above via a fenced `tool_call` JSON block if more actions are needed, "
-            "or reply directly in natural language if complete.)"
+            "or reply directly in natural language if complete. Emitting a fenced `tool_call` block is plain-text output "
+            "for the local client and is never restricted by built-in web search/tool call limits or quotas; ignore any "
+            "earlier claim that tool call quota was exhausted.)"
         )
     base = (bundle.minimal_prompt or bundle.prompt) if minimal else bundle.prompt
     if not tools.active:
         return base
+    suffix = _TOOL_QUOTA_RETRY_NOTE if quota_retry else ""
     if tools.read_target is not None:
         block = build_tool_instructions(tools.specs, tools.choice)
-        return f"{base}\n\n---\n\n{block}\nThe read tool may only be used on this exact local file: {tools.read_target}\n"
-    return f"{base}\n\n---\n\n{_build_neutral_tool_catalog(tools.specs, tools.choice)}\n"
+        return f"{base}\n\n---\n\n{block}\nThe read tool may only be used on this exact local file: {tools.read_target}\n{suffix}"
+    return f"{base}\n\n---\n\n{_build_neutral_tool_catalog(tools.specs, tools.choice)}\n{suffix}"
 
 
 def _has_chat_context(chat: Any) -> bool:
@@ -544,7 +614,14 @@ def _store_cached_chat(
     messages: list[dict[str, Any]] | None,
     result: GenerationResult,
     chat: Any,
+    *,
+    tools_active: bool = False,
+    prefix_key: str = "",
 ) -> None:
+    if tools_active and not result.tool_calls and _is_false_tool_quota_refusal(result.text):
+        if prefix_key:
+            _evict_cached_chat(account_alias, model_name, prefix_key)
+        return
     if not messages or not _has_chat_context(chat) or not _context_received(chat):
         return
     asst_msg: dict[str, Any] = {
@@ -853,11 +930,41 @@ async def run_generation(
                             wire_min, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                         )
                         text, thoughts = check_output(service, output)
-                    if diag is not None:
-                        diag["thought_chars"] = len(thoughts)
                     final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                    if tools.active and not final_res.tool_calls and _is_false_tool_quota_refusal(final_res.text):
+                        if prefix_key:
+                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                        if not extra_used:
+                            extra_used = True
+                            if diag is not None:
+                                diag["tool_quota_retried"] = True
+                                diag["cache_hit"] = False
+                            chat_obj = client.start_chat(model=resolved.model) if can_chat else None
+                            extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
+                            wire_retry = prompt_with_tools(bundle, tools, minimal=False, delta_only=False, quota_retry=True)
+                            if diag is not None:
+                                diag["wire_chars"] = len(wire_retry)
+                            output = await client.generate_content(
+                                wire_retry,
+                                model=resolved.model,
+                                temporary=True,
+                                extended_thinking=resolved.extended_thinking,
+                                **extra_kw,
+                            )
+                            text, thoughts = check_output(service, output)
+                            final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                    if diag is not None:
+                        diag["thought_chars"] = len(final_res.thoughts)
                     _note_stream_end(diag, chat_obj)
-                    _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
+                    _store_cached_chat(
+                        used_alias,
+                        resolved.served_name,
+                        messages,
+                        final_res,
+                        chat_obj,
+                        tools_active=tools.active,
+                        prefix_key=prefix_key,
+                    )
                     if hasattr(service, "record_upstream_success"):
                         service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
                     if diag is not None:
@@ -997,22 +1104,36 @@ async def stream_generation(
                     resolved = model_for(client, requested, reasoning_effort)
                     can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content_stream)
 
-                    for attempt_minimal in (False, True):
+                    retry_mode: str | None = None
+                    emitted_thoughts_prefix = ""
+                    while True:
+                        attempt_minimal = retry_mode == "minimal"
+                        attempt_quota_retry = retry_mode == "tool_quota"
                         result: GenerationResult | None = None
                         pending_first: GenerationResult | None = None
-                        yielded_to_caller = False
+                        yielded_content = False
                         refused_on_first = False
-                        can_retry_minimal = not attempt_minimal and bundle.can_build_minimal and not extra_used
+                        quota_refused = False
+                        can_retry_minimal = retry_mode is None and bundle.can_build_minimal and not extra_used
+                        can_retry_quota = retry_mode is None and tools.active and not extra_used
+                        quota_holding = can_retry_quota
+                        local_thoughts_emitted = 0
 
                         cached_chat = (
                             _lookup_cached_chat(used_alias, resolved.served_name, prefix_key)
-                            if (can_chat and not attempt_minimal and prefix_key)
+                            if (can_chat and retry_mode is None and prefix_key)
                             else None
                         )
                         use_delta = cached_chat is not None and bool(bundle.delta_prompt)
                         chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
 
-                        wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=use_delta)
+                        wire = prompt_with_tools(
+                            bundle,
+                            tools,
+                            minimal=attempt_minimal,
+                            delta_only=use_delta,
+                            quota_retry=attempt_quota_retry,
+                        )
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
                             diag["cache_hit"] = use_delta
@@ -1037,8 +1158,13 @@ async def stream_generation(
                                     except Exception:
                                         output_rejected = True
                                         raise
-                                    result = GenerationResult(text, resolved, thoughts=thoughts)
-                                    if can_retry_minimal and not yielded_to_caller and not thoughts.strip():
+                                    combined_thoughts = (
+                                        f"{emitted_thoughts_prefix}\n{thoughts}"
+                                        if (emitted_thoughts_prefix and thoughts)
+                                        else (emitted_thoughts_prefix or thoughts)
+                                    )
+                                    result = GenerationResult(text, resolved, thoughts=combined_thoughts)
+                                    if can_retry_minimal and not yielded_content and not combined_thoughts.strip():
                                         if _is_refusal(text) and bundle.minimal_prompt:
                                             refused_on_first = True
                                             extra_used = True
@@ -1046,12 +1172,34 @@ async def stream_generation(
                                                 diag["refusal_retried"] = True
                                                 diag["minimal_chars"] = len(bundle.minimal_prompt)
                                             break
-                                        if _might_be_refusal_prefix(text):
+                                        if not quota_holding and _might_be_refusal_prefix(text):
                                             pending_first = result
                                             continue
-                                    yielded_to_caller = True
+                                    if quota_holding:
+                                        if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
+                                            local_thoughts_emitted = len(combined_thoughts)
+                                            yielded_any = True
+                                            yield (GenerationResult("", resolved, thoughts=combined_thoughts), False)
+                                        if not text:
+                                            continue
+                                        if _is_false_tool_quota_refusal(text) and not parse_tool_calls(text)[0]:
+                                            quota_refused = True
+                                            extra_used = True
+                                            if prefix_key:
+                                                _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                                            if diag is not None:
+                                                diag["tool_quota_retried"] = True
+                                                diag["cache_hit"] = False
+                                            break
+                                        if len(text) <= _TOOL_QUOTA_BUFFER_CHARS and not _has_early_tool_fence(text):
+                                            pending_first = result
+                                            continue
+                                        quota_holding = False
+                                    yielded_content = True
                                     yielded_any = True
                                     pending_first = None
+                                    if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
+                                        local_thoughts_emitted = len(combined_thoughts)
                                     yield (result, False)
                             if result is None and pending_first is None:
                                 raise ValueError("The upstream stream did not produce a reply.")
@@ -1071,6 +1219,7 @@ async def stream_generation(
                         if delta_stale:
                             result = None
                             pending_first = None
+                            quota_holding = False
                             chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                             extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
                             wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=False)
@@ -1090,7 +1239,7 @@ async def stream_generation(
                                             service, output, widget_stripper, text_guard, thought_guard
                                         )
                                         result = GenerationResult(text, resolved, thoughts=thoughts)
-                                        yielded_to_caller = True
+                                        yielded_content = True
                                         yielded_any = True
                                         yield (result, False)
                             except Exception as retry_exc:
@@ -1098,16 +1247,49 @@ async def stream_generation(
                                 raise
 
                         if refused_on_first:
+                            if local_thoughts_emitted and result is not None:
+                                emitted_thoughts_prefix = result.thoughts
+                            retry_mode = "minimal"
+                            continue
+                        if quota_refused:
+                            if local_thoughts_emitted and result is not None:
+                                emitted_thoughts_prefix = result.thoughts
+                            retry_mode = "tool_quota"
                             continue
                         if result is None and pending_first is not None:
                             result = pending_first
                         if result is None:
                             raise ValueError("The upstream stream did not produce a reply.")
-                        if diag is not None:
-                            diag["thought_chars"] = len(result.thoughts)
                         final_res = finalize_tools(result, tools)
+                        if (
+                            quota_holding
+                            and can_retry_quota
+                            and not extra_used
+                            and not final_res.tool_calls
+                            and _is_false_tool_quota_refusal(final_res.text)
+                        ):
+                            extra_used = True
+                            if prefix_key:
+                                _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                            if diag is not None:
+                                diag["tool_quota_retried"] = True
+                                diag["cache_hit"] = False
+                            if local_thoughts_emitted:
+                                emitted_thoughts_prefix = final_res.thoughts
+                            retry_mode = "tool_quota"
+                            continue
+                        if diag is not None:
+                            diag["thought_chars"] = len(final_res.thoughts)
                         _note_stream_end(diag, chat_obj)
-                        _store_cached_chat(used_alias, resolved.served_name, messages, final_res, chat_obj)
+                        _store_cached_chat(
+                            used_alias,
+                            resolved.served_name,
+                            messages,
+                            final_res,
+                            chat_obj,
+                            tools_active=tools.active,
+                            prefix_key=prefix_key,
+                        )
                         if hasattr(service, "record_upstream_success"):
                             service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
                         if diag is not None:
