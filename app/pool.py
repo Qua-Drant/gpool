@@ -1321,8 +1321,41 @@ class AccountPool:
             "account": acc,
             "model": model,
             "started_at": now,
+            "slot_at": None,
+            "first_token_at": None,
         }
         return acc
+
+    def mark_slot_acquired(self, req_id: str, alias: str) -> None:
+        """Record the account serving a request; the first slot grant ends its queue phase."""
+        item = self.in_flight.get(req_id)
+        if item is None:
+            return
+        item["account"] = alias
+        if item.get("slot_at") is None:
+            item["slot_at"] = time.monotonic()
+
+    def mark_first_token(self, req_id: str) -> None:
+        """Record when upstream first returned content; ends the waiting-for-first-token phase."""
+        item = self.in_flight.get(req_id)
+        if item is None or item.get("first_token_at") is not None:
+            return
+        now = time.monotonic()
+        if item.get("slot_at") is None:
+            item["slot_at"] = now
+        item["first_token_at"] = now
+
+    @staticmethod
+    def _phase_split(item: dict[str, Any], now: float) -> tuple[str, float, float | None, float | None]:
+        """Split a request's elapsed time into (phase, queue_s, ttft_s, output_s) up to ``now``."""
+        start = item["started_at"]
+        slot_at = item.get("slot_at")
+        first_at = item.get("first_token_at")
+        if slot_at is None:
+            return "queue", now - start, None, None
+        if first_at is None:
+            return "ttft", slot_at - start, now - slot_at, None
+        return "output", slot_at - start, first_at - slot_at, now - first_at
 
     def finish_request(
         self,
@@ -1340,8 +1373,12 @@ class AccountPool:
         is_local_title: bool = False,
         tokens_est: int = 0,
         expected_error_epoch: int | None = None,
+        wire_chars: int = 0,
     ) -> None:
-        self.in_flight.pop(req_id, None)
+        item = self.in_flight.pop(req_id, None)
+        queue_s = wait_s = output_s = None
+        if item is not None and item.get("slot_at") is not None:
+            _, queue_s, wait_s, output_s = self._phase_split(item, time.monotonic())
         is_client_cancel = status_code == 499
         self.total_requests += 1
         ok = 200 <= status_code < 400
@@ -1387,7 +1424,24 @@ class AccountPool:
             latency_s=total_s,
             note=note,
             tokens_est=tokens_est,
+            queue_s=queue_s,
+            wait_s=wait_s,
+            output_s=output_s,
+            wire_chars=wire_chars,
         )
+
+    def _in_flight_view(self, item: dict[str, Any], now: float) -> dict[str, Any]:
+        phase, queue_s, ttft_s, output_s = self._phase_split(item, now)
+        return {
+            "time": item["time"],
+            "account": item["account"],
+            "model": item["model"],
+            "elapsed_s": round(now - item["started_at"], 1),
+            "phase": phase,
+            "queue_s": round(queue_s, 1),
+            "ttft_s": None if ttft_s is None else round(ttft_s, 1),
+            "output_s": None if output_s is None else round(output_s, 1),
+        }
 
     def append_log(
         self,
@@ -1402,6 +1456,10 @@ class AccountPool:
         ttft_s: float | None = None,
         note: str = "",
         tokens_est: int = 0,
+        queue_s: float | None = None,
+        wait_s: float | None = None,
+        output_s: float | None = None,
+        wire_chars: int = 0,
     ) -> None:
         self.event_log.append({
             "time": time.strftime("%H:%M:%S"),
@@ -1415,6 +1473,10 @@ class AccountPool:
             "total_s": latency_s,
             "note": note,
             "tokens_est": tokens_est,
+            "queue_s": queue_s,
+            "wait_s": wait_s,
+            "output_s": output_s,
+            "wire_chars": wire_chars,
         })
 
     def clear_logs(self) -> None:
@@ -1563,15 +1625,7 @@ class AccountPool:
             "model_distribution": model_dist,
             "sparkline_60s": self.sparkline_buckets(20, 60.0),
             "braille_60s": self.sparkline_buckets(60, 60.0),
-            "in_flight": [
-                {
-                    "time": item["time"],
-                    "account": item["account"],
-                    "model": item["model"],
-                    "elapsed_s": round(now - item["started_at"], 1),
-                }
-                for item in self.in_flight.values()
-            ],
+            "in_flight": [self._in_flight_view(item, now) for item in self.in_flight.values()],
             "recent_logs": list(self.event_log)[-40:],
             "notice": self.last_notice,
         }

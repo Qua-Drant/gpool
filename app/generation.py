@@ -886,8 +886,8 @@ async def run_generation(
         if diag is not None:
             diag["account"] = used_alias
             diag["error_epoch"] = attempt_error_epoch
-        if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
-            service.in_flight[req_id]["account"] = used_alias
+        if req_id and hasattr(service, "mark_slot_acquired"):
+            service.mark_slot_acquired(req_id, used_alias)
         served_model = requested
         try:
             try:
@@ -1123,8 +1123,8 @@ async def stream_generation(
         if diag is not None:
             diag["account"] = used_alias
             diag["error_epoch"] = attempt_error_epoch
-        if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
-            service.in_flight[req_id]["account"] = used_alias
+        if req_id and hasattr(service, "mark_slot_acquired"):
+            service.mark_slot_acquired(req_id, used_alias)
         yielded_any = False
         served_model = requested
         try:

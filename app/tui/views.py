@@ -461,6 +461,34 @@ def _render_telemetry_box(pal: Palette, snap: dict[str, Any], ui: UIState, width
     return lines
 
 
+_LIVE_PHASE_LABELS = {"queue": "排队中", "ttft": "等首字", "output": "输出中"}
+
+
+def _secs(sec: float | None, *, unit: bool = True) -> str:
+    if sec is None:
+        return "-"
+    return f"{sec:.1f}s" if unit else f"{sec:.1f}"
+
+
+def _compact_chars(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _format_live_phase(pal: Palette, inf: dict[str, Any], *, wide: bool) -> str:
+    elapsed_s = float(inf.get("elapsed_s") or 0.0)
+    phase = inf.get("phase") or "queue"
+    q = inf.get("queue_s")
+    if q is None and "phase" not in inf:
+        q = elapsed_s
+    t, o = inf.get("ttft_s"), inf.get("output_s")
+    label = _LIVE_PHASE_LABELS.get(phase, _LIVE_PHASE_LABELS["queue"])
+    if wide:
+        segs = f"排{_secs(q)} 首{_secs(t)} 出{_secs(o)}"
+    else:
+        segs = f"排{_secs(q, unit=False)}首{_secs(t, unit=False)}出{_secs(o, unit=False)}"
+    return f"{pal.AMBER}{label}{pal.RESET} {pal.DIM}{segs}{pal.RESET} {pal.AMBER}共{elapsed_s:.1f}s{pal.RESET}"
+
+
 def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
     ts = str(entry.get("time", "--:--:--"))
     method = str(entry.get("method", "POST"))
@@ -490,8 +518,29 @@ def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
         st_s = f"{pal.MINT}200 OK {pal.RESET}"
         lat_s = f"{pal.AMBER}{fmt_latency(tot):>5}{pal.RESET}"
         tkn_s = f"{pal.DIM}~{tkn:,} tkn{pal.RESET}" if tkn > 0 else f"{pal.DIM}-{pal.RESET}"
-        extra = f" {pal.BORDER}|{pal.RESET} {pal.MINT if '切号成功' in note else pal.CYAN}{note}{pal.RESET}" if note else ""
-        tail_s = f"{lat_s} {pal.BORDER}|{pal.RESET} {tkn_s}{extra}"
+        note_s = f"{pal.MINT if '切号成功' in note else pal.CYAN}{note}{pal.RESET}" if note else ""
+        extra = f" {pal.BORDER}|{pal.RESET} {note_s}" if note else ""
+        if entry.get("queue_s") is None:
+            tail_s = f"{lat_s} {pal.BORDER}|{pal.RESET} {tkn_s}{extra}"
+        else:
+            q, wt, out = entry.get("queue_s"), entry.get("wait_s"), entry.get("output_s")
+            wire = int(entry.get("wire_chars") or 0)
+            if width >= 106:
+                seg_s = f"{pal.DIM}排{_secs(q)} 首{_secs(wt)} 出{_secs(out)}{pal.RESET}"
+                wire_s = f"{pal.DIM}{wire:,}字{pal.RESET}" if wire > 0 else f"{pal.DIM}-{pal.RESET}"
+                sep = f" {pal.BORDER}|{pal.RESET} "
+                flags_s = f"{note_s}{sep}" if note else ""
+                # Flags ahead of prompt size and token estimate so the box cut drops the latter first.
+                tail_s = f"{lat_s} {seg_s}{sep}{flags_s}{wire_s}{sep}{tkn_s}"
+            else:
+                # Narrow: drop token estimate, unit-less segments; flags before prompt size so they survive truncation.
+                seg_s = f"{pal.DIM}排{_secs(q, unit=False)}首{_secs(wt, unit=False)}出{_secs(out, unit=False)}{pal.RESET}"
+                parts = [lat_s, seg_s]
+                if note_s:
+                    parts.append(note_s)
+                if wire > 0:
+                    parts.append(f"{pal.DIM}{_compact_chars(wire)}字{pal.RESET}")
+                tail_s = " ".join(parts)
 
     if width >= 106:
         m_col = fit_ansi(f"{pal.TEXT}{method}{pal.RESET}", 4)
@@ -534,7 +583,7 @@ def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int
     for inf in in_flights[:max_rows]:
         inf_acc = str(inf.get("account", "-"))
         inf_model = str(inf.get("model", "-"))
-        elapsed_s = float(inf.get("elapsed_s") or 0.0)
+        phase_s = _format_live_phase(pal, inf, wide=width >= 106)
         if width >= 106:
             a_col = fit_ansi(f"{pal.WHITE}{inf_acc}{pal.RESET}", 7)
             md_col = fit_ansi(f"{pal.CYAN}{inf_model}{pal.RESET}", 17)
@@ -542,7 +591,7 @@ def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int
                 f"{pal.DIM}[{inf['time']}]{pal.RESET} {pal.CYAN}{spin} LIVE{pal.RESET} "
                 f"{pal.DIM}{'/v1/chat/completions':<20}{pal.RESET} -> "
                 f"{a_col} {pal.BORDER}|{pal.RESET} {md_col} "
-                f"{pal.BORDER}|{pal.RESET} {pal.AMBER}流式生成中 {elapsed_s:.1f}s{pal.RESET}"
+                f"{pal.BORDER}|{pal.RESET} {phase_s}"
             )
         else:
             a_col = fit_ansi(f"{pal.WHITE}{inf_acc}{pal.RESET}", 6)
@@ -550,7 +599,7 @@ def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int
             rows.append(
                 f"{pal.DIM}[{inf['time']}]{pal.RESET} {pal.CYAN}{spin} LIVE{pal.RESET} "
                 f"{a_col} {pal.BORDER}|{pal.RESET} {md_col} "
-                f"{pal.BORDER}|{pal.RESET} {pal.AMBER}流式生成中 {elapsed_s:.1f}s{pal.RESET}"
+                f"{pal.BORDER}|{pal.RESET} {phase_s}"
             )
 
     offset = ui.log_scroll if scrollable else 0
