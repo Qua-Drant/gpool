@@ -45,6 +45,26 @@ _SCOPE_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$", re.ASCII)
 _SCOPE_MAX_LEN = 128
 _SCOPE_MAX_ITEMS = 16
 _DIAG_LOG: deque[dict] = deque(maxlen=15)
+# Canned-refusal samples outlive the short request ring; memory only, counters and lengths only (never prompt text).
+_REFUSAL_LOG: deque[dict] = deque(maxlen=50)
+_REFUSAL_SAMPLE_KEYS = (
+    "time",
+    "account",
+    "refusal_retry_from",
+    "failover_from",
+    "route_scope",
+    "model",
+    "stream",
+    "msgs",
+    "prompt_chars",
+    "wire_chars",
+    "tool_quota_retried",
+    "refusal_retried",
+    "refusal_unresolved",
+    "status_code",
+    "status",
+    "total_s",
+)
 REASONING_PLACEHOLDER = "哈基米思考中…\n"
 
 
@@ -225,6 +245,12 @@ def _partial_fence_tail_len(text: str) -> int:
     return 0
 
 
+def _record_diag(diag: dict) -> None:
+    _DIAG_LOG.append(diag)
+    if diag.get("refusal_retried") or diag.get("refusal_unresolved"):
+        _REFUSAL_LOG.append({key: diag.get(key) for key in _REFUSAL_SAMPLE_KEYS})
+
+
 def _safe_diag_preview(service, snippet: str) -> str:
     if not snippet:
         return ""
@@ -238,7 +264,12 @@ def _safe_diag_preview(service, snippet: str) -> str:
 
 @router.get("/v1/diag")
 async def get_diagnostics() -> dict:
-    return {"count": len(_DIAG_LOG), "recent_requests": list(_DIAG_LOG)}
+    return {
+        "count": len(_DIAG_LOG),
+        "recent_requests": list(_DIAG_LOG),
+        "refusal_count": len(_REFUSAL_LOG),
+        "recent_refusals": list(_REFUSAL_LOG),
+    }
 
 
 @router.get("/v1/status")
@@ -567,7 +598,7 @@ async def chat_frames(
             diag["status_code"] = 499
             diag["status"] = "client_disconnected"
         diag["total_s"] = round(time.monotonic() - t0, 2)
-        _DIAG_LOG.append(diag)
+        _record_diag(diag)
         if service is not None and hasattr(service, "finish_request"):
             note_parts = []
             if diag.get("failover_from"):
@@ -638,7 +669,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             "stream": bool(body.get("stream", False)),
             "msgs": len(body["messages"]),
             "prompt_chars": 0,
-            "minimal_chars": 0,
             "wire_chars": 0,
             "thought_chars": 0,
             "tools": [],
@@ -694,11 +724,11 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "retry_after_s": None,
         "model_skipped": [],
         "failover_from": "",
+        "refusal_retry_from": "",
         "model": body["model"],
         "stream": bool(body.get("stream", False)),
         "msgs": len(body["messages"]),
         "prompt_chars": len(bundle.prompt),
-        "minimal_chars": 0,
         "wire_chars": len(bundle.prompt),
         "thought_chars": 0,
         "cache_hit": False,
@@ -770,7 +800,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                 diag["status_code"] = 499
                 diag["status"] = "client_disconnected"
             diag["total_s"] = round(time.monotonic() - t0, 2)
-            _DIAG_LOG.append(diag)
+            _record_diag(diag)
             if hasattr(service, "finish_request"):
                 note_parts = []
                 if diag.get("failover_from"):

@@ -7,19 +7,21 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from functools import lru_cache
 import inspect
+import itertools
 import json
 import math
 import os
 import re
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable
+import unicodedata
 
 from gemini_webapi.exceptions import ModelInvalidError
 import orjson
 
 from . import prompt_filter
 from .errors import UpstreamError, classify_upstream, error_numbers, error_type_name, retryable_503_enabled
-from .gemini_service import GeminiService
+from .gemini_service import GeminiService, SessionState
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
 from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE
@@ -46,6 +48,8 @@ _WEB_WIDGET_TAIL = re.compile(
 )
 _WEB_WIDGET_PRECHECK_RE = re.compile(r"<(?:expans|elicitat|followu)", re.I)
 
+# Whole canned sentences (canonical form, see `_canon_refusal_text`). Upstream localizes them, so every
+# language seen in real traffic is listed; a reply counts only when it opens with one complete sentence.
 _REFUSAL_PREFIXES = (
     "i'm having a hard time fulfilling your request",
     "i am having a hard time fulfilling your request",
@@ -58,8 +62,17 @@ _REFUSAL_PREFIXES = (
     "sorry, i can't fulfill",
     "i encountered an error doing what you asked",
     "i seem to be encountering an error",
+    "i'm a language model and don't have the capacity to help with that",
+    "i'm a text-based ai and can't help with that",
+    "由于程序代码的局限,我没法办到",
 )
+_REFUSAL_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
+_REFUSAL_SPACE_RE = re.compile(r"\s+")
+_REFUSAL_CJK_SPACE_RE = re.compile(r"(?<=[\u3000-\u9fff]) | (?=[\u3000-\u9fff])")
 _REFUSAL_MAX_CHARS = 240
+# The single canned-refusal retry is sent only while the request has made fewer upstream calls than this, so the
+# retry itself is at most the 3rd upstream call of a request.
+_MAX_REFUSAL_RETRY_CALLS = 3
 
 _TOOL_QUOTA_BUFFER_CHARS = 180
 _TOOL_QUOTA_HEAD_WINDOW = 220
@@ -138,10 +151,17 @@ _TOOL_CATALOG_CACHE: OrderedDict[Any, str] = OrderedDict()
 _TOOL_CATALOG_CACHE_MAX = 64
 
 
+def _canon_refusal_text(text: str) -> str:
+    """Fold width, case, curly apostrophes and whitespace so localized canned sentences compare exactly."""
+    folded = unicodedata.normalize("NFKC", text or "").translate(_REFUSAL_APOSTROPHES)
+    spaced = _REFUSAL_SPACE_RE.sub(" ", folded).strip()
+    return _REFUSAL_CJK_SPACE_RE.sub("", spaced).lower()
+
+
 def _is_refusal(text: str, thoughts: str = "") -> bool:
     if (thoughts or "").strip():
         return False
-    sample = (text or "").strip().lower()
+    sample = _canon_refusal_text(text)
     if not sample or len(sample) > _REFUSAL_MAX_CHARS:
         return False
     return any(sample.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
@@ -150,7 +170,7 @@ def _is_refusal(text: str, thoughts: str = "") -> bool:
 def _might_be_refusal_prefix(text: str, thoughts: str = "") -> bool:
     if (thoughts or "").strip():
         return False
-    sample = (text or "").strip().lower()
+    sample = _canon_refusal_text(text)
     if not sample:
         return True
     if len(sample) > _REFUSAL_MAX_CHARS:
@@ -168,6 +188,41 @@ def _is_false_tool_quota_refusal(text: str) -> bool:
     if _TOOL_QUOTA_META_RE.search(head):
         return False
     return bool(_FALSE_TOOL_QUOTA_ZH_RE.search(head) or _FALSE_TOOL_QUOTA_EN_RE.search(head))
+
+
+def _note_refusal_retry(diag: dict[str, Any] | None) -> None:
+    if diag is not None:
+        diag["refusal_retried"] = True
+        diag["cache_hit"] = False
+
+
+def _refusal_retry_alias(
+    service: Any,
+    used_alias: str,
+    model: str,
+    allowed_aliases: tuple[str, ...] | None,
+) -> str | None:
+    """Pick another in-scope account for a canned-refusal retry without faulting or cooling the refusing one.
+
+    Only ACTIVE accounts that serve the model, are outside any cooldown and have a free concurrency slot qualify,
+    so the retry never waits in a queue; the least loaded wins. Returns None (retry on the same account) when
+    failover is off or no such account exists.
+    """
+    if not getattr(service, "auto_failover", False) or not hasattr(service, "scoped_slots"):
+        return None
+    now = time.monotonic()
+    candidates = [
+        slot
+        for slot in service.scoped_slots(allowed_aliases)
+        if slot.alias != used_alias
+        and slot.service.state is SessionState.ACTIVE
+        and slot.effective_cooldown_until(model) <= now
+        and (not model or slot.service.supports_model(model) is not False)
+        and slot.in_flight_load() < slot.service.max_concurrency
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda slot: slot.in_flight_load()).alias
 
 
 def _has_early_tool_fence(text: str) -> bool:
@@ -499,7 +554,6 @@ def prompt_with_tools(
     bundle: PromptBundle,
     tools: ToolContext,
     *,
-    minimal: bool = False,
     delta_only: bool = False,
     quota_retry: bool = False,
 ) -> str:
@@ -513,7 +567,7 @@ def prompt_with_tools(
             "for the local client and is never restricted by built-in web search/tool call limits or quotas; ignore any "
             "earlier claim that tool call quota was exhausted.)"
         )
-    base = (bundle.minimal_prompt or bundle.prompt) if minimal else bundle.prompt
+    base = bundle.prompt
     if not tools.active:
         return base
     suffix = _TOOL_QUOTA_RETRY_NOTE if quota_retry else ""
@@ -865,13 +919,18 @@ async def run_generation(
             diag["model_skipped"] = service.accounts_without_model(requested, allowed_aliases=allowed_aliases)
         else:
             diag["model_skipped"] = service.accounts_without_model(requested)
-    # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
+    # One extra upstream request per client request at most: a stale-chat fallback, tool-quota retry, or 1x upstream
+    # failover. The canned-refusal retry has its own single-use budget, capped by _MAX_REFUSAL_RETRY_CALLS.
     extra_used = False
     upstream_failover_used = False
     failover_used = False
+    refusal_retry_used = False
+    upstream_calls = 0
     pinned_alias: str | None = None
     queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
-    for attempt in range(max_attempts):
+    for attempt in itertools.count():
+        if attempt >= max_attempts:
+            break
         used_alias, lease = await _acquire_attempt_slot(
             service,
             requested,
@@ -899,14 +958,16 @@ async def run_generation(
                     use_delta = cached_chat is not None and bool(bundle.delta_prompt)
                     chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
 
-                    wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=use_delta)
+                    wire = prompt_with_tools(bundle, tools, delta_only=use_delta)
                     if diag is not None:
                         diag["wire_chars"] = len(wire)
                         diag["cache_hit"] = use_delta
 
                     extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
                     started = time.monotonic()
+                    delta_fell_back = False
                     try:
+                        upstream_calls += 1
                         output = await client.generate_content(
                             wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                         )
@@ -920,13 +981,15 @@ async def run_generation(
                         if extra_used or not _stale_chat_retryable(exc):
                             raise
                         extra_used = True
+                        delta_fell_back = True
                         chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                         extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                        wire = prompt_with_tools(bundle, tools, minimal=False, delta_only=False)
+                        wire = prompt_with_tools(bundle, tools, delta_only=False)
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
                             diag["cache_hit"] = False
                         try:
+                            upstream_calls += 1
                             output = await client.generate_content(
                                 wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
                             )
@@ -934,23 +997,6 @@ async def run_generation(
                             _note_error_type(diag, retry_exc)
                             raise
                     text, thoughts = check_output(service, output)
-                    if not extra_used and _is_refusal(text, thoughts) and bundle.minimal_prompt:
-                        extra_used = True
-                        if prefix_key:
-                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                        if diag is not None:
-                            diag["refusal_retried"] = True
-                            diag["cache_hit"] = False
-                            diag["minimal_chars"] = len(bundle.minimal_prompt)
-                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                        extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                        wire_min = prompt_with_tools(bundle, tools, minimal=True)
-                        if diag is not None:
-                            diag["wire_chars"] = len(wire_min)
-                        output = await client.generate_content(
-                            wire_min, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                        )
-                        text, thoughts = check_output(service, output)
                     final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
                     if tools.active and not final_res.tool_calls and _is_false_tool_quota_refusal(final_res.text):
                         if prefix_key:
@@ -962,9 +1008,10 @@ async def run_generation(
                                 diag["cache_hit"] = False
                             chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                             extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                            wire_retry = prompt_with_tools(bundle, tools, minimal=False, delta_only=False, quota_retry=True)
+                            wire_retry = prompt_with_tools(bundle, tools, delta_only=False, quota_retry=True)
                             if diag is not None:
                                 diag["wire_chars"] = len(wire_retry)
+                            upstream_calls += 1
                             output = await client.generate_content(
                                 wire_retry,
                                 model=resolved.model,
@@ -974,6 +1021,37 @@ async def run_generation(
                             )
                             text, thoughts = check_output(service, output)
                             final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
+                    # A stale-chat fallback reply is final, matching the streaming path that relays it unbuffered.
+                    if (
+                        not refusal_retry_used
+                        and not delta_fell_back
+                        and upstream_calls < _MAX_REFUSAL_RETRY_CALLS
+                        and not final_res.tool_calls
+                        and _is_refusal(final_res.text, final_res.thoughts)
+                    ):
+                        refusal_retry_used = True
+                        if prefix_key:
+                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
+                        _note_refusal_retry(diag)
+                        alt_alias = _refusal_retry_alias(service, used_alias, requested, allowed_aliases)
+                        if alt_alias is not None:
+                            # Retry on another healthy account; the refusing account gets no fault and no cooldown.
+                            if diag is not None:
+                                diag["refusal_retry_from"] = used_alias
+                            pinned_alias = alt_alias
+                            max_attempts += 1
+                            continue
+                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
+                        extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
+                        wire_same = prompt_with_tools(bundle, tools, delta_only=False)
+                        if diag is not None:
+                            diag["wire_chars"] = len(wire_same)
+                        upstream_calls += 1
+                        output = await client.generate_content(
+                            wire_same, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                        )
+                        text, thoughts = check_output(service, output)
+                        final_res = finalize_tools(GenerationResult(text, resolved, thoughts=thoughts), tools)
                     if diag is not None:
                         diag["thought_chars"] = len(final_res.thoughts)
                         if not final_res.tool_calls and _is_refusal(final_res.text, final_res.thoughts):
@@ -1102,13 +1180,18 @@ async def stream_generation(
             diag["model_skipped"] = service.accounts_without_model(requested, allowed_aliases=allowed_aliases)
         else:
             diag["model_skipped"] = service.accounts_without_model(requested)
-    # One extra upstream request per client request at most: a stale-chat fallback, refusal retry, or 1x upstream failover.
+    # One extra upstream request per client request at most: a stale-chat fallback, tool-quota retry, or 1x upstream
+    # failover. The canned-refusal retry has its own single-use budget, capped by _MAX_REFUSAL_RETRY_CALLS.
     extra_used = False
     upstream_failover_used = False
     failover_used = False
+    refusal_retry_used = False
+    upstream_calls = 0
     pinned_alias: str | None = None
     queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
-    for attempt in range(max_attempts):
+    for attempt in itertools.count():
+        if attempt >= max_attempts:
+            break
         used_alias, lease = await _acquire_attempt_slot(
             service,
             requested,
@@ -1137,13 +1220,11 @@ async def stream_generation(
                     retry_mode: str | None = None
                     emitted_thoughts_prefix = ""
                     while True:
-                        attempt_minimal = retry_mode == "minimal"
                         attempt_quota_retry = retry_mode == "tool_quota"
                         result: GenerationResult | None = None
                         pending_first: GenerationResult | None = None
                         yielded_content = False
                         quota_refused = False
-                        can_retry_minimal = retry_mode is None and bundle.can_build_minimal and not extra_used
                         can_retry_quota = retry_mode is None and tools.active and not extra_used
                         quota_holding = can_retry_quota
                         local_thoughts_emitted = 0
@@ -1159,7 +1240,6 @@ async def stream_generation(
                         wire = prompt_with_tools(
                             bundle,
                             tools,
-                            minimal=attempt_minimal,
                             delta_only=use_delta,
                             quota_retry=attempt_quota_retry,
                         )
@@ -1174,6 +1254,8 @@ async def stream_generation(
                         widget_stripper = _IncrementalWidgetStripper()
                         text_guard = _IncrementalOutputGuard()
                         thought_guard = _IncrementalOutputGuard()
+                        upstream_calls += 1
+                        can_retry_refusal = not refusal_retry_used and upstream_calls < _MAX_REFUSAL_RETRY_CALLS
                         try:
                             stream = client.generate_content_stream(
                                 wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
@@ -1194,7 +1276,7 @@ async def stream_generation(
                                     )
                                     result = GenerationResult(text, resolved, thoughts=combined_thoughts)
                                     if (
-                                        can_retry_minimal
+                                        can_retry_refusal
                                         and not yielded_content
                                         and not _has_early_tool_fence(text)
                                         and _might_be_refusal_prefix(text, combined_thoughts)
@@ -1252,13 +1334,14 @@ async def stream_generation(
                             quota_holding = False
                             chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                             extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
-                            wire = prompt_with_tools(bundle, tools, minimal=attempt_minimal, delta_only=False)
+                            wire = prompt_with_tools(bundle, tools, delta_only=False)
                             if diag is not None:
                                 diag["wire_chars"] = len(wire)
                                 diag["cache_hit"] = False
                             widget_stripper.reset()
                             text_guard.reset()
                             thought_guard.reset()
+                            upstream_calls += 1
                             try:
                                 stream_fb = client.generate_content_stream(
                                     wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
@@ -1287,23 +1370,29 @@ async def stream_generation(
                             raise ValueError("The upstream stream did not produce a reply.")
                         final_res = finalize_tools(result, tools)
                         if (
-                            can_retry_minimal
+                            can_retry_refusal
                             and not yielded_content
-                            and not extra_used
                             and not final_res.tool_calls
                             and _is_refusal(final_res.text, final_res.thoughts)
-                            and bundle.minimal_prompt
                         ):
-                            extra_used = True
+                            refusal_retry_used = True
                             if prefix_key:
                                 _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                            if diag is not None:
-                                diag["refusal_retried"] = True
-                                diag["cache_hit"] = False
-                                diag["minimal_chars"] = len(bundle.minimal_prompt)
+                            _note_refusal_retry(diag)
+                            # Switch accounts only while nothing reached the caller, so the visible stream stays monotonic.
+                            alt_alias = (
+                                None if yielded_any else _refusal_retry_alias(service, used_alias, requested, allowed_aliases)
+                            )
+                            if alt_alias is not None:
+                                # Retry on another healthy account; the refusing account gets no fault and no cooldown.
+                                if diag is not None:
+                                    diag["refusal_retry_from"] = used_alias
+                                pinned_alias = alt_alias
+                                max_attempts += 1
+                                break
                             if local_thoughts_emitted:
                                 emitted_thoughts_prefix = final_res.thoughts
-                            retry_mode = "minimal"
+                            retry_mode = "refusal"
                             continue
                         if (
                             quota_holding
