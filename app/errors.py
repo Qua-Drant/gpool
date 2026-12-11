@@ -53,6 +53,10 @@ OVERLOADED = UpstreamError("The upstream service is temporarily overloaded. Retr
 QUEUE_FULL = UpstreamError("The local gateway request queue is full. Retry shortly.", 503, "gateway_queue_full")
 QUEUE_TIMEOUT = UpstreamError("Timed out waiting in the local gateway queue. Retry shortly.",
                               503, "gateway_queue_timeout")
+ACCOUNT_BUSY = UpstreamError("The requested account is busy or cooling down. Retry after the indicated delay.",
+                             429, "account_busy")
+UPSTREAM_BUSY = UpstreamError("The upstream service is under pressure for the requested account. "
+                              "Retry after the indicated delay.", 429, "upstream_busy")
 FAILED = UpstreamError("The upstream request failed. The session has stopped.", 502, "upstream_error")
 BLOCKED = UpstreamError("The session is stopped. Provide a new session in the local operator console.",
                         423, "session_circuit_open")
@@ -73,6 +77,15 @@ def overload_error(base: UpstreamError, *, retry_after: float | int | None = Non
         retry_after=ra,
         should_retry=retryable_503_enabled(),
     )
+
+
+PINNED_RETRY_AFTER_MAX_S = 60
+
+
+def pinned_busy_error(base: UpstreamError, *, retry_after: float | int) -> UpstreamError:
+    """A 429 for a single-account route; Retry-After stays within 1..60s so OpenAI SDKs honor it."""
+    ra = min(PINNED_RETRY_AFTER_MAX_S, max(1, math.ceil(float(retry_after))))
+    return UpstreamError(base.message, base.status_code, base.code, retry_after=ra)
 
 
 def classify_upstream(exc: Exception) -> UpstreamError:
@@ -115,11 +128,11 @@ def detached(error: UpstreamError) -> UpstreamError:
 
 
 def _underlying(exc: BaseException) -> BaseException:
-    if isinstance(exc, UpstreamError):
-        inner = exc.__context__
-        if inner is not None and not isinstance(inner, UpstreamError):
-            return inner
-    return exc
+    # Follow mapped errors (e.g. a pinned-route 429 raised while handling a 502) down to the original failure.
+    cur = exc
+    while isinstance(cur, UpstreamError) and cur.__context__ is not None:
+        cur = cur.__context__
+    return exc if isinstance(cur, UpstreamError) else cur
 
 
 def error_type_name(exc: BaseException) -> str:

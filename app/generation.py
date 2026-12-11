@@ -20,11 +20,19 @@ from gemini_webapi.exceptions import ModelInvalidError
 import orjson
 
 from . import prompt_filter
-from .errors import UpstreamError, classify_upstream, error_numbers, error_type_name, retryable_503_enabled
+from .errors import (
+    UPSTREAM_BUSY,
+    UpstreamError,
+    classify_upstream,
+    error_numbers,
+    error_type_name,
+    pinned_busy_error,
+    retryable_503_enabled,
+)
 from .gemini_service import GeminiService, SessionState
 from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
-from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE
+from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1095_CODE, UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE
 from .tools import ParsedToolCall, ToolChoice, ToolSpec, build_tool_instructions, parse_tool_calls
 from .translation import PromptBundle, _mask_sys_paths, _turn_digest
 
@@ -867,9 +875,19 @@ async def _acquire_attempt_slot(
     queue_scope_key: str,
     disconnect_check: Callable[[], Awaitable[bool]] | None,
     diag: dict[str, Any] | None,
+    pinned_route: bool = False,
 ) -> tuple[str, Any]:
     if hasattr(service, "acquire_slot"):
-        if pinned_alias is not None:
+        if pinned_route:
+            lease = await service.acquire_slot(
+                sticky_alias=allowed_aliases[0],
+                model=requested,
+                allowed_aliases=allowed_aliases,
+                queue_scope_key=queue_scope_key,
+                disconnect_check=disconnect_check,
+                pinned=True,
+            )
+        elif pinned_alias is not None:
             lease = await service.acquire_slot(
                 sticky_alias=pinned_alias,
                 model=requested,
@@ -895,6 +913,17 @@ async def _acquire_attempt_slot(
         return pinned_alias, None
     alias = await _pick_account(service, requested, prefix_key, allow_balance=True, allowed_aliases=allowed_aliases)
     return alias, None
+
+
+def _is_pinned_route(service: Any, allowed_aliases: tuple[str, ...] | None) -> bool:
+    """A single-account scope: it cannot fail over, so upstream pressure is reported as 429."""
+    return allowed_aliases is not None and len(allowed_aliases) == 1 and hasattr(service, "record_pinned_fault")
+
+
+def _is_upstream_pressure(exc: UpstreamError) -> bool:
+    if exc.code == "upstream_overloaded":
+        return True
+    return exc.code == "upstream_error" and error_numbers(exc)[0] == UPSTREAM_ERROR_1095_CODE
 
 
 def _release_attempt_slot(service: Any, lease: Any) -> None:
@@ -930,6 +959,7 @@ async def run_generation(
     refusal_retry_used = False
     upstream_calls = 0
     pinned_alias: str | None = None
+    pinned_route = _is_pinned_route(service, allowed_aliases)
     queue_scope_key = "" if allowed_aliases is None else ",".join(sorted(allowed_aliases))
     for attempt in itertools.count():
         if attempt >= max_attempts:
@@ -943,6 +973,7 @@ async def run_generation(
             queue_scope_key=queue_scope_key,
             disconnect_check=disconnect_check,
             diag=diag,
+            pinned_route=pinned_route,
         )
         attempt_error_epoch = service.slot_error_epoch(used_alias) if hasattr(service, "slot_error_epoch") else None
         if diag is not None:
@@ -1075,12 +1106,26 @@ async def run_generation(
                             expected_error_epoch=attempt_error_epoch,
                             model=served_model,
                         )
+                    if pinned_route:
+                        service.record_pinned_success(used_alias, lease_epoch=getattr(lease, "pinned_epoch", 0))
                     if diag is not None:
                         diag["retry_after_s"] = None
                     return final_res
             finally:
                 _release_attempt_slot(service, lease)
         except UpstreamError as exc:
+            if pinned_route and _is_upstream_pressure(exc):
+                err_code, http_status = error_numbers(exc)
+                retry_after = service.record_pinned_fault(
+                    used_alias,
+                    lease_epoch=getattr(lease, "pinned_epoch", 0),
+                    error_code=err_code,
+                    http_status=http_status,
+                )
+                busy = pinned_busy_error(UPSTREAM_BUSY, retry_after=retry_after)
+                if diag is not None:
+                    diag["retry_after_s"] = busy.retry_after
+                raise busy
             if exc.code == "upstream_overloaded" and hasattr(service, "record_upstream_overloaded"):
                 backoff_s = service.record_upstream_overloaded(used_alias)
                 retry_after = max(1, math.ceil(backoff_s))
