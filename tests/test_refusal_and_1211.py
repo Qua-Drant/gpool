@@ -92,6 +92,9 @@ class _ScriptedClient:
 
     async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
         step = self._next(prompt, chat)
+        if isinstance(step, tuple) and len(step) == 3 and step[0] == "delay":
+            await asyncio.sleep(step[1])
+            step = step[2]
         if isinstance(step, BaseException):
             raise step
         last = step[-1]
@@ -322,10 +325,10 @@ async def test_local_title_diag_includes_refusal_unresolved_false():
         assert rec["refusal_unresolved"] is False
 
 
-# ---- 3. Upstream 1211 two-tier failover, cooldown, renew hint, anti-amplification ----
+# ---- 3. Upstream 1211 per-model short cooldown (never needs_renew), fast failover, anti-amplification ----
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_1211_first_hit_cools_20s_fails_over_without_renew_and_second_hit_marks_renew_120s(
+async def test_1211_per_model_first_20s_second_60s_never_marks_renew_and_fails_over(
     stream: bool, monkeypatch
 ):
     now = [1000.0]
@@ -342,36 +345,277 @@ async def test_1211_first_hit_cools_20s_fails_over_without_renew_and_second_hit_
     alt1 = pool.get_slot("alt1")
     assert alt1 is not None
 
-    # 1st 1211: 20s short cooldown ("1211退避"), needs_renew=False, immediate single-hop model-aware failover to main.
+    # 1st 1211 on gemini-neon: 20s model-only cooldown, slot stays ACTIVE, needs_renew=False, single-hop failover to main.
     diag1: dict = {}
     text1 = await _run(pool, MODEL_PRO, stream=stream, diag=diag1)
     assert text1 == "ok-after-1st-1211"
-    assert alt1.consecutive_error_1211 == 1
-    assert alt1.consecutive_upstream_errors == 1
+    assert alt1.consecutive_model_1211.get(MODEL_PRO) == 1
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 20
+    assert alt1.model_cooldown_remaining_s(MODEL_COMMON) == 0
+    assert alt1.service.cooldown_remaining_s() == 0
+    assert alt1.status_badge() == "ACTIVE"
+    assert alt1.consecutive_upstream_errors == 0
     assert alt1.last_error == "upstream_error(1211)"
-    assert alt1.service.cooldown_remaining_s() == 20
-    assert alt1.service.cooldown_reason == "1211退避"
-    assert vis_width(alt1.service.cooldown_reason) == 8
     assert alt1.needs_renew is False
+    assert alt1.renew_reason == ""
     assert diag1["failover_from"] == "alt1"
     assert diag1["account"] == "main"
     assert [c[0] for c in calls] == ["alt1", "main"]
 
-    # After 20s cooldown thaws, select alt1 again -> 2nd consecutive 1211: 120s cooldown + needs_renew=True + failover.
+    # After 20s thaw, 2nd consecutive 1211 on gemini-neon: 60s model-only cooldown, STILL ACTIVE and needs_renew=False.
     now[0] += 25.0
     pool.active_alias = "alt1"
     diag2: dict = {}
     text2 = await _run(pool, MODEL_PRO, stream=stream, diag=diag2)
     assert text2 == "ok-after-2nd-1211"
-    assert alt1.consecutive_error_1211 == 2
-    assert alt1.service.cooldown_remaining_s() == 120
-    assert alt1.service.cooldown_reason == "连续1211·需续期"
-    assert alt1.needs_renew is True
-    assert alt1.renew_reason == "连续1211报错"
+    assert alt1.consecutive_model_1211.get(MODEL_PRO) == 2
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 60
+    assert alt1.model_cooldown_remaining_s(MODEL_COMMON) == 0
+    assert alt1.service.cooldown_remaining_s() == 0
+    assert alt1.status_badge() == "ACTIVE"
+    assert alt1.needs_renew is False
+    assert alt1.renew_reason == ""
     assert diag2["failover_from"] == "alt1"
     assert diag2["account"] == "main"
     assert [c[0] for c in calls] == ["alt1", "main", "alt1", "main"]
-    assert "secret-raw-1211" not in str(pool.snapshot(include_model_fields=False))
+    snap = pool.snapshot(include_model_fields=False)
+    assert snap["renew_accounts"] == []
+    assert "secret-raw-1211" not in str(snap)
+
+
+def test_1211_neutral_last_notice_without_failover_or_renew_claim(monkeypatch):
+    now = [1500.0]
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: now[0])
+
+    pool = AccountPool(auto_failover=False, port=48963)
+    slot = pool.add_slot("alt1", "p1", "t1", {})
+    slot.service.state = SessionState.ACTIVE
+
+    assert pool.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO) is True
+    assert "短退避 20s" in pool.last_notice
+    assert "并切号" not in pool.last_notice
+    assert "建议续期" not in pool.last_notice
+    assert slot.needs_renew is False
+    assert slot.status_badge() == "ACTIVE"
+
+    assert pool.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO) is True
+    assert "短退避 60s" in pool.last_notice
+    assert "并切号" not in pool.last_notice
+    assert "建议续期" not in pool.last_notice
+    assert slot.needs_renew is False
+    assert slot.status_badge() == "ACTIVE"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_1211_on_one_model_never_blocks_other_model_and_other_model_success_preserves_cooldown(
+    stream: bool, monkeypatch
+):
+    now = [1800.0]
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: now[0])
+
+    pool, calls = _make_pool([
+        ("alt1", [APIError("e1211-1", error_code=1211), ["h2-ok-1"], APIError("e1211-2", error_code=1211), ["h2-ok-2"]], PRO_MODELS),
+        ("main", [["neon-main-1"], ["neon-main-2"]], PRO_MODELS),
+    ])
+    alt1 = pool.get_slot("alt1")
+    assert alt1 is not None
+
+    # 1st 1211 on gemini-neon fails over to main; alt1 cools 20s on gemini-neon only.
+    assert await _run(pool, MODEL_PRO, stream=stream) == "neon-main-1"
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 20
+    assert alt1.status_badge() == "ACTIVE"
+
+    # Immediately call gemini-4-hydrogen pinned to alt1 -> must succeed with zero wait and preserve neon cooldown!
+    diag_h2: dict = {}
+    if not stream:
+        res_h2 = (
+            await run_generation(
+                pool,
+                MODEL_COMMON,
+                _bundle(),
+                _tools(),
+                diag=diag_h2,
+                allowed_aliases=("alt1",),
+            )
+        ).text
+    else:
+        res_h2 = None
+        async for res, is_final in stream_generation(
+            pool,
+            MODEL_COMMON,
+            _bundle(),
+            _tools(),
+            [False],
+            diag=diag_h2,
+            allowed_aliases=("alt1",),
+        ):
+            if is_final:
+                res_h2 = res.text
+    assert res_h2 == "h2-ok-1"
+    assert diag_h2["account"] == "alt1"
+    assert alt1.consecutive_model_1211.get(MODEL_PRO) == 1
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 20
+
+    # After 25s thaw, 2nd 1211 on gemini-neon escalates to 60s (proving h2 success did NOT reset neon counter).
+    now[0] += 25.0
+    pool.active_alias = "alt1"
+    assert await _run(pool, MODEL_PRO, stream=stream) == "neon-main-2"
+    assert alt1.consecutive_model_1211.get(MODEL_PRO) == 2
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 60
+    assert alt1.needs_renew is False
+
+    # Even during 60s neon cooldown, alt1 still serves gemini-4-hydrogen immediately.
+    res_h2_2 = (
+        await run_generation(
+            pool,
+            MODEL_COMMON,
+            _bundle(),
+            _tools(),
+            diag={},
+            allowed_aliases=("alt1",),
+        )
+    ).text
+    assert res_h2_2 == "h2-ok-2"
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 60
+    assert alt1.needs_renew is False
+
+
+async def test_1211_reasoning_suffix_shares_canonical_model_cooldown(monkeypatch):
+    now = [1900.0]
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: now[0])
+
+    pool, calls = _make_pool([
+        ("alt1", [APIError("e1211", error_code=1211), ["h2-on-alt1"]], PRO_MODELS),
+        ("main", [["neon-failover"], ["neon-direct-main"]], PRO_MODELS),
+    ])
+    alt1 = pool.get_slot("alt1")
+    assert alt1 is not None
+
+    assert await _run(pool, f"{MODEL_PRO}-high", stream=False) == "neon-failover"
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) == 20
+    assert alt1.model_cooldown_remaining_s(f"{MODEL_PRO}-deep") == 20
+
+    # Subsequent base gemini-neon request skips cooling alt1 even if active_alias points back to alt1.
+    pool.active_alias = "alt1"
+    assert await _run(pool, MODEL_PRO, stream=False) == "neon-direct-main"
+    assert [c[0] for c in calls] == ["alt1", "main", "main"]
+
+    # Common model on alt1 remains unaffected.
+    assert (
+        await run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt1",))
+    ).text == "h2-on-alt1"
+
+
+async def test_1211_same_model_success_and_clear_reset_while_epoch_blocks_stale_success(monkeypatch):
+    now = [2100.0]
+    monkeypatch.setattr("app.pool.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: now[0])
+
+    pool = AccountPool(auto_failover=False, port=48963)
+    slot = pool.add_slot("alt1", "p1", "t1", {})
+    slot.service.state = SessionState.ACTIVE
+
+    stale_epoch = pool.slot_error_epoch("alt1")
+    assert pool.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO) is True
+    assert slot.model_cooldown_remaining_s(MODEL_PRO) == 20
+    assert slot.consecutive_model_1211.get(MODEL_PRO) == 1
+
+    # Concurrent slow success started before the 1211 must NOT overwrite the newer cooldown/counter.
+    assert pool.record_upstream_success("alt1", expected_error_epoch=stale_epoch, model=MODEL_PRO) is False
+    assert slot.model_cooldown_remaining_s(MODEL_PRO) == 20
+    assert slot.consecutive_model_1211.get(MODEL_PRO) == 1
+
+    # Genuine success on the same model with current epoch clears cooldown, counter, and notice.
+    cur_epoch = pool.slot_error_epoch("alt1")
+    assert pool.record_upstream_success("alt1", expected_error_epoch=cur_epoch, model=MODEL_PRO) is True
+    assert slot.model_cooldown_remaining_s(MODEL_PRO) == 0
+    assert slot.consecutive_model_1211.get(MODEL_PRO, 0) == 0
+    assert "恢复正常" in pool.last_notice
+
+    # Next 1211 starts back at 20s (not 60s), and clear_error_state() / re-auth wipes model cooldowns too.
+    assert pool.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO) is True
+    assert slot.model_cooldown_remaining_s(MODEL_PRO) == 20
+    slot.clear_error_state()
+    assert slot.model_cooldowns == {}
+    assert slot.consecutive_model_1211 == {}
+
+
+async def test_1211_concurrent_slow_http_success_cannot_overwrite_newer_model_cooldown():
+    pool, _ = _make_pool([
+        ("alt1", [("delay", 0.08, ["slow-neon-ok"]), APIError("newer-1211", error_code=1211)], PRO_MODELS),
+        ("main", [["failover-neon-ok"]], PRO_MODELS),
+    ])
+    token = secrets.token_hex(32)
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        req_slow = asyncio.create_task(
+            http.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": MODEL_PRO, "stream": False, "messages": [{"role": "user", "content": "slow req"}]},
+            )
+        )
+        await asyncio.sleep(0.015)
+        r_1211 = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL_PRO, "stream": False, "messages": [{"role": "user", "content": "1211 req"}]},
+        )
+        assert r_1211.status_code == 200
+        assert r_1211.json()["choices"][0]["message"]["content"] == "failover-neon-ok"
+        r_slow = await req_slow
+        assert r_slow.status_code == 200
+        assert r_slow.json()["choices"][0]["message"]["content"] == "slow-neon-ok"
+
+    alt1 = pool.get_slot("alt1")
+    assert alt1 is not None
+    assert alt1.consecutive_model_1211.get(MODEL_PRO) == 1
+    assert alt1.model_cooldown_remaining_s(MODEL_PRO) > 0
+    assert alt1.needs_renew is False
+    assert alt1.status_badge() == "ACTIVE"
+
+
+async def test_1211_all_supporting_slots_cooling_never_hammers_and_never_blocks_other_model():
+    pool, calls = _make_pool(
+        [
+            ("alt1", [["h2-alt1"]], PRO_MODELS),
+            ("main", [["h2-main"]], PRO_MODELS),
+            ("alt2", [["h2-alt2"]], PLUS_MODELS),
+        ],
+        load_balance=True,
+    )
+    pool.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO)
+    pool.record_upstream_error("main", error_code=1211, model=MODEL_PRO)
+
+    # All PRO slots are in gemini-neon cooldown: bare pool cleanly returns 503 with Retry-After and ZERO upstream hits.
+    with pytest.raises(UpstreamError) as exc:
+        await _run(pool, MODEL_PRO, stream=False)
+    assert exc.value.status_code == 503
+    assert exc.value.code == "upstream_overloaded"
+    assert exc.value.retry_after is not None and exc.value.retry_after > 0
+    assert calls == []
+
+    # Common model on alt1 & main is 100% unblocked and succeeds immediately.
+    assert (await run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt1",))).text == "h2-alt1"
+    assert (await run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("main",))).text == "h2-main"
+
+    # With sufficient queue_timeout_s budget, waits cleanly until the shortest model cooldown thaws and succeeds.
+    wait_pool, wait_calls = _make_pool([("alt1", [["neon-after-thaw"]], PRO_MODELS)], load_balance=False)
+    wait_pool.queue_timeout_s = 1.0
+    alt1_w = wait_pool.get_slot("alt1")
+    assert alt1_w is not None
+    alt1_w.model_cooldowns[MODEL_PRO] = time.monotonic() + 0.05
+    alt1_w.consecutive_model_1211[MODEL_PRO] = 1
+    assert await _run(wait_pool, MODEL_PRO, stream=False) == "neon-after-thaw"
+    assert [c[0] for c in wait_calls] == ["alt1"]
+    assert alt1_w.model_cooldown_remaining_s(MODEL_PRO) == 0
+    assert alt1_w.consecutive_model_1211.get(MODEL_PRO, 0) == 0
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -418,8 +662,12 @@ async def test_1211_never_cascades_beyond_one_failover_hop(stream: bool):
         await _run(pool, MODEL_PRO, stream=stream)
     assert exc.value.status_code == 502
     assert [c[0] for c in calls] == ["alt1", "alt2"]
-    assert pool.get_slot("alt1").service.cooldown_remaining_s() > 0
-    assert pool.get_slot("alt2").service.cooldown_remaining_s() > 0
+    assert pool.get_slot("alt1").model_cooldown_remaining_s(MODEL_PRO) > 0
+    assert pool.get_slot("alt2").model_cooldown_remaining_s(MODEL_PRO) > 0
+    assert pool.get_slot("alt1").service.cooldown_remaining_s() == 0
+    assert pool.get_slot("alt2").service.cooldown_remaining_s() == 0
+    assert pool.get_slot("alt1").needs_renew is False
+    assert pool.get_slot("alt2").needs_renew is False
 
 
 async def test_1211_stream_after_output_started_never_retries():
@@ -434,7 +682,9 @@ async def test_1211_stream_after_output_started_never_retries():
     assert exc.value.status_code == 502
     assert seen == [("partial-text", False)]
     assert [c[0] for c in calls] == ["alt1"]
-    assert pool.get_slot("alt1").service.cooldown_remaining_s() > 0
+    assert pool.get_slot("alt1").model_cooldown_remaining_s(MODEL_PRO) > 0
+    assert pool.get_slot("alt1").service.cooldown_remaining_s() == 0
+    assert pool.get_slot("alt1").needs_renew is False
 
 
 def test_1211_never_shrinks_longer_cooldown_and_success_clears_state(monkeypatch):
@@ -446,22 +696,25 @@ def test_1211_never_shrinks_longer_cooldown_and_success_clears_state(monkeypatch
     slot = pool.add_slot("alt1", "p1", "t1", {})
     slot.service.state = SessionState.ACTIVE
 
-    # Prime 1155 x2 (120s renew cooldown)
+    # Prime 1155 x2 (120s whole-slot renew cooldown)
     pool.record_upstream_error("alt1", error_code=1155)
     pool.record_upstream_error("alt1", error_code=1155)
     assert slot.service.cooldown_remaining_s() == 120
     assert slot.service.cooldown_reason == "连续1155·需续期"
 
-    # 5s later, 1st 1211 must NOT shrink 115s remaining or overwrite reason/needs_renew
+    # 5s later, 1211 on gemini-neon must NOT shrink 115s whole-slot cooldown or overwrite reason/needs_renew
     now[0] += 5.0
-    assert pool.record_upstream_error("alt1", error_code=1211) is True
+    assert pool.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO) is True
     assert slot.service.cooldown_remaining_s() == 115
     assert slot.service.cooldown_reason == "连续1155·需续期"
     assert slot.needs_renew is True
+    assert slot.model_cooldown_remaining_s(MODEL_PRO) == 20
+    assert slot.effective_cooldown_until(MODEL_PRO) == now[0] + 115.0
 
-    # Genuine success clears 1211 counters, cooldown, needs_renew, and notice
+    # Genuine unscoped success clears whole-slot + model 1211 state and notice
     pool.record_upstream_success("alt1")
-    assert slot.consecutive_error_1211 == 0
+    assert slot.consecutive_model_1211 == {}
+    assert slot.model_cooldowns == {}
     assert slot.consecutive_upstream_errors == 0
     assert slot.service.cooldown_remaining_s() == 0
     assert slot.service.cooldown_reason == ""
@@ -471,13 +724,12 @@ def test_1211_never_shrinks_longer_cooldown_and_success_clears_state(monkeypatch
 
 @pytest.mark.parametrize(("cols", "rows"), [(84, 24), (104, 28), (120, 35), (148, 46)])
 @pytest.mark.parametrize("tab", [1, 2, 3, 4])
-def test_tui_renders_1211_first_backoff_and_second_renew_without_truncation(cols: int, rows: int, tab: int, monkeypatch):
+def test_tui_and_status_six_state_invariant_under_1211_model_cooldown(cols: int, rows: int, tab: int, monkeypatch):
     fixed_now = 3000.0
     monkeypatch.setattr("app.pool.time.monotonic", lambda: fixed_now)
     monkeypatch.setattr("app.gemini_service.time.monotonic", lambda: fixed_now)
     pal = Palette(truecolor=True)
 
-    # First 1211: "1211退避", no renew noise
     pool1 = AccountPool(port=48963)
     s1 = pool1.add_slot("main", "p1", "t1", {})
     s2 = pool1.add_slot("alt1", "p2", "t2", {})
@@ -485,43 +737,36 @@ def test_tui_renders_1211_first_backoff_and_second_renew_without_truncation(cols
     s1.service.tier_label = "PRO"
     s2.service.state = SessionState.ACTIVE
     s2.service.tier_label = "PRO"
-    pool1.record_upstream_error("alt1", error_code=1211)
 
-    snap1 = pool1.snapshot(include_model_fields=False)
-    total1 = (
-        snap1["active_accounts"]
-        + snap1["cooling_accounts"]
-        + snap1["expired_accounts"]
-        + snap1["idle_accounts"]
-        + snap1["authenticating_accounts"]
-        + snap1["closed_accounts"]
-    )
-    assert total1 == snap1["total_accounts"] == 2
-    frame1 = render_frame(snap1, cols, rows, ui=UIState(active_tab=tab, selected_account=1), pal=pal)
-    lines1 = frame1.splitlines()
-    assert 1 <= len(lines1) <= rows
-    for ln in lines1:
-        assert vis_width(ln) <= cols
-        plain_ln = _strip_ansi(ln).strip()
-        if plain_ln.startswith("│"):
-            assert plain_ln.endswith("│"), f"broken border: {plain_ln!r}"
-    plain1 = _strip_ansi(frame1)
-    assert "建议续期" not in plain1
-    if tab == 1 and cols >= 104:
-        assert "1211退避" in plain1
-        assert "1211.." not in plain1
+    for expected_cool in (20, 60):
+        pool1.record_upstream_error("alt1", error_code=1211, model=MODEL_PRO)
+        snap = pool1.snapshot(include_model_fields=False)
+        total = (
+            snap["active_accounts"]
+            + snap["cooling_accounts"]
+            + snap["expired_accounts"]
+            + snap["idle_accounts"]
+            + snap["authenticating_accounts"]
+            + snap["closed_accounts"]
+        )
+        assert total == snap["total_accounts"] == 2
+        assert snap["active_accounts"] == 2
+        assert snap["cooling_accounts"] == 0
+        assert snap["renew_accounts"] == []
+        assert snap["renew_needed_count"] == 0
+        alt1_row = next(a for a in snap["accounts"] if a["alias"] == "alt1")
+        assert alt1_row["status"] == "ACTIVE"
+        assert alt1_row["needs_renew"] is False
+        assert alt1_row["model_cooldowns"] == {MODEL_PRO: expected_cool}
 
-    # Second 1211: 120s + needs_renew
-    pool1.record_upstream_error("alt1", error_code=1211)
-    snap2 = pool1.snapshot(include_model_fields=False)
-    assert snap2["renew_accounts"] == ["alt1"]
-    frame2 = render_frame(snap2, cols, rows, ui=UIState(active_tab=tab, selected_account=1), pal=pal)
-    lines2 = frame2.splitlines()
-    assert 1 <= len(lines2) <= rows
-    for ln in lines2:
-        assert vis_width(ln) <= cols
-    footer2 = _strip_ansi(lines2[-1])
-    assert "建议续期" in footer2
-    assert "alt1" in footer2
-    if tab == 1 and cols >= 104:
-        assert "120s续期" in _strip_ansi(frame2)
+        frame = render_frame(snap, cols, rows, ui=UIState(active_tab=tab, selected_account=1), pal=pal)
+        lines = frame.splitlines()
+        assert 1 <= len(lines) <= rows
+        for ln in lines:
+            assert vis_width(ln) <= cols
+            plain_ln = _strip_ansi(ln).strip()
+            if plain_ln.startswith("│"):
+                assert plain_ln.endswith("│"), f"broken border: {plain_ln!r}"
+        plain = _strip_ansi(frame)
+        assert "建议续期" not in plain
+        assert "并切号" not in plain

@@ -888,10 +888,12 @@ async def run_generation(
             diag["error_epoch"] = attempt_error_epoch
         if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
             service.in_flight[req_id]["account"] = used_alias
+        served_model = requested
         try:
             try:
                 async with _service_op(service, generate=True, alias=used_alias) as (client, _):
                     resolved = model_for(client, requested, reasoning_effort)
+                    served_model = resolved.served_name
                     can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content)
                     cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, prefix_key) if (can_chat and prefix_key) else None
                     use_delta = cached_chat is not None and bool(bundle.delta_prompt)
@@ -987,7 +989,11 @@ async def run_generation(
                         prefix_key=prefix_key,
                     )
                     if hasattr(service, "record_upstream_success"):
-                        service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
+                        service.record_upstream_success(
+                            used_alias,
+                            expected_error_epoch=attempt_error_epoch,
+                            model=served_model,
+                        )
                     if diag is not None:
                         diag["retry_after_s"] = None
                     return final_res
@@ -1029,6 +1035,7 @@ async def run_generation(
                     used_alias,
                     error_code=err_code,
                     http_status=http_status,
+                    model=served_model,
                 )
                 if (
                     should_failover
@@ -1041,7 +1048,7 @@ async def run_generation(
                     next_alias = await service.try_failover(
                         used_alias,
                         exc.code,
-                        model=requested,
+                        model=served_model,
                         allowed_aliases=allowed_aliases,
                     )
                     if next_alias:
@@ -1119,10 +1126,12 @@ async def stream_generation(
         if req_id and hasattr(service, "in_flight") and req_id in service.in_flight:
             service.in_flight[req_id]["account"] = used_alias
         yielded_any = False
+        served_model = requested
         try:
             try:
                 async with _service_op(service, generate=True, published=response_started, alias=used_alias) as (client, _):
                     resolved = model_for(client, requested, reasoning_effort)
+                    served_model = resolved.served_name
                     can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content_stream)
 
                     retry_mode: str | None = None
@@ -1328,7 +1337,11 @@ async def stream_generation(
                             prefix_key=prefix_key,
                         )
                         if hasattr(service, "record_upstream_success"):
-                            service.record_upstream_success(used_alias, expected_error_epoch=attempt_error_epoch)
+                            service.record_upstream_success(
+                                used_alias,
+                                expected_error_epoch=attempt_error_epoch,
+                                model=served_model,
+                            )
                         if diag is not None:
                             diag["retry_after_s"] = None
                         yielded_any = True
@@ -1373,6 +1386,7 @@ async def stream_generation(
                     used_alias,
                     error_code=err_code,
                     http_status=http_status,
+                    model=served_model,
                 )
                 if (
                     should_failover
@@ -1386,7 +1400,7 @@ async def stream_generation(
                     next_alias = await service.try_failover(
                         used_alias,
                         exc.code,
-                        model=requested,
+                        model=served_model,
                         allowed_aliases=allowed_aliases,
                     )
                     if next_alias:
