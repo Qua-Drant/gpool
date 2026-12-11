@@ -113,6 +113,16 @@ def _format_log_note(route_scope: str, *parts: str) -> str:
     return " ".join(items)
 
 
+def _retry_flags(diag: dict) -> list[str]:
+    """History-row markers for the one extra upstream attempt a request may spend."""
+    flags = []
+    if diag.get("refusal_retried"):
+        flags.append("拒答重试")
+    if diag.get("tool_quota_retried"):
+        flags.append("工具额度重试")
+    return flags
+
+
 def _try_local_title(messages: list[dict], tools_active: bool) -> str | None:
     """Detect OpenCode's auxiliary auto-title prompt and synthesize a clean title locally in <1ms,
     saving 50% of upstream quota calls and avoiding Google's per-account anti-burst queue delay."""
@@ -452,6 +462,8 @@ async def chat_frames(
             item = payload
             if diag["ttft_s"] is None:
                 diag["ttft_s"] = round(time.monotonic() - t0, 2)
+                if service is not None and hasattr(service, "mark_first_token"):
+                    service.mark_first_token(req_id)
             result, final = item
             model_name = result.resolved.served_name
 
@@ -563,6 +575,7 @@ async def chat_frames(
                 note_parts.append("cache")
             if diag.get("status") == "tool_calls":
                 note_parts.append("tool")
+            note_parts.extend(_retry_flags(diag))
             if diag.get("refusal_unresolved"):
                 note_parts.append("refusal")
             tokens_est = max(1, (int(diag.get("wire_chars") or 0) + emitted + emitted_thoughts) // 3)
@@ -577,6 +590,7 @@ async def chat_frames(
                 note=_format_log_note(str(diag.get("route_scope") or ""), *note_parts),
                 tokens_est=tokens_est,
                 expected_error_epoch=diag.get("error_epoch"),
+                wire_chars=int(diag.get("wire_chars") or 0),
             )
     yield b"data: [DONE]\n\n"
 
@@ -762,6 +776,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                     note_parts.append(f"切号成功<-{diag['failover_from']}")
                 elif diag.get("cache_hit"):
                     note_parts.append("cache")
+                note_parts.extend(_retry_flags(diag))
                 if diag.get("refusal_unresolved"):
                     note_parts.append("refusal")
                 tokens_est = max(1, (int(diag.get("wire_chars") or 0) + int(diag.get("thought_chars") or 0)) // 3)
@@ -776,6 +791,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                     note=_format_log_note(route_scope, *note_parts),
                     tokens_est=tokens_est,
                     expected_error_epoch=diag.get("error_epoch"),
+                    wire_chars=int(diag.get("wire_chars") or 0),
                 )
 
     published = [False]
