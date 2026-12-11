@@ -1,0 +1,721 @@
+"""Temporary chat privacy and isolation regression tests (fully offline loopback fixture).
+
+Covers:
+1. Best-effort bounded GRPC.DELETE_CONVERSATION (GzXR5e) cleanup on _generate exit for temporary
+   requests carrying StreamGenerate field 49=40 (4 Neon mode=3, 4 Carbon mode=8) once a cid arrives,
+   across streaming, non-streaming, mid-stream cancellation, and error-card / refusal retries.
+2. Non-49=40 models (4 Hydrogen mode=1, Auto mode=6, default model) and temporary=False never send GzXR5e.
+3. GzXR5e 500 errors, timeouts, task-cap saturation, and client.close() cancellation never fail user
+   responses, never close the shared client, never trip or cool down GeminiService, and leak zero tasks.
+4. Temporary session memory-isolation flags: inner[68] (2 vs 1) and x-goog-ext-525001261-jspb[7]
+   (1 vs 0) with strict [0..16] slot count/order, plus AGPL §5(a) header, constant, and call-site guards.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+from contextlib import aclosing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import gemini_webapi.client as gemini_client
+from gemini_webapi import constants as gw_constants
+from gemini_webapi.constants import GRPC, MODEL_HEADER_KEY, build_model_header
+from gemini_webapi.types import AvailableModel
+import pytest
+
+from app import generation
+from app.gemini_service import GeminiService, SessionState
+from app.generation import ToolContext, run_generation, stream_generation
+from app.tools import ToolChoice
+from app.translation import PromptBundle
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CARD_LINK = "http://googleusercontent.com/card_content/0"
+
+
+def _frame(parts: list) -> str:
+    payload = json.dumps(parts)
+    return f"{len(payload) + 1}\n{payload}\n"
+
+
+def _answer_frame(text: str, cid: str, *, completed: bool = True) -> str:
+    status = [2] if completed else [1]
+    candidate = ["rc_" + cid, [text], None, None, None, None, None, None, status]
+    inner = [None, [cid, "r_" + cid], None, None, [candidate]]
+    return _frame([["wrb.fr", None, json.dumps(inner)]])
+
+
+def _error_card_frame(notice: str, cid: str) -> str:
+    candidate = [None] * 23
+    candidate[0] = "rc_" + cid
+    candidate[1] = [CARD_LINK]
+    candidate[8] = [2]
+    candidate[22] = [notice]
+    inner = [None, [cid, "r_" + cid], None, None, [candidate]]
+    return _frame([["wrb.fr", None, json.dumps(inner)]])
+
+
+def _context_frame(token: str) -> str:
+    inner = [None] * 26
+    inner[25] = token
+    return _frame([["wrb.fr", None, json.dumps(inner)]])
+
+
+def _error_frame(code: int) -> str:
+    return _frame([["wrb.fr", None, None, None, None, [None, None, [[None, [code]]]]]])
+
+
+def _model_row(model_id: str, slug: str, display: str, mode: int) -> list:
+    row = [None] * 18
+    row[0] = model_id
+    row[1] = slug
+    row[2] = ""
+    row[9] = mode
+    row[10] = slug
+    row[11] = display
+    row[12] = f"{display} fixture"
+    row[17] = mode
+    return row
+
+
+def _make_user_status_response() -> str:
+    part_body = [None] * 18
+    part_body[14] = 1000  # AccountStatus.AVAILABLE
+    part_body[15] = [
+        _model_row("m_hydrogen", "hydrogen", "Gemini 4 Hydrogen", 1),
+        _model_row("m_neon", "neon", "Gemini 4 Neon", 3),
+        _model_row("m_auto", "auto", "Gemini Auto", 6),
+        _model_row("m_carbon", "carbon", "Gemini 4 Carbon", 8),
+    ]
+    part_body[16] = [8]  # PRO tier (capacity=2)
+    part_body[17] = []
+    envelope = [["wrb.fr", GRPC.GET_USER_STATUS, json.dumps(part_body)]]
+    return ")]}'\n\n" + json.dumps(envelope)
+
+
+def _model(model_number: int) -> AvailableModel:
+    return AvailableModel(
+        model_id=f"fixture{model_number:02d}",
+        model_name=f"gemini-fixture-{model_number}",
+        display_name=f"Fixture {model_number}",
+        description="",
+        capacity=2,
+        model_number=model_number,
+    )
+
+
+class _IsolationUpstream:
+    """Thread-safe scripted loopback Gemini upstream recording StreamGenerate and BatchExecute calls."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.generate_requests: list[dict] = []
+        self.batch_requests: list[dict] = []
+        self.delete_cids: list[str] = []
+        self.counter = 0
+
+        # StreamGenerate scripting
+        self.generate_http_status: int = 200
+        self.generate_error_code: int | None = None
+        self.scripted_replies: list[str] = []  # "CARD:<notice>" or plain text; popped FIFO
+        self.partial_then_block: bool = False
+        self.partial_release = threading.Event()
+
+        # GzXR5e (DELETE_CONVERSATION) scripting
+        self.delete_http_status: int = 200
+        self.delete_delay: float = 0.0
+        self.delete_gate: threading.Event | None = None
+        self.delete_entered = threading.Event()
+        self.delete_entered_count = 0
+
+    async def wait_for_deletes(self, expected: int, timeout: float = 3.0) -> list[str]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.cond:
+                if len(self.delete_cids) >= expected:
+                    return list(self.delete_cids)
+            await asyncio.sleep(0.01)
+        with self.cond:
+            return list(self.delete_cids)
+
+
+class _IsolationHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # pragma: no cover - quiet test logs
+        return
+
+    def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8") -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def do_GET(self):
+        if self.path == "/app":
+            body = (
+                '<html><script>window.WIZ_global_data={"SNlM0e":"fixture_token",'
+                '"cfb2h":"fixture_bl","FdrFJe":"fixture_sid"};</script></html>'
+            ).encode("utf-8")
+            self._send(200, body, "text/html; charset=utf-8")
+            return
+        self._send(404, b"")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+        parsed_url = urlsplit(self.path)
+        query = parse_qs(parsed_url.query)
+        up: _IsolationUpstream = self.server.upstream
+
+        if parsed_url.path == "/_/BardChatUi/data/batchexecute":
+            rpcids = (query.get("rpcids") or [""])[0]
+            form = parse_qs(raw)
+            freq_raw = (form.get("f.req") or [""])[0]
+            rpcs = json.loads(freq_raw)[0] if freq_raw else []
+            with up.cond:
+                up.batch_requests.append({"rpcids": rpcids, "rpcs": rpcs})
+
+            if rpcids == GRPC.GET_USER_STATUS:
+                self._send(200, _make_user_status_response().encode("utf-8"))
+                return
+
+            if GRPC.DELETE_CONVERSATION in rpcids.split(","):
+                with up.cond:
+                    up.delete_entered_count += 1
+                    up.delete_entered.set()
+                    gate = up.delete_gate
+                    delay = up.delete_delay
+                    status = up.delete_http_status
+                if gate is not None:
+                    gate.wait(timeout=3.0)
+                elif delay > 0:
+                    time.sleep(delay)
+                deleted_now: list[str] = []
+                for rpc in rpcs:
+                    if isinstance(rpc, list) and len(rpc) >= 2 and rpc[0] == GRPC.DELETE_CONVERSATION:
+                        payload = json.loads(rpc[1])
+                        if isinstance(payload, list) and payload:
+                            deleted_now.append(str(payload[0]))
+                with up.cond:
+                    up.delete_cids.extend(deleted_now)
+                    up.cond.notify_all()
+                if status != 200:
+                    self._send(status, b"{}")
+                    return
+                envelope = [["wrb.fr", GRPC.DELETE_CONVERSATION, "null"]]
+                self._send(200, (")]}'\n\n" + json.dumps(envelope)).encode("utf-8"))
+                return
+
+            self._send(200, b")]}'\n\n[]")
+            return
+
+        if parsed_url.path != "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate":
+            self._send(404, b"")
+            return
+
+        form = parse_qs(raw)
+        inner = json.loads(json.loads(form["f.req"][0])[1])
+        raw_model_header = self.headers.get(MODEL_HEADER_KEY)
+        parsed_model_header = json.loads(raw_model_header) if raw_model_header else None
+
+        with up.cond:
+            status = up.generate_http_status
+            err_code = up.generate_error_code
+            scripted = up.scripted_replies.pop(0) if up.scripted_replies else None
+            partial_block = up.partial_then_block
+            up.counter += 1
+            cid = f"c_iso_{up.counter}"
+            up.generate_requests.append(
+                {
+                    "cid_assigned": cid,
+                    "prompt": inner[0][0],
+                    "inner": inner,
+                    "model_header_raw": raw_model_header,
+                    "model_header": parsed_model_header,
+                }
+            )
+
+        if status != 200:
+            self._send(status, b"{}")
+            return
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b")]}'\n\n")
+            if err_code is not None:
+                self.wfile.write(_error_frame(err_code).encode("utf-8"))
+                self.wfile.flush()
+                return
+            if partial_block:
+                self.wfile.write(_answer_frame("partial chunk", cid, completed=False).encode("utf-8"))
+                self.wfile.flush()
+                up.partial_release.wait(timeout=3.0)
+                self.wfile.write(_answer_frame("partial chunk done", cid, completed=True).encode("utf-8"))
+                self.wfile.flush()
+                return
+            if scripted is not None and scripted.startswith("CARD:"):
+                self.wfile.write(_error_card_frame(scripted[5:], cid).encode("utf-8"))
+            else:
+                text = scripted if scripted is not None else f"Answer {cid}"
+                self.wfile.write(_answer_frame(text, cid, completed=True).encode("utf-8"))
+            self.wfile.flush()
+            self.wfile.write(_context_frame(f"ctx-{cid}").encode("utf-8"))
+            self.wfile.flush()
+        except OSError:
+            pass
+
+
+@pytest.fixture()
+def iso_upstream():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _IsolationHandler)
+    server.daemon_threads = True
+    up = _IsolationUpstream()
+    server.upstream = up
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        up.partial_release.set()
+        if up.delete_gate is not None:
+            up.delete_gate.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+@pytest.fixture(autouse=True)
+def _clean_generation_caches():
+    generation._CHAT_CACHE.clear()
+    generation._TOOL_CATALOG_CACHE.clear()
+    yield
+    generation._CHAT_CACHE.clear()
+    generation._TOOL_CATALOG_CACHE.clear()
+
+
+@pytest.fixture()
+async def iso_service(iso_upstream):
+    svc = GeminiService(fixture_port=iso_upstream.server_address[1], alias="fixture")
+    assert await svc.authorize("fixture_psid", "fixture_ts_initial") == "active"
+    try:
+        yield svc
+    finally:
+        await svc.close()
+
+
+async def _wait_tasks_empty(client, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while getattr(client, "_temp_cleanup_tasks", None) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+
+
+# ---- 1. Field 49=40 temporary-chat GzXR5e cleanup ----
+
+
+@pytest.mark.parametrize("model_number", [3, 8])
+async def test_neon_and_carbon_temp_stream_triggers_single_delete_rpc(iso_upstream, iso_service, model_number: int):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+
+    async for _ in client.generate_content_stream("hello", model=_model(model_number), temporary=True):
+        pass
+
+    expected_cid = up.generate_requests[-1]["cid_assigned"]
+    deleted = await up.wait_for_deletes(1)
+    await _wait_tasks_empty(client)
+
+    assert deleted == [expected_cid]
+    delete_batches = [b for b in up.batch_requests if GRPC.DELETE_CONVERSATION in b["rpcids"]]
+    assert len(delete_batches) == 1
+    assert delete_batches[0]["rpcids"] == GRPC.DELETE_CONVERSATION
+    assert len(delete_batches[0]["rpcs"]) == 1
+    assert delete_batches[0]["rpcs"][0][0] == GRPC.DELETE_CONVERSATION
+    assert json.loads(delete_batches[0]["rpcs"][0][1]) == [expected_cid]
+    assert not any(GRPC.GET_TASKS_IN_CONVERSATION in b["rpcids"] for b in up.batch_requests)
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+@pytest.mark.parametrize("model_number", [3, 8])
+async def test_neon_and_carbon_temp_non_stream_triggers_delete_rpc(iso_upstream, iso_service, model_number: int):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+
+    out = await client.generate_content("hello", model=_model(model_number), temporary=True)
+    assert out.text
+
+    expected_cid = up.generate_requests[-1]["cid_assigned"]
+    deleted = await up.wait_for_deletes(1)
+    await _wait_tasks_empty(client)
+
+    assert deleted == [expected_cid]
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+@pytest.mark.parametrize("model_number", [3, 8])
+async def test_neon_and_carbon_mid_stream_disconnect_still_deletes_cid(iso_upstream, iso_service, model_number: int):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.partial_then_block = True
+    client = iso_service.client
+
+    stream = client.generate_content_stream("hello", model=_model(model_number), temporary=True)
+    async with aclosing(stream):
+        async for chunk in stream:
+            assert chunk.text == "partial chunk"
+            break  # disconnect after cid arrived, before completion
+
+    expected_cid = up.generate_requests[-1]["cid_assigned"]
+    deleted = await up.wait_for_deletes(1)
+    up.partial_release.set()
+    await _wait_tasks_empty(client)
+
+    assert deleted == [expected_cid]
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+async def test_mid_stream_task_cancel_after_cid_still_deletes_cid(iso_upstream, iso_service):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.partial_then_block = True
+    client = iso_service.client
+    got_first = asyncio.Event()
+
+    async def _consumer() -> None:
+        async for chunk in client.generate_content_stream("hello", model=_model(8), temporary=True):
+            assert chunk.text == "partial chunk"
+            got_first.set()
+
+    task = asyncio.create_task(_consumer())
+    await asyncio.wait_for(got_first.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)  # let consumer re-enter awaiting next stream chunk
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    expected_cid = up.generate_requests[-1]["cid_assigned"]
+    deleted = await up.wait_for_deletes(1)
+    up.partial_release.set()
+    await _wait_tasks_empty(client)
+
+    assert deleted == [expected_cid]
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_error_card_retry_deletes_both_initial_and_retry_cids(iso_upstream, iso_service, stream: bool):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.scripted_replies = ["CARD:Something went wrong.", "Recovered answer"]
+    bundle = PromptBundle(prompt="hello", delta_prompt="", prefix_key="")
+    tools = ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+
+    if not stream:
+        res = await run_generation(iso_service, "gemini-4-carbon", bundle, tools)
+        assert res.text == "Recovered answer"
+    else:
+        final_text = ""
+        async for res, is_final in stream_generation(iso_service, "gemini-4-carbon", bundle, tools, [False]):
+            if is_final:
+                final_text = res.text
+        assert final_text == "Recovered answer"
+
+    expected_cids = [r["cid_assigned"] for r in up.generate_requests]
+    assert len(expected_cids) == 2
+    deleted = await up.wait_for_deletes(2)
+    await _wait_tasks_empty(iso_service.client)
+
+    assert sorted(deleted) == sorted(expected_cids)
+
+
+async def test_canned_refusal_retry_deletes_both_initial_and_retry_cids(iso_upstream, iso_service):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.scripted_replies = ["I'm unable to fulfill this request.", "Recovered after refusal"]
+    bundle = PromptBundle(prompt="hello", delta_prompt="", prefix_key="")
+    tools = ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+
+    res = await run_generation(iso_service, "gemini-4-neon", bundle, tools)
+    assert res.text == "Recovered after refusal"
+
+    expected_cids = [r["cid_assigned"] for r in up.generate_requests]
+    assert len(expected_cids) == 2
+    deleted = await up.wait_for_deletes(2)
+    await _wait_tasks_empty(iso_service.client)
+
+    assert sorted(deleted) == sorted(expected_cids)
+
+
+async def test_no_delete_when_upstream_fails_before_cid(iso_upstream, iso_service):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.generate_error_code = 1013
+    client = iso_service.client
+
+    with pytest.raises(Exception):
+        await client.generate_content("hello", model=_model(8), temporary=True)
+
+    await asyncio.sleep(0.15)
+    assert up.delete_cids == []
+    assert not any(GRPC.DELETE_CONVERSATION in b["rpcids"] for b in up.batch_requests)
+
+
+# ---- 2. Non-49=40 models and temporary=False never send GzXR5e ----
+
+
+@pytest.mark.parametrize("model", [_model(1), _model(6), None])
+async def test_non_40_models_and_default_never_send_delete_rpc(iso_upstream, iso_service, model):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+
+    await client.generate_content("hello", model=model, temporary=True)
+    async for _ in client.generate_content_stream("hello stream", model=model, temporary=True):
+        pass
+
+    await asyncio.sleep(0.15)
+    assert up.delete_cids == []
+    assert not any(GRPC.DELETE_CONVERSATION in b["rpcids"] for b in up.batch_requests)
+
+
+@pytest.mark.parametrize("model_number", [3, 8])
+async def test_non_temporary_neon_and_carbon_never_send_delete_rpc(iso_upstream, iso_service, model_number: int):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+
+    await client.generate_content("hello", model=_model(model_number), temporary=False)
+    async for _ in client.generate_content_stream("hello stream", model=_model(model_number), temporary=False):
+        pass
+
+    await asyncio.sleep(0.15)
+    assert up.delete_cids == []
+    assert not any(GRPC.DELETE_CONVERSATION in b["rpcids"] for b in up.batch_requests)
+
+
+# ---- 3. Fault isolation: 500, timeout, task cap, client.close() ----
+
+
+@pytest.mark.parametrize("delete_status", [500, 403])
+async def test_delete_http_error_is_silent_and_does_not_trip_or_close_service(
+    iso_upstream, iso_service, delete_status: int
+):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.delete_http_status = delete_status
+    client = iso_service.client
+    bundle = PromptBundle(prompt="hello", delta_prompt="", prefix_key="")
+    tools = ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+
+    res1 = await run_generation(iso_service, "gemini-4-carbon", bundle, tools)
+    assert res1.text.startswith("Answer ")
+    assert await up.wait_for_deletes(1) == [up.generate_requests[-1]["cid_assigned"]]
+    await _wait_tasks_empty(client)
+
+    assert iso_service.state is SessionState.ACTIVE
+    assert iso_service.cooldown_until == 0.0
+    assert iso_service.failed_requests == 0
+    assert client.client is not None
+    assert client.account_status.value == 1000
+    assert len(client._temp_cleanup_tasks) == 0
+
+    # Shared client remains healthy for subsequent requests.
+    res2 = await run_generation(iso_service, "gemini-4-neon", bundle, tools)
+    assert res2.text.startswith("Answer ")
+    assert len(await up.wait_for_deletes(2)) == 2
+    await _wait_tasks_empty(client)
+    assert iso_service.state is SessionState.ACTIVE
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+async def test_delete_timeout_does_not_block_response_or_leak_tasks(iso_upstream, iso_service, monkeypatch):
+    monkeypatch.setattr(gemini_client, "TEMP_CLEANUP_TIMEOUT_S", 0.15)
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.delete_delay = 1.5
+    client = iso_service.client
+
+    started = time.monotonic()
+    out = await client.generate_content("hello", model=_model(8), temporary=True)
+    elapsed = time.monotonic() - started
+
+    assert out.text.startswith("Answer ")
+    assert elapsed < 0.8  # response returns immediately without waiting for slow GzXR5e
+    await _wait_tasks_empty(client, timeout=1.0)
+    total_elapsed = time.monotonic() - started
+
+    assert up.delete_entered.is_set()
+    assert total_elapsed < 1.2  # timed out promptly well before the 1.5s server delay
+    assert len(client._temp_cleanup_tasks) == 0
+    assert iso_service.state is SessionState.ACTIVE
+    assert iso_service.cooldown_until == 0.0
+    assert client.client is not None
+
+
+async def test_client_close_cancels_inflight_delete_tasks_without_leaks(iso_upstream, iso_service):
+    up: _IsolationUpstream = iso_upstream.upstream
+    gate = threading.Event()
+    up.delete_gate = gate
+    client = iso_service.client
+
+    out = await client.generate_content("hello", model=_model(8), temporary=True)
+    assert out.text.startswith("Answer ")
+    # Give event loop a tick so the background task starts and enters the server handler.
+    for _ in range(50):
+        if up.delete_entered.is_set():
+            break
+        await asyncio.sleep(0.02)
+    assert up.delete_entered.is_set()
+    inflight = list(client._temp_cleanup_tasks.values())
+    assert len(inflight) == 1
+
+    close_started = time.monotonic()
+    await client.close()
+    close_elapsed = time.monotonic() - close_started
+    gate.set()
+
+    assert close_elapsed < 1.5
+    assert len(client._temp_cleanup_tasks) == 0
+    assert all(task.done() for task in inflight)
+    # Scheduling after close is a silent no-op and spawns nothing.
+    assert client._schedule_temporary_chat_cleanup("c_after_close") is None
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+async def test_cleanup_task_cap_bounds_concurrent_tasks(iso_upstream, iso_service, monkeypatch):
+    monkeypatch.setattr(gemini_client, "TEMP_CLEANUP_MAX_TASKS", 2)
+    up: _IsolationUpstream = iso_upstream.upstream
+    gate = threading.Event()
+    up.delete_gate = gate
+    client = iso_service.client
+
+    for i in range(4):
+        await client.generate_content(f"msg {i}", model=_model(8), temporary=True)
+
+    assert len(client._temp_cleanup_tasks) == 2
+    existing_cid = next(iter(client._temp_cleanup_tasks))
+    assert client._schedule_temporary_chat_cleanup(existing_cid) is None
+    gate.set()
+    await _wait_tasks_empty(client, timeout=2.0)
+    assert len(client._temp_cleanup_tasks) == 0
+
+
+# ---- 4. Memory-isolation flags (inner[68] and model header [7]) + static guards ----
+
+
+@pytest.mark.parametrize("model_number", [1, 3, 6, 8])
+@pytest.mark.parametrize("temporary", [True, False])
+async def test_temporary_memory_isolation_flags_and_model_header_layout(
+    iso_upstream, iso_service, model_number: int, temporary: bool
+):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+    model = _model(model_number)
+
+    await client.generate_content("hello", model=model, temporary=temporary)
+
+    req = up.generate_requests[-1]
+    inner = req["inner"]
+    header = req["model_header"]
+
+    assert inner[45] == (1 if temporary else None)
+    assert inner[68] == (2 if temporary else 1)
+    assert inner[79] == model_number
+
+    assert isinstance(header, list)
+    assert len(header) == 17  # strict [0..16] layout, no unverified extra slots
+    assert header[0] == 1
+    assert header[1:4] == [None, None, None]
+    assert header[4] == model.model_id
+    assert header[5:7] == [None, None]
+    assert header[7] == (1 if temporary else 0)
+    assert header[8] == [4, 5, 6, 8]
+    assert header[9:11] == [None, None]
+    assert header[11] == model.capacity
+    assert header[12:14] == [None, None]
+    assert header[14] == model_number
+    assert header[15] == 1
+    assert header[16] == client._sessionid
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+async def test_default_model_sets_inner_68_without_injecting_model_header(
+    iso_upstream, iso_service, temporary: bool
+):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+
+    await client.generate_content("hello", model=None, temporary=temporary)
+
+    req = up.generate_requests[-1]
+    assert req["inner"][45] == (1 if temporary else None)
+    assert req["inner"][68] == (2 if temporary else 1)
+    assert req["model_header"] is None
+
+
+@pytest.mark.parametrize("temporary", [True, False])
+async def test_dict_model_sets_header_slot_7_and_inner_68(iso_upstream, iso_service, temporary: bool):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+    model = {"model_name": "gemini-carbon-dict", "model_header": build_model_header("fixture08", 2, 8)}
+
+    await client.generate_content("hello", model=model, temporary=temporary)
+
+    req = up.generate_requests[-1]
+    assert req["inner"][68] == (2 if temporary else 1)
+    assert len(req["model_header"]) == 17
+    assert req["model_header"][7] == (1 if temporary else 0)
+    assert req["model_header"][14] == 8
+
+
+def test_constants_and_agpl_headers_and_generation_call_sites():
+    assert gw_constants.TEMPORARY_CHAT_FLAG_INDEX == 45
+    assert gw_constants.TOOL_FLAG_INDEX == 49
+    assert gw_constants.TEMPORARY_MEMORY_FLAG_INDEX == 68
+    assert gw_constants.TEMPORARY_MEMORY_FLAG_DEFAULT == 1
+    assert gw_constants.TEMPORARY_MEMORY_FLAG_ISOLATED == 2
+    assert gw_constants.MODEL_HEADER_TEMPORARY_FLAG_INDEX == 7
+    assert gw_constants.MODEL_HEADER_TEMPORARY_FLAG_DEFAULT == 0
+    assert gw_constants.MODEL_HEADER_TEMPORARY_FLAG_ISOLATED == 1
+    assert gw_constants.TOOL_FLAG_REQUIRING_TEMP_CLEANUP == 40
+    assert gw_constants.MODEL_TOOL_FLAGS == {3: 40, 8: 40}
+
+    assert 0 < gemini_client.TEMP_CLEANUP_TIMEOUT_S <= 15.0
+    assert 1 <= gemini_client.TEMP_CLEANUP_MAX_TASKS <= 128
+
+    # build_model_header preserves default [7]=0 and supports temporary=True -> [7]=1 without adding slots.
+    hdr_default = json.loads(build_model_header("m1", 2, 8)[MODEL_HEADER_KEY])
+    hdr_temp = json.loads(build_model_header("m1", 2, 8, temporary=True)[MODEL_HEADER_KEY])
+    assert len(hdr_default) == 15 and hdr_default[7] == 0
+    assert len(hdr_temp) == 15 and hdr_temp[7] == 1
+
+    # AGPL-3.0 §5(a) modification notices in vendor headers reflect the 2026-12-11 isolation & cleanup changes.
+    for rel in ("vendor/gemini_webapi/constants.py", "vendor/gemini_webapi/client.py"):
+        head = "\n".join((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()[:15])
+        assert "AGPL-3.0 §5(a)" in head, f"Missing AGPL header in {rel}"
+        assert "2026-12-11" in head, f"Missing 2026-12-11 notice in {rel}"
+        assert "68" in head or "isolation" in head.lower() or "memory" in head.lower(), f"Missing isolation summary in {rel}"
+
+    client_head = "\n".join(
+        (REPO_ROOT / "vendor/gemini_webapi/client.py").read_text(encoding="utf-8").splitlines()[:15]
+    )
+    assert "GzXR5e" in client_head or "DELETE_CONVERSATION" in client_head
+
+    # Every generate_content / generate_content_stream call in app/generation.py must explicitly pass temporary=True.
+    gen_tree = ast.parse((REPO_ROOT / "app/generation.py").read_text(encoding="utf-8"))
+    gen_calls = [
+        node
+        for node in ast.walk(gen_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("generate_content", "generate_content_stream")
+    ]
+    assert len(gen_calls) >= 6
+    for call in gen_calls:
+        temp_kw = next((kw for kw in call.keywords if kw.arg == "temporary"), None)
+        assert temp_kw is not None, f"Missing temporary=True at app/generation.py:{call.lineno}"
+        assert isinstance(temp_kw.value, ast.Constant) and temp_kw.value.value is True, (
+            f"Expected temporary=True at app/generation.py:{call.lineno}"
+        )

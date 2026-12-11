@@ -4,8 +4,10 @@
 # and guaranteed stream/session cleanup on close. Modified 2026-12-10: bounded context-token grace
 # period, optional compute_deltas / expect_context_token controls, incremental HTML unescaping,
 # model_construct fast path, and _parse_candidate short-circuits. Modified 2026-12-11: candidates flag
-# Gemini error cards instead of passing their notice off as a reply, and requests carry the web app's
-# field 49 tool flag for the model numbers that need it.
+# Gemini error cards instead of passing their notice off as a reply; requests carry the web app's
+# field 49 tool flag for the model numbers that need it, align temporary-chat memory-isolation flags
+# (inner[68]=2 and model header [7]=1), and schedule bounded best-effort GzXR5e (DELETE_CONVERSATION)
+# cleanup on _generate exit for temporary requests carrying field 49=40 (cancelled on close).
 import asyncio
 import builtins
 import codecs
@@ -40,11 +42,18 @@ from .constants import (
     GEMINI_FLASH_QUOTA_PAYLOAD,
     GRPC,
     MODEL_HEADER_KEY,
+    MODEL_HEADER_TEMPORARY_FLAG_DEFAULT,
+    MODEL_HEADER_TEMPORARY_FLAG_INDEX,
+    MODEL_HEADER_TEMPORARY_FLAG_ISOLATED,
     MODEL_TOOL_FLAGS,
     MODEL_PREFIX_RE,
     STREAMING_FLAG_INDEX,
     TEMPORARY_CHAT_FLAG_INDEX,
+    TEMPORARY_MEMORY_FLAG_DEFAULT,
+    TEMPORARY_MEMORY_FLAG_INDEX,
+    TEMPORARY_MEMORY_FLAG_ISOLATED,
     TOOL_FLAG_INDEX,
+    TOOL_FLAG_REQUIRING_TEMP_CLEANUP,
     AccountStatus,
     Endpoint,
     ErrorCode,
@@ -105,6 +114,9 @@ POST_COMPLETE_IDLE_S = 0.15
 # A chat continues only with the context token frame, which can trail the completed answer,
 # so a chat stream keeps reading for it up to this long in total.
 CONTEXT_FRAME_GRACE_S = 4.0
+# Best-effort cleanup bounds for temporary chats whose field 49=40 overrides field 45 on the server.
+TEMP_CLEANUP_TIMEOUT_S = 10.0
+TEMP_CLEANUP_MAX_TASKS = 32
 
 
 def is_error_card(candidate_data: Any) -> bool:
@@ -156,6 +168,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         "_reqid",
         "_running",
         "_sessionid",
+        "_temp_cleanup_tasks",
         "_usage_info",
         "access_token",
         "account_status",
@@ -215,6 +228,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self._model_registry: dict[str, AvailableModel] = {}
         self._lock = asyncio.Lock()
         self._quotas: dict[str, dict] = {}
+        self._temp_cleanup_tasks: dict[str, Task] = {}
         self._usage_info: dict[str, Any] = {}
         self.kwargs = kwargs
 
@@ -390,19 +404,83 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         self._running = False
 
+        current_task = asyncio.current_task()
         for attr in ("close_task", "refresh_task", "activity_task"):
             task = getattr(self, attr)
-            if task is not None and task is not asyncio.current_task():
+            if task is not None and task is not current_task:
                 task.cancel()
             setattr(self, attr, None)
+
+        cleanup_tasks = list(self._temp_cleanup_tasks.values())
+        self._temp_cleanup_tasks.clear()
+        pending_cleanup: list[Task] = []
+        for task in cleanup_tasks:
+            if task is not current_task and not task.done():
+                task.cancel()
+                pending_cleanup.append(task)
 
         client, self.client = self.client, None
         self._cookies.clear()
         self.access_token = None
         self.session_id = None
-        if client:
-            client.cookies.clear()
-            await client.close()
+        try:
+            if pending_cleanup:
+                await asyncio.gather(*pending_cleanup, return_exceptions=True)
+        finally:
+            if client:
+                client.cookies.clear()
+                await client.close()
+
+    def _on_temp_cleanup_done(self, cid: str, task: Task) -> None:
+        if self._temp_cleanup_tasks.get(cid) is task:
+            self._temp_cleanup_tasks.pop(cid, None)
+        if not task.cancelled():
+            with contextlib.suppress(Exception):
+                task.exception()
+
+    async def _delete_temporary_chat(self, cid: str) -> None:
+        if not self._running or self.client is None or not self.access_token:
+            return
+        try:
+            await asyncio.wait_for(
+                self._batch_execute(
+                    [
+                        RPCData(
+                            rpcid=GRPC.DELETE_CONVERSATION,
+                            payload=json.dumps([cid]).decode("utf-8"),
+                        ),
+                    ],
+                    close_on_error=False,
+                ),
+                timeout=TEMP_CLEANUP_TIMEOUT_S,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self.verbose:
+                logger.debug(f"Best-effort temporary chat cleanup failed for {cid!r}: {exc}")
+
+    def _schedule_temporary_chat_cleanup(self, cid: str) -> Task | None:
+        if not isinstance(cid, str) or not cid.strip():
+            return None
+        if not self._running or self.client is None or not self.access_token:
+            return None
+        if cid in self._temp_cleanup_tasks:
+            return None
+        if len(self._temp_cleanup_tasks) >= max(0, TEMP_CLEANUP_MAX_TASKS):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if loop.is_closed():
+            return None
+        task = loop.create_task(self._delete_temporary_chat(cid))
+        self._temp_cleanup_tasks[cid] = task
+        task.add_done_callback(
+            lambda done_task, _cid=cid: self._on_temp_cleanup_done(_cid, done_task)
+        )
+        return task
 
     async def reset_close_task(self) -> None:
         """Reset the timer for closing the client when a new request is made."""
@@ -1042,21 +1120,24 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 "last_thoughts": {},
             }
             output = None
-            async for chunk in self._generate(
-                prompt=prompt,
-                req_file_data=file_data,
-                model=model,
-                gem=gem,
-                chat=chat,
-                temporary=temporary,
-                session_state=session_state,
-                deep_research=deep_research,
-                extended_thinking=extended_thinking,
-                compute_deltas=compute_deltas,
-                expect_context_token=expect_context_token,
-                **kwargs,
-            ):
-                output = chunk
+            async with contextlib.aclosing(
+                self._generate(
+                    prompt=prompt,
+                    req_file_data=file_data,
+                    model=model,
+                    gem=gem,
+                    chat=chat,
+                    temporary=temporary,
+                    session_state=session_state,
+                    deep_research=deep_research,
+                    extended_thinking=extended_thinking,
+                    compute_deltas=compute_deltas,
+                    expect_context_token=expect_context_token,
+                    **kwargs,
+                )
+            ) as gen:
+                async for chunk in gen:
+                    output = chunk
 
             if output is None:
                 raise GeminiError("Failed to generate contents. No output data found in response.")
@@ -1144,21 +1225,24 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 "last_thoughts": {},
             }
             output = None
-            async for output in self._generate(
-                prompt=prompt,
-                req_file_data=file_data,
-                model=model,
-                gem=gem,
-                chat=chat,
-                temporary=temporary,
-                session_state=session_state,
-                deep_research=deep_research,
-                extended_thinking=extended_thinking,
-                compute_deltas=compute_deltas,
-                expect_context_token=expect_context_token,
-                **kwargs,
-            ):
-                yield output
+            async with contextlib.aclosing(
+                self._generate(
+                    prompt=prompt,
+                    req_file_data=file_data,
+                    model=model,
+                    gem=gem,
+                    chat=chat,
+                    temporary=temporary,
+                    session_state=session_state,
+                    deep_research=deep_research,
+                    extended_thinking=extended_thinking,
+                    compute_deltas=compute_deltas,
+                    expect_context_token=expect_context_token,
+                    **kwargs,
+                )
+            ) as gen:
+                async for output in gen:
+                    yield output
 
             if output and isinstance(chat, ChatSession):
                 output.metadata = chat.metadata
@@ -1270,6 +1354,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             params["f.sid"] = self.session_id
 
         while True:
+            needs_temp_cleanup = False
+            cleanup_cid = ""
             try:
                 inner_req_list: list[Any] = [None] * 81
                 inner_req_list[0] = message_content
@@ -1298,7 +1384,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     inner_req_list[54] = [[[[[1]]]]]
                     inner_req_list[55] = [[1]]
                 inner_req_list[61] = []
-                inner_req_list[68] = 1
+                inner_req_list[TEMPORARY_MEMORY_FLAG_INDEX] = (
+                    TEMPORARY_MEMORY_FLAG_ISOLATED
+                    if temporary
+                    else TEMPORARY_MEMORY_FLAG_DEFAULT
+                )
                 inner_req_list[79] = 1
                 inner_req_list[80] = 2 if extended_thinking else 1
 
@@ -1312,12 +1402,26 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     model_number = model_header[-1] if model_header else None
                     if isinstance(model_number, int):
                         inner_req_list[79] = model_number
+                    if (
+                        isinstance(model_header, list)
+                        and len(model_header) > MODEL_HEADER_TEMPORARY_FLAG_INDEX
+                    ):
+                        model_header[MODEL_HEADER_TEMPORARY_FLAG_INDEX] = (
+                            MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
+                            if temporary
+                            else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
+                        )
                     model_header.append(2 if extended_thinking else 1)
                     model_header.append(self._sessionid)
                     model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
 
                 if inner_req_list[TOOL_FLAG_INDEX] is None:
                     inner_req_list[TOOL_FLAG_INDEX] = MODEL_TOOL_FLAGS.get(inner_req_list[79])
+
+                needs_temp_cleanup = bool(
+                    temporary
+                    and inner_req_list[TOOL_FLAG_INDEX] == TOOL_FLAG_REQUIRING_TEMP_CLEANUP
+                )
 
                 request_headers = {
                     **Headers.GEMINI.value,
@@ -1376,7 +1480,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             is_completed, \
                             is_final_chunk, \
                             cid, \
-                            rid
+                            rid, \
+                            cleanup_cid
                         for part in parts:
                             # Check for fatal error codes
                             error_code = get_nested_value(part, [5, 2, 0, 1, 0])
@@ -1436,6 +1541,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                         _new_rid = get_nested_value(m_data, [1])
                                         if _new_cid:
                                             cid = _new_cid
+                                            if isinstance(_new_cid, str) and _new_cid.strip():
+                                                cleanup_cid = _new_cid
                                         if _new_rid:
                                             rid = _new_rid
 
@@ -1778,6 +1885,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 raise APIError(
                     "Google response parsing failed."
                 ) from None
+            finally:
+                if needs_temp_cleanup and cleanup_cid:
+                    self._schedule_temporary_chat_cleanup(cleanup_cid)
 
     def _parse_candidate(
         self, candidate_data: list[Any], cid: str, rid: str, rcid: str
