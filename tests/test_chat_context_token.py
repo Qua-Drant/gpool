@@ -153,74 +153,43 @@ async def service(upstream):
         await svc.close()
 
 
-async def _drain(client, chat, prompt: str = "hello", *, stream_diag: dict | None = None) -> float:
+async def _drain(client, prompt: str = "hello", *, stream_diag: dict | None = None) -> float:
     started = time.monotonic()
-    async for _ in client.generate_content_stream(prompt, chat=chat, temporary=True, stream_diag=stream_diag):
+    async for _ in client.generate_content_stream(prompt, temporary=True, stream_diag=stream_diag):
         pass
     return time.monotonic() - started
 
 
 # ---- vendored client: how a stream ends ----
 
-async def test_chat_stream_waits_for_a_delayed_context_frame(upstream, service):
-    upstream.upstream.context_delay = 0.6  # well past the old 0.15 s idle cut-off
-    chat = service.client.start_chat()
-
-    await _drain(service.client, chat)
-
-    assert chat.stream_exit == STREAM_EXIT_CONTEXT
-    assert chat.context_received is True
-    assert chat.metadata[9] == "ctx-1"
-
-
-async def test_chat_stream_stops_at_the_context_frame_without_waiting_for_close(upstream, service):
+async def test_stream_stops_at_the_context_frame_without_waiting_for_close(upstream, service):
     upstream.upstream.hold_open = 5.0
-    chat = service.client.start_chat()
+    stream_diag: dict = {}
 
-    elapsed = await _drain(service.client, chat)
+    elapsed = await _drain(service.client, stream_diag=stream_diag)
 
-    assert chat.stream_exit == STREAM_EXIT_CONTEXT
+    assert stream_diag["stream_exit"] == STREAM_EXIT_CONTEXT
     assert elapsed < 2.0
 
 
-async def test_chat_stream_gives_up_waiting_after_the_grace_period(upstream, service, monkeypatch):
-    monkeypatch.setattr(gemini_client, "CONTEXT_FRAME_GRACE_S", 0.5)
-    upstream.upstream.send_context = False
-    upstream.upstream.hold_open = 5.0
-    chat = service.client.start_chat()
-
-    elapsed = await _drain(service.client, chat)
-
-    assert chat.stream_exit == STREAM_EXIT_TAIL_TIMEOUT
-    assert chat.context_received is False
-    assert 0.4 <= elapsed < 2.5
-
-
-def test_context_grace_period_is_bounded():
-    assert 3.0 <= gemini_client.CONTEXT_FRAME_GRACE_S <= 5.0
-
-
-async def test_stream_without_chat_keeps_the_short_idle_exit_and_reports_stream_diag(upstream, service):
+async def test_stream_keeps_the_short_idle_exit_and_reports_stream_diag(upstream, service):
     upstream.upstream.send_context = False
     upstream.upstream.hold_open = 5.0
     stream_diag: dict = {}
 
-    elapsed = await _drain(service.client, None, stream_diag=stream_diag)
+    elapsed = await _drain(service.client, stream_diag=stream_diag)
 
     assert elapsed < 1.5
     assert stream_diag["stream_exit"] == STREAM_EXIT_TAIL_TIMEOUT
 
 
-async def test_chat_stream_closed_without_context_frame_ends_at_eof(upstream, service):
+async def test_stream_closed_without_context_frame_ends_at_eof(upstream, service):
     upstream.upstream.send_context = False
-    chat = service.client.start_chat()
     stream_diag: dict = {}
 
-    await _drain(service.client, chat, stream_diag=stream_diag)
+    await _drain(service.client, stream_diag=stream_diag)
 
-    assert chat.stream_exit == STREAM_EXIT_EOF
     assert stream_diag["stream_exit"] == STREAM_EXIT_EOF
-    assert chat.context_received is False
 
 
 # ---- vendored client: numeric error details ----
@@ -230,7 +199,7 @@ async def test_gemini_error_code_is_kept_as_a_number(upstream, service, code):
     upstream.upstream.error_code = code
 
     with pytest.raises(APIError) as info:
-        await _drain(service.client, service.client.start_chat())
+        await _drain(service.client)
 
     assert info.value.error_code == code
 
@@ -239,7 +208,7 @@ async def test_http_status_is_kept_as_a_number(upstream, service):
     upstream.upstream.http_status = 500
 
     with pytest.raises(APIError) as info:
-        await _drain(service.client, service.client.start_chat())
+        await _drain(service.client)
 
     assert info.value.status_code == 500
     assert error_numbers(info.value) == (None, 500)

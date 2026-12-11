@@ -1,3 +1,6 @@
+# Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Disabled media download and local file saving in Image.save, Image._perform_save,
+# and GeneratedImage._perform_save with fail-closed PermissionError stubs.
 from pathlib import Path
 from textwrap import shorten
 from typing import Any

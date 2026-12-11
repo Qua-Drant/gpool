@@ -388,7 +388,7 @@ async def test_neon_and_carbon_temp_stream_triggers_single_delete_rpc(iso_upstre
     assert len(delete_batches[0]["rpcs"]) == 1
     assert delete_batches[0]["rpcs"][0][0] == GRPC.DELETE_CONVERSATION
     assert json.loads(delete_batches[0]["rpcs"][0][1]) == [expected_cid]
-    assert not any(GRPC.GET_TASKS_IN_CONVERSATION in b["rpcids"] for b in up.batch_requests)
+    assert not any("qWymEb" in b["rpcids"] for b in up.batch_requests)
     assert len(client._temp_cleanup_tasks) == 0
 
 
@@ -884,47 +884,43 @@ async def test_carbon_stream_turn2_preserves_extra_used_for_tool_quota_retry(
 
 @pytest.mark.parametrize("model_number", [3, 8])
 async def test_neon_and_carbon_skip_context_frame_grace_wait(
-    iso_upstream, iso_service, monkeypatch, model_number: int
+    iso_upstream, iso_service, model_number: int
 ):
-    monkeypatch.setattr(gemini_client, "CONTEXT_FRAME_GRACE_S", 1.5)
     up: _IsolationUpstream = iso_upstream.upstream
     up.send_context = False
     up.hold_open = 2.0
     client = iso_service.client
-    chat = client.start_chat()
+    stream_diag: dict = {}
 
     started = time.monotonic()
     async for _ in client.generate_content_stream(
-        "hello", model=_model(model_number), chat=chat, temporary=True, expect_context_token=True
+        "hello", model=_model(model_number), temporary=True, stream_diag=stream_diag
     ):
         pass
     elapsed = time.monotonic() - started
 
     assert elapsed < 0.8
-    assert chat.context_received is False
-    assert chat.metadata[9] == ""
+    assert stream_diag["stream_exit"] == gemini_client.STREAM_EXIT_TAIL_TIMEOUT
     expected_cid = up.generate_requests[-1]["cid_assigned"]
     assert await up.wait_for_deletes(1) == [expected_cid]
     await _wait_tasks_empty(client)
 
 
-async def test_temporary_chat_does_not_pollute_recent_chats(iso_upstream, iso_service):
+async def test_temporary_chat_has_no_recent_chats_history_cache(iso_upstream, iso_service):
     up: _IsolationUpstream = iso_upstream.upstream
     up.inline_context_in_answer = True
     client = iso_service.client
-    client._recent_chats = []
+    assert not hasattr(client, "_recent_chats")
+    assert "_recent_chats" not in gemini_client.GeminiClient.__slots__
 
     await client.generate_content("temp carbon", model=_model(8), temporary=True)
     await client.generate_content("temp hydrogen", model=_model(1), temporary=True)
     assert await up.wait_for_deletes(1) == [up.generate_requests[0]["cid_assigned"]]
     await _wait_tasks_empty(client)
 
-    assert client._recent_chats == []
-
-    # Non-temporary chat still records into _recent_chats when initialized.
     await client.generate_content("normal hydrogen", model=_model(1), temporary=False)
-    assert len(client._recent_chats) == 1
-    assert client._recent_chats[0].cid == up.generate_requests[-1]["cid_assigned"]
+    assert not hasattr(client, "_recent_chats")
+    assert len(up.delete_cids) == 1
 
 
 @pytest.mark.parametrize("stream", [False, True])

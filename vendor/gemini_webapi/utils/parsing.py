@@ -1,8 +1,8 @@
 # Modified 2026-12-10 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Added C-level UTF-16 scanning fast paths and delayed cursor compaction to
-# StreamingFrameParser while preserving exact UTF-16 code unit frame boundaries.
+# StreamingFrameParser while preserving exact UTF-16 code unit frame boundaries. Modified 2026-12-11:
+# removed unused get_clean_text, get_delta_by_fp_len, and get_rich_content_field helpers.
 import contextlib
-import difflib
 import json as stdlib_json
 import re
 import reprlib
@@ -17,55 +17,8 @@ def _reject_json_constant(_value: str) -> None:
     raise ValueError("Non-finite JSON constant")
 
 _LENGTH_MARKER_PATTERN = re.compile(r"(\d+)\n")
-_FLICKER_ESC_RE = re.compile(r"\\+[`*_~].*$")
 _NON_BMP_RE = re.compile(r"[\U00010000-\U0010FFFF]")
 _COMPACT_THRESHOLD = 65536
-
-
-def get_clean_text(s: str) -> str:
-    """Clean Gemini text by removing trailing code block artifacts and temporary escapes of Markdown markers."""
-    if not s:
-        return ""
-
-    s = s.removesuffix("\n```")
-
-    return _FLICKER_ESC_RE.sub("", s)
-
-
-def get_delta_by_fp_len(new_raw: str, last_sent_clean: str, is_final: bool) -> tuple[str, str]:
-    """Calculate text delta by aligning stable content and matching volatile symbols.
-    Handles temporary flicker at ends and permanent escaping drift during code block transitions.
-    Uses SequenceMatcher to robustly handle middle-string modifications.
-    """
-    new_c = new_raw if is_final else get_clean_text(new_raw)
-
-    if new_c.startswith(last_sent_clean):
-        return new_c[len(last_sent_clean) :], new_c
-
-    # Find the matching suffix to handle differences gracefully
-    search_len = min(3000, max(1000, len(last_sent_clean)))
-    search_len = min(search_len, len(last_sent_clean), len(new_c))
-
-    if search_len == 0:
-        return new_c, new_c
-
-    tail_last = last_sent_clean[-search_len:]
-    tail_new = new_c[-search_len:]
-
-    sm = difflib.SequenceMatcher(None, tail_last, tail_new)
-    if blocks := [b for b in sm.get_matching_blocks() if b.size > 0]:
-        last_match = blocks[-1]
-        match_end = last_match.b + last_match.size
-        return tail_new[match_end:], new_c
-
-    # Fallback to full string if tail didn't match at all
-    sm = difflib.SequenceMatcher(None, last_sent_clean, new_c)
-    if blocks := [b for b in sm.get_matching_blocks() if b.size > 0]:
-        last_match = blocks[-1]
-        match_end = last_match.b + last_match.size
-        return new_c[match_end:], new_c
-
-    return new_c, new_c
 
 
 def get_nested_value(
@@ -134,11 +87,6 @@ def get_field(container: Any, index: int, default: Any = None) -> Any:
         value = bundle.get(str(index + 1)) if bundle else None
 
     return default if value in (None, [], {}) else value
-
-
-def get_rich_content_field(candidate_data: Any, index: int, default: Any = None) -> Any:
-    """Read field `index` of a candidate's `[12]` rich content block."""
-    return get_field(get_nested_value(candidate_data, [12]), index, default)
 
 
 class StreamingFrameParser:

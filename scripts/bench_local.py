@@ -194,16 +194,12 @@ async def bench_stream_250_frames() -> dict[str, float]:
                     cand = Candidate.model_construct(
                         rcid="rc_bench",
                         text=dec_t,
-                        text_delta="",
                         thoughts=dec_th,
-                        thoughts_delta="",
                         web_images=[],
                         generated_images=[],
                         generated_videos=[],
                         generated_media=[],
                         citations=[],
-                        deep_research_plan=None,
-                        deep_research_document=None,
                     )
                     clean_t = stripper.feed(cand.text)
                     clean_th = cand.thoughts or ""

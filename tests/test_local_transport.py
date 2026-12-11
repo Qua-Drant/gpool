@@ -98,3 +98,50 @@ def test_per_instance_extra_cookies_isolation_and_global_helpers_retired():
     head = "\n".join(Path(local_transport.__file__).read_text(encoding="utf-8").splitlines()[:8])
     assert "AGPL-3.0 §5(a)" in head
     assert "2026-12-11" in head
+
+
+async def test_service_trip_and_failed_authorize_clear_extra_cookies_in_memory(monkeypatch):
+    from gemini_webapi import GeminiClient
+    from gemini_webapi.exceptions import AuthError
+
+    from app.errors import FAILED
+    from app.gemini_service import GeminiService, SessionState
+
+    svc = GeminiService(fixture_port=None, alias="s1-trip")
+    transport = local_transport.SessionTransport(
+        extra_cookies={"OSID": "osid-trip-secret", "__Secure-OSID": "sec-osid-trip-secret"}
+    )
+    client = GeminiClient("psid-trip", "ts-trip")
+    client.client = transport
+    client.access_token = "tok-trip"
+    svc.client = client
+    svc.state = SessionState.ACTIVE
+    svc._extra_cookies = {"OSID": "osid-trip-secret", "__Secure-OSID": "sec-osid-trip-secret"}
+    svc.refresh_secret_cache()
+    assert "osid-trip-secret" in svc.get_guard_secrets()
+    assert "sec-osid-trip-secret" in svc.get_guard_secrets()
+
+    await svc._trip(FAILED, published=False)
+
+    assert svc.state is SessionState.TRIPPED
+    assert svc.client is None
+    assert svc._extra_cookies == {}
+    assert svc._secret_cache == ()
+    assert svc._secret_cache_key == (None, None, (), (None, None))
+    assert transport._extra_cookies == {}
+
+    # Failed authorize() must also leave no extra cookies lingering on the tripped service.
+    async def _fail_init(self, *args, **kwargs):
+        raise AuthError("expired")
+
+    monkeypatch.setattr(GeminiClient, "init", _fail_init)
+    svc2 = GeminiService(fixture_port=None, alias="s1-auth-fail")
+    code = await svc2.authorize(
+        "psid-fail",
+        "ts-fail",
+        extra_cookies={"OSID": "osid-auth-fail", "__Secure-OSID": "sec-osid-auth-fail"},
+    )
+    assert code == "session_expired"
+    assert svc2.state is SessionState.TRIPPED
+    assert svc2._extra_cookies == {}
+    assert svc2._secret_cache_key == (None, None, (), (None, None))

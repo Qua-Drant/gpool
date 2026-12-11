@@ -262,6 +262,7 @@ class GeminiService:
             if task is not None:
                 task.cancel()
         client, self.client = self.client, None
+        self._extra_cookies.clear()
         self.refresh_secret_cache()
         if client is not None:
             await client.close()
@@ -363,7 +364,7 @@ class GeminiService:
                 extra_cookies=self._extra_cookies or None,
             )
             try:
-                await candidate.init(timeout=60.0, watchdog_timeout=300.0, auto_refresh=False, verbose=False)
+                await candidate.init(timeout=60.0, watchdog_timeout=300.0, verbose=False)
                 candidate.timeout = 300.0
                 candidate.watchdog_timeout = 300.0
                 if candidate.client is not None:
@@ -372,10 +373,14 @@ class GeminiService:
                 self.error = classify_upstream(exc)
                 self.state = SessionState.TRIPPED
                 self.first_fault_pending = self.error.status_code == 429
+                self._extra_cookies.clear()
+                self.refresh_secret_cache()
                 return self.error.code
             except BaseException:
                 self.error = FAILED
                 self.state = SessionState.TRIPPED
+                self._extra_cookies.clear()
+                self.refresh_secret_cache()
                 await candidate.close()
                 raise
             self.client = candidate
@@ -580,7 +585,6 @@ class GeminiService:
             self.state = SessionState.CLOSED
             self.error = BLOCKED
             await self._close()
-            self._extra_cookies.clear()
 
     async def verify_rotation(self) -> str:
         if self.fixture_port is None:

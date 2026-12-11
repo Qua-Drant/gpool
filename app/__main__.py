@@ -326,13 +326,8 @@ def _startup_failure_exit_code(status: str) -> int:
 
 
 def _silence_runtime_loggers() -> None:
-    """Disable stdlib and loguru stderr sinks so background prewarm/failover never corrupts the TUI."""
+    """Disable stdlib logging sinks so background prewarm/failover never corrupts the TUI."""
     logging.disable(logging.CRITICAL)
-    try:
-        from loguru import logger as loguru_logger
-    except ImportError:
-        return
-    loguru_logger.remove()
 
 
 async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:

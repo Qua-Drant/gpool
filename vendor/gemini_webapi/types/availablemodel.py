@@ -1,3 +1,6 @@
+# Modified 2026-12-10 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Added part_body[24] chat model policy parsing (parse_policy, policy_flags_for,
+# row_flags_of) and locked / row_flags / policy_flags fields so upgrade-only or unoffered models are marked unavailable.
 import contextlib
 import re
 from typing import Any

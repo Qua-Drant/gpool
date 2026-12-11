@@ -213,12 +213,18 @@ def test_parse_candidate_precheck_and_empty_rich_shortcircuit():
     assert text2 == "Before After"
 
 
-# ---- 3. compute_deltas=False skips get_delta_by_fp_len; default True preserves compatibility ----
+# ---- 3. Stateless streaming decodes losslessly without legacy get_delta_by_fp_len ----
 
-async def test_compute_deltas_false_skips_delta_and_default_true_keeps_compat(monkeypatch):
+async def test_stream_decodes_losslessly_without_legacy_delta_computation():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
     from test_offline_probe import _make_batchexecute_response
+
+    import gemini_webapi.client as gclient
+
+    assert not hasattr(parsing_mod, "get_delta_by_fp_len")
+    assert not hasattr(parsing_mod, "get_clean_text")
+    assert not hasattr(gclient, "get_delta_by_fp_len")
 
     def _mk_stream() -> bytes:
         c1 = ["rc1", ["Hello &amp; "], None, None, None, None, None, None, [1]]
@@ -260,28 +266,10 @@ async def test_compute_deltas_false_skips_delta_and_default_true_keeps_compat(mo
     svc = GeminiService(fixture_port=server.server_address[1], alias="fix")
     try:
         assert await svc.authorize("psid", "ts") == "active"
-
-        # Default compute_deltas=True: populates text_delta
-        deltas_true = []
-        texts_true = []
+        texts = []
         async for out in svc.client.generate_content_stream("hi", temporary=True):
-            texts_true.append(out.text)
-            deltas_true.append(out.text_delta)
-        assert texts_true == ["Hello & ", "Hello & world 🚀"]
-        # Matches original Candidate validator behavior: decode_html applies to text/thoughts, not text_delta.
-        assert deltas_true == ["Hello &amp; ", "world 🚀"]
-
-        # compute_deltas=False: must NOT call get_delta_by_fp_len at all, yet text is identical
-        import gemini_webapi.client as gclient
-
-        def _forbid(*args, **kwargs):
-            raise AssertionError("get_delta_by_fp_len must not run when compute_deltas=False")
-
-        monkeypatch.setattr(gclient, "get_delta_by_fp_len", _forbid)
-        texts_false = []
-        async for out in svc.client.generate_content_stream("hi", temporary=True, compute_deltas=False):
-            texts_false.append(out.text)
-        assert texts_false == texts_true
+            texts.append(out.text)
+        assert texts == ["Hello & ", "Hello & world 🚀"]
     finally:
         await svc.close()
         server.shutdown()
@@ -597,9 +585,9 @@ def test_prompt_filter_uses_keyed_lru_caches_and_invalidates_on_edit(monkeypatch
     assert "[updated] Repeated message" in b3.prompt
 
 
-# ---- 9. Batch C: expect_context_token=False, lock-free keepalive, _rotate_lock, conservative prewarm ----
+# ---- 9. Batch C: short idle tail exit, lock-free keepalive, _rotate_lock, conservative prewarm ----
 
-async def test_expect_context_token_false_eliminates_tail_wait():
+async def test_stateless_stream_eliminates_tail_wait():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import threading
     from test_offline_probe import _make_batchexecute_response
@@ -647,17 +635,17 @@ async def test_expect_context_token_false_eliminates_tail_wait():
     svc = GeminiService(fixture_port=server.server_address[1], alias="fix")
     try:
         assert await svc.authorize("psid", "ts") == "active"
-        chat = svc.client.start_chat()
+        stream_diag: dict = {}
         t0 = time.monotonic()
         chunks = []
         async for out in svc.client.generate_content_stream(
-            "hi", chat=chat, temporary=True, compute_deltas=False, expect_context_token=False
+            "hi", temporary=True, stream_diag=stream_diag
         ):
             chunks.append(out.text)
         elapsed = time.monotonic() - t0
         assert chunks == ["Fast done"]
-        assert chat.stream_exit == STREAM_EXIT_TAIL_TIMEOUT
-        # Keeps the short 0.15s POST_COMPLETE_IDLE_S window instead of the 4.0s context-token wait.
+        assert stream_diag["stream_exit"] == STREAM_EXIT_TAIL_TIMEOUT
+        # Keeps the short 0.15s POST_COMPLETE_IDLE_S window instead of waiting on a stalled stream.
         assert POST_COMPLETE_IDLE_S * 0.5 <= elapsed < 1.2
     finally:
         hold_event.set()
