@@ -466,6 +466,28 @@ async def test_chat_frames_leading_whitespace_brace_holds_immediately():
     assert finish == "tool_calls"
 
 
+async def test_chat_frames_emits_reasoning_placeholder_immediately():
+    resolved = SimpleNamespace(served_name="gemini-4-hydrogen")
+    tools = ToolContext(specs=[], choice=ToolChoice("none"), read_target=None)
+
+    async def _upstream():
+        yield (generation.GenerationResult("ok", resolved), True)
+
+    diag = {"ttft_s": None, "wire_chars": 10}
+    published = [False]
+    deltas: list[dict] = []
+    async for raw_frame in openai_api.chat_frames(_upstream(), "gemini-4-hydrogen", published, tools, diag):
+        line = raw_frame.decode("utf-8").strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        obj = json.loads(line[6:])
+        deltas.append(obj["choices"][0].get("delta") or {})
+
+    assert deltas[0] == {"role": "assistant", "content": ""}
+    assert deltas[1] == {"reasoning_content": openai_api.REASONING_PLACEHOLDER}
+    assert openai_api.REASONING_PLACEHOLDER == "哈基米思考中…\n"
+
+
 # ---- 7. Inbound local_boundary: orjson, lone surrogates, clean_text, read_target ----
 
 async def test_local_boundary_surrogates_nul_and_non_finite_json():

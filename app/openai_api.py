@@ -45,6 +45,7 @@ _SCOPE_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$", re.ASCII)
 _SCOPE_MAX_LEN = 128
 _SCOPE_MAX_ITEMS = 16
 _DIAG_LOG: deque[dict] = deque(maxlen=15)
+REASONING_PLACEHOLDER = "哈基米思考中…\n"
 
 
 def _parse_scope_string(raw: str, *, allow_outer_ws: bool = False) -> tuple[str, ...]:
@@ -434,7 +435,7 @@ async def chat_frames(
         published[0] = True
         yield frame({"role": "assistant", "content": ""})
         # Immediately trigger OpenCode / OpenAI clients' thinking state within <50ms instead of stalling on idle wait
-        yield frame({"reasoning_content": "…\n"})
+        yield frame({"reasoning_content": REASONING_PLACEHOLDER})
 
         pump_task = asyncio.create_task(_pump())
         ka_handle = loop.call_later(8.0, _on_keepalive)
