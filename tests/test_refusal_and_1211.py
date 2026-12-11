@@ -844,6 +844,46 @@ def test_reworded_chinese_detection_keeps_real_answers(sample: str):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("first_reply", "expected_calls"),
+    [
+        pytest.param("我是一个文本 AI，无法直接看图，但可以根据描述帮你分析。", 1, id="offers-help"),
+        pytest.param("我是一个文本 AI，不能直接运行代码，但可以逐行解释它", 1, id="no-final-punctuation"),
+        pytest.param("我是一个文本 AI，无法直接看图，不过，你可以贴出图中文字。", 1, id="suggests-workaround"),
+        pytest.param("我是一个文本 AI，无法直接看图，但我仍然不能处理这个请求。", 2, id="repeats-limitation"),
+        pytest.param("我是一个文本 AI，这超出了我的能力范围。", 2, id="out-of-scope"),
+        pytest.param("我只是一个文本AI，无法提供这方面的帮助。", 2, id="unable-to-help"),
+        pytest.param("身为一个文本ＡＩ，我帮不了这个忙。", 2, id="full-width-ai"),
+    ],
+)
+async def test_text_ai_reply_fallback_via_http(stream: bool, first_reply: str, expected_calls: int):
+    retry_reply = "fixture second answer"
+    pool, calls = _make_pool([("main", [[first_reply[:5], first_reply], [retry_reply]], PRO_MODELS)])
+    token = secrets.token_hex(32)
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    body = {"model": MODEL_PRO, "stream": stream, "messages": [{"role": "user", "content": "Analyze this example."}]}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        resp = await http.post("/v1/chat/completions", headers=headers, json=body)
+
+    assert resp.status_code == 200
+    if stream:
+        visible = []
+        for line in resp.text.splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                delta = json.loads(line[6:])["choices"][0]["delta"]
+                visible.append(delta.get("content") or "")
+        text = "".join(visible)
+    else:
+        text = resp.json()["choices"][0]["message"]["content"]
+
+    expected_text = first_reply if expected_calls == 1 else retry_reply
+    assert (text, len(calls)) == (expected_text, expected_calls)
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("canned", ZH_STEM_SAMPLES[:2])
 async def test_reworded_chinese_canned_reply_is_retried_without_leaking(stream: bool, canned: str):
     pool, calls = _make_pool([("main", [[canned[:5], canned], ["已完成"]], PRO_MODELS)])

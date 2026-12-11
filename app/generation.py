@@ -86,6 +86,9 @@ _REFUSAL_ZH_STEMS = (
     "我只会生成文本",
 )
 _REFUSAL_ZH_CUE_RE = re.compile(r"没办法|无法|没法|不能|帮不了|帮不上|超出|不具备")
+_REFUSAL_ZH_ALTERNATIVE_RE = re.compile(
+    r"[,;](?:(?:但(?:是)?|不过|然而),?)?(?:我(?:们)?|你(?:们)?)?(?:也|还|仍然?)?(?:可以|能够)(?![不没无])"
+)
 _REFUSAL_ZH_MAX_CHARS = 80
 _REFUSAL_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
 _REFUSAL_SPACE_RE = re.compile(r"\s+")
@@ -183,7 +186,11 @@ def _is_zh_stem_refusal(sample: str) -> bool:
     if len(sample) > _REFUSAL_ZH_MAX_CHARS or not sample.startswith(_REFUSAL_ZH_STEMS):
         return False
     body = sample.rstrip("。.!！")
-    return not any(mark in body for mark in "。！？!?\n") and _REFUSAL_ZH_CUE_RE.search(body) is not None
+    if any(mark in body for mark in "。！？!?\n"):
+        return False
+    cue = _REFUSAL_ZH_CUE_RE.search(body)
+    # Keep replies that follow the limitation with an affirmative alternative.
+    return cue is not None and _REFUSAL_ZH_ALTERNATIVE_RE.search(body, cue.end()) is None
 
 
 def _is_refusal(text: str, thoughts: str = "") -> bool:
