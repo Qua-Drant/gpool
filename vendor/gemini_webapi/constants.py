@@ -1,3 +1,6 @@
+# Modified 2026-12-11 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Added TOOL_FLAG_INDEX and MODEL_TOOL_FLAGS, the StreamGenerate field 49 value
+# the web app sends for 4 Neon and 4 Carbon.
 import re
 from enum import Enum, IntEnum, StrEnum
 from functools import cache
@@ -10,6 +13,12 @@ from loguru import logger
 STREAMING_FLAG_INDEX = 7
 GEM_FLAG_INDEX = 19
 TEMPORARY_CHAT_FLAG_INDEX = 45
+TOOL_FLAG_INDEX = 49
+
+# Field 49 values the web app sends for a model number when no other tool is requested. Without it,
+# 4 Neon (3) and 4 Carbon (8) answer with canned "I'm just a language model" or "I seem to be
+# encountering an error" replies (same finding upstream: HanaokaYuzu/Gemini-API#385).
+MODEL_TOOL_FLAGS: dict[int, int] = {3: 40, 8: 40}
 
 
 class Field(IntEnum):
