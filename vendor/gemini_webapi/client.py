@@ -8,7 +8,8 @@
 # field 49 tool flag for the model numbers that need it, align temporary-chat memory-isolation flags
 # (inner[68]=2 and model header [7]=1), exclude temporary chats from _recent_chats, and for temporary
 # requests carrying field 49=40 skip context-token caching/grace wait and schedule bounded best-effort
-# GzXR5e (DELETE_CONVERSATION) cleanup on _generate exit (cancelled on close).
+# GzXR5e (DELETE_CONVERSATION) cleanup on _generate exit (cancelled on close), and optional
+# `stream_diag` dict output for lightweight `stream_exit` reporting without a ChatSession.
 import asyncio
 import builtins
 import codecs
@@ -1059,6 +1060,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         extended_thinking: bool = False,
         compute_deltas: bool = True,
         expect_context_token: bool = True,
+        stream_diag: dict[str, Any] | None = None,
         **kwargs,
     ) -> ModelOutput:
         """Generates contents with prompt.
@@ -1134,6 +1136,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     extended_thinking=extended_thinking,
                     compute_deltas=compute_deltas,
                     expect_context_token=expect_context_token,
+                    stream_diag=stream_diag,
                     **kwargs,
                 )
             ) as gen:
@@ -1167,6 +1170,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         extended_thinking: bool = False,
         compute_deltas: bool = True,
         expect_context_token: bool = True,
+        stream_diag: dict[str, Any] | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Generates contents with prompt in streaming mode.
@@ -1239,6 +1243,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     extended_thinking=extended_thinking,
                     compute_deltas=compute_deltas,
                     expect_context_token=expect_context_token,
+                    stream_diag=stream_diag,
                     **kwargs,
                 )
             ) as gen:
@@ -1268,6 +1273,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         extended_thinking: bool = False,
         compute_deltas: bool = True,
         expect_context_token: bool = True,
+        stream_diag: dict[str, Any] | None = None,
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Internal method which actually sends content generation requests.
@@ -1322,6 +1328,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 "rid": getattr(chat, "rid", ""),
                 "rcid": getattr(chat, "rcid", ""),
             }
+        if stream_diag is not None:
+            stream_diag["stream_exit"] = ""
         if isinstance(chat, ChatSession):
             chat.stream_exit = ""
             chat.context_received = False
@@ -1847,6 +1855,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         has_generated_text = True
                         yield out
 
+                    if stream_diag is not None:
+                        stream_diag["stream_exit"] = stream_exit
                     if isinstance(chat, ChatSession):
                         chat.stream_exit = stream_exit
                         chat.context_received = is_final_chunk and not needs_temp_cleanup

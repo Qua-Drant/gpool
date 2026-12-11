@@ -13,7 +13,6 @@ def create_app(
     *,
     token: str,
     fixture_port: int | None = None,
-    read_target: str | None = None,
     service=None,
 ) -> FastAPI:
     app = FastAPI(
@@ -26,7 +25,6 @@ def create_app(
     )
     app.state.token = token
     app.state.gemini = service if service is not None else GeminiService(fixture_port)
-    app.state.read_target = read_target
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:

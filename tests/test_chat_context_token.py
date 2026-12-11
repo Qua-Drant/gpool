@@ -1,8 +1,8 @@
-"""Chat continuation needs the context token frame that trails a completed answer.
+"""Stream tail exit diagnostics, numeric error preservation, and stateless multi-turn loopback tests.
 
 A loopback fixture server streams Google-shaped frames with controllable timing: the completed answer first,
-then, after a delay, the context token frame. A continuation that carries a stale or missing token is rejected
-with a Gemini error code, the way the real service refuses a temporary chat it cannot resume.
+then optionally a context token frame after a delay, or an open connection hold, or an upstream error code.
+Also provides shared loopback fixtures imported by test_error_card.py and test_model_tool_flag.py.
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from gemini_webapi.exceptions import APIError
 import httpx
 import pytest
 
-from app import generation
 from app.errors import FAILED, UpstreamError, detached, error_numbers
 from app.gemini_service import GeminiService
 from app.main import create_app
@@ -144,13 +143,6 @@ def upstream():
         thread.join(timeout=3)
 
 
-@pytest.fixture(autouse=True)
-def _clean_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
-
-
 @pytest.fixture()
 async def service(upstream):
     svc = GeminiService(fixture_port=upstream.server_address[1], alias="fixture")
@@ -161,9 +153,9 @@ async def service(upstream):
         await svc.close()
 
 
-async def _drain(client, chat, prompt: str = "hello") -> float:
+async def _drain(client, chat, prompt: str = "hello", *, stream_diag: dict | None = None) -> float:
     started = time.monotonic()
-    async for _ in client.generate_content_stream(prompt, chat=chat, temporary=True):
+    async for _ in client.generate_content_stream(prompt, chat=chat, temporary=True, stream_diag=stream_diag):
         pass
     return time.monotonic() - started
 
@@ -208,22 +200,26 @@ def test_context_grace_period_is_bounded():
     assert 3.0 <= gemini_client.CONTEXT_FRAME_GRACE_S <= 5.0
 
 
-async def test_stream_without_chat_keeps_the_short_idle_exit(upstream, service):
+async def test_stream_without_chat_keeps_the_short_idle_exit_and_reports_stream_diag(upstream, service):
     upstream.upstream.send_context = False
     upstream.upstream.hold_open = 5.0
+    stream_diag: dict = {}
 
-    elapsed = await _drain(service.client, None)
+    elapsed = await _drain(service.client, None, stream_diag=stream_diag)
 
     assert elapsed < 1.5
+    assert stream_diag["stream_exit"] == STREAM_EXIT_TAIL_TIMEOUT
 
 
 async def test_chat_stream_closed_without_context_frame_ends_at_eof(upstream, service):
     upstream.upstream.send_context = False
     chat = service.client.start_chat()
+    stream_diag: dict = {}
 
-    await _drain(service.client, chat)
+    await _drain(service.client, chat, stream_diag=stream_diag)
 
     assert chat.stream_exit == STREAM_EXIT_EOF
+    assert stream_diag["stream_exit"] == STREAM_EXIT_EOF
     assert chat.context_received is False
 
 
@@ -262,7 +258,18 @@ def test_error_numbers_resolve_through_detached_upstream_errors():
     assert error_numbers(ValueError("x")) == (None, None)
 
 
-# ---- gateway: two-turn continuation through /v1/chat/completions ----
+# ---- gateway: stateless multi-turn full-prompt, stream_exit diag, and numeric errors ----
+
+RETIRED_DIAG_FIELDS = (
+    "cache_hit",
+    "context_token",
+    "delta_wire_chars",
+    "delta_fail_s",
+    "delta_error_type",
+    "delta_error_code",
+    "delta_http_status",
+)
+
 
 async def _turn(http, headers, messages, *, stream: bool = True) -> str:
     body = {"model": MODEL, "stream": stream, "messages": messages}
@@ -296,67 +303,65 @@ async def _two_turns(service, *, stream: bool = True) -> tuple[list[dict], list[
 
 
 @pytest.mark.parametrize("stream", [True, False])
-async def test_delayed_context_frame_lets_the_next_turn_continue_the_chat(upstream, service, stream):
+async def test_gateway_two_turns_send_stateless_full_prompts_and_report_stream_exit(upstream, service, stream):
     up = upstream.upstream
-    up.context_delay = 0.6
+    up.send_context = True
+    up.context_delay = 0.0
 
     (first, second), _ = await _two_turns(service, stream=stream)
 
-    assert first["stream_exit"] == STREAM_EXIT_CONTEXT
-    assert first["context_token"] is True
-    assert second["cache_hit"] is True
+    assert first["stream_exit"] in (STREAM_EXIT_CONTEXT, STREAM_EXIT_EOF)
+    assert second["stream_exit"] in (STREAM_EXIT_CONTEXT, STREAM_EXIT_EOF)
     assert second["error_type"] == ""
-    assert second["delta_error_type"] == ""
     assert second["wire_chars"] == len(up.requests[1]["prompt"])
-    # One upstream request per turn; the second one resumes the first chat with its token.
-    assert [r["cid"] for r in up.requests] == ["", "c1"]
-    assert up.requests[1]["token"] == "ctx-1"
-    assert "first question" not in up.requests[1]["prompt"]
+    # Stateless temporary requests: never reuse cid/token across turns, full prompt sent each turn.
+    assert [r["cid"] for r in up.requests] == ["", ""]
+    assert [r["token"] for r in up.requests] == ["", ""]
+    assert "first question" in up.requests[1]["prompt"]
+    assert "second question" in up.requests[1]["prompt"]
     assert "ctx-" not in json.dumps([first, second])
+    for rec in (first, second):
+        for retired in RETIRED_DIAG_FIELDS:
+            assert retired not in rec
 
 
-async def test_turn_without_a_context_token_is_not_cached(upstream, service, monkeypatch):
-    monkeypatch.setattr(gemini_client, "CONTEXT_FRAME_GRACE_S", 0.3)
+async def test_gateway_stream_without_context_token_exits_quickly_and_records_tail_timeout(upstream, service):
     up = upstream.upstream
     up.send_context = False
     up.hold_open = 2.0
 
-    (first, second), _ = await _two_turns(service)
+    started = time.monotonic()
+    (first, second), _ = await _two_turns(service, stream=True)
+    elapsed = time.monotonic() - started
 
+    assert elapsed < 1.5
     assert first["stream_exit"] == STREAM_EXIT_TAIL_TIMEOUT
-    assert first["context_token"] is False
-    # No doomed continuation: the second turn goes straight to a fresh chat with the full prompt.
-    assert second["cache_hit"] is False
-    assert second["error_type"] == ""
-    assert second["delta_wire_chars"] == 0
+    assert second["stream_exit"] == STREAM_EXIT_TAIL_TIMEOUT
     assert [r["cid"] for r in up.requests] == ["", ""]
     assert "first question" in up.requests[1]["prompt"]
 
 
-async def test_rejected_continuation_records_delta_fields_and_falls_back(upstream, service):
+async def test_gateway_records_numeric_upstream_error_code_without_raw_message(upstream, service):
     up = upstream.upstream
+    up.error_code = REJECT_CODE
 
     token = secrets.token_hex(32)
     app = create_app(token=token, service=service)
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
     headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
-    messages = [{"role": "user", "content": "first question"}]
+    messages = [{"role": "user", "content": "trigger error"}]
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
-        first = await _turn(http, headers, messages)
-        up.reject_continuations = True
-        messages += [{"role": "assistant", "content": first}, {"role": "user", "content": "second question"}]
-        assert await _turn(http, headers, messages) == "Answer 2"
+        resp = await http.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json={"model": MODEL, "stream": False, "messages": messages},
+        )
+        assert resp.status_code == 502
         record = (await http.get("/v1/diag", headers=headers)).json()["recent_requests"][-1]
 
-    assert record["delta_error_type"] == "APIError"
-    assert record["delta_error_code"] == REJECT_CODE
-    assert record["delta_http_status"] is None
-    assert 0 < record["delta_wire_chars"] < record["wire_chars"]
-    assert isinstance(record["delta_fail_s"], float)
     assert record["error_type"] == "APIError"
     assert record["error_code"] == REJECT_CODE
-    assert record["cache_hit"] is False
-    assert record["stream_exit"] == STREAM_EXIT_CONTEXT
-    assert record["context_token"] is True
+    assert record["http_status"] is None
     assert "Unknown API error code" not in json.dumps(record)
-    assert [r["cid"] for r in up.requests] == ["", "c1", ""]
+    for retired in RETIRED_DIAG_FIELDS:
+        assert retired not in record

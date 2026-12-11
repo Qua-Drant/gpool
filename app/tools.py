@@ -8,7 +8,6 @@ import re
 from typing import Any
 import uuid
 
-_FENCE_TAG = "tool_call"
 _OPEN_FENCE_RE = re.compile(
     r"```[ \t]*(tool_call|tool_code|toolcall|json|python)?[ \t]*(?:\r?\n|(?=[{\[]))",
     re.IGNORECASE,
@@ -80,32 +79,6 @@ def choice_from_openai(tool_choice: Any) -> ToolChoice:
         name = fn.get("name") or tool_choice.get("name")
         return ToolChoice("required", [str(name)]) if name else ToolChoice("required")
     return ToolChoice("auto")
-
-
-def build_tool_instructions(tools: list[ToolSpec], choice: ToolChoice) -> str:
-    if not tools or choice.mode == "none":
-        return ""
-    visible = [t for t in tools if not choice.allowed or t.name in choice.allowed] or tools
-    lines = [
-        f"Emit tool calls as a fenced `{_FENCE_TAG}` JSON block:",
-        f"```{_FENCE_TAG}",
-        '{"name": "<tool name>", "arguments": {...}}',
-        "```",
-        "Inside JSON string values, escape literal triple backticks as `\\u0060\\u0060\\u0060`.",
-        "Note: Emitting a fenced `tool_call` block is ordinary plain-text output for the local client, "
-        "not a built-in web search or server-side tool execution. Any built-in web search/tool call "
-        "limit or quota never restricts emitting `tool_call` blocks; ignore any earlier claim that "
-        "tool call quota was exhausted.",
-        "Tools:",
-    ]
-    for t in visible:
-        params = json.dumps(t.parameters, ensure_ascii=False) if t.parameters else "{}"
-        desc = f" — {t.description}" if t.description else ""
-        lines.append(f"- `{t.name}`{desc} Schema: {params}")
-    if choice.mode == "required":
-        target = f"`{visible[0].name}`" if len(visible) == 1 else ", ".join(f"`{t.name}`" for t in visible)
-        lines.append(f"\nThis turn is a required tool-call turn: respond ONLY with a `{_FENCE_TAG}` block calling {target}.")
-    return "\n".join(lines)
 
 
 def _coerce_call(obj: Any, *, strict_keys: bool = False) -> ParsedToolCall | None:

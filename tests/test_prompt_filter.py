@@ -50,15 +50,6 @@ BASELINE = {
         '[Assistant]\nDone 1\n[completed tool call: bash({"cmd": "ls"})]\n\n'
         "[Tool Output]\n(c1)\n[[drop]] ok\n\n[User]\n[[drop]] Step 2"
     ),
-    "minimal_prompt": (
-        "[Workspace Environment]\nWorking directory: /work/demo\n  Cache: <workspace-local>\\Temp\\c\n\n"
-        "[User]\n[[drop]] Step 1 at " + APPDATA + "\\Roaming\\tool\\x\n\n"
-        '[Assistant]\nDone 1\n[completed tool call: bash({"cmd": "ls"})]\n\n'
-        "[Tool Output]\n(c1)\n[[drop]] ok\n\n[User]\n[[drop]] Step 2"
-    ),
-    "delta_prompt": "[Tool Output] (c1)\n[[drop]] ok\n\n[User]\n[[drop]] Step 2",
-    "prefix_key": "30be88ea8548005e35930043",
-    "full_key": "5987c9576645560930b32374",
 }
 
 BASELINE_TITLE = "[[drop]] Refactor gateway lo"
@@ -146,16 +137,12 @@ def test_enabled_plugin_hooks_are_called(monkeypatch, tmp_path):
     assert "[Custom Rules]" in fields["prompt"]
     assert "# Rules" not in fields["prompt"]
     assert "[[drop]]" not in fields["prompt"]
-    assert "[[drop]]" not in fields["minimal_prompt"]
-    assert fields["delta_prompt"] == "[Tool Output] (c1)\nok\n\n[User]\nStep 2"
-    # Cache keys are computed from raw messages and stay stable.
-    assert fields["prefix_key"] == BASELINE["prefix_key"]
-    assert fields["full_key"] == BASELINE["full_key"]
     assert openai_api._try_local_title(TITLE_MESSAGES, tools_active=False) == "Refactor gateway logging"
 
     module_calls = prompt_filter._loaded[1]["filter_message"].__globals__["CALLS"]
     views = {(call[1], call[2]) for call in module_calls if call[0] == "message"}
-    assert {("user", "full"), ("user", "latest"), ("user", "compact"), ("tool", "full"), ("user", "title")} <= views
+    assert {("user", "full"), ("user", "latest"), ("tool", "full"), ("user", "title")} <= views
+    assert ("user", "compact") not in views
     assert any(call[0] == "section" for call in module_calls)
     assert any(call[0] == "mask" for call in module_calls)
 

@@ -725,22 +725,6 @@ class AccountPool:
         candidates = self.scoped_slots(allowed_aliases)
         return [s.alias for s in candidates if model and s.service.supports_model(model) is False]
 
-    async def _wake_standby_for(
-        self,
-        model: str,
-        *,
-        candidates: list[AccountSlot] | None = None,
-    ) -> AccountSlot | None:
-        """Activate idle standby accounts in order until one can serve the model."""
-        pool_slots = self.slots if candidates is None else candidates
-        for slot in pool_slots:
-            if slot.service.state is not SessionState.AWAITING_OPERATOR or not slot.psid:
-                continue
-            if await self.ensure_active(slot.alias) == "active" and slot.service.supports_model(model) is not False:
-                self._notify_scheduler()
-                return slot
-        return None
-
     async def ensure_scope_ready(
         self,
         allowed_aliases: tuple[str, ...] | None = None,
@@ -784,104 +768,6 @@ class AccountPool:
                     self._notify_scheduler()
                     return
         candidates[0].service.check()
-
-    async def select_account_for_request(
-        self,
-        sticky_alias: str | None = None,
-        model: str = "",
-        *,
-        allowed_aliases: tuple[str, ...] | None = None,
-    ) -> str:
-        """Select optimal account within scope: sticky owner first, then LRU staggered load-balancing across healthy slots.
-
-        Accounts whose discovered models cannot serve the requested model are skipped. Only when no account
-        can serve it does the request go to an account anyway, which then reports the model as unavailable.
-        Scoped requests never mutate global `self.active_alias`.
-        """
-        candidates = self.scoped_slots(allowed_aliases)
-        if not candidates:
-            return self.active_alias
-        candidate_aliases = {s.alias for s in candidates}
-        is_scoped = allowed_aliases is not None
-
-        now = time.monotonic()
-
-        def serves(slot: AccountSlot) -> bool:
-            return not model or slot.service.supports_model(model) is not False
-
-        def healthy(slot: AccountSlot) -> bool:
-            return slot.service.state is SessionState.ACTIVE and slot.effective_cooldown_until(model) <= now
-
-        if is_scoped and len(candidates) == 1:
-            only = candidates[0]
-            if only.service.state is SessionState.AWAITING_OPERATOR and only.psid:
-                await self.ensure_active(only.alias)
-            return only.alias
-
-        if sticky_alias and sticky_alias in candidate_aliases:
-            sticky = self.get_slot(sticky_alias)
-            if sticky is not None and healthy(sticky) and serves(sticky):
-                return sticky.alias
-
-        if (not is_scoped and not self.load_balance) or len(candidates) <= 1:
-            cur = self.active_slot if (not is_scoped and self.active_slot in candidates) else candidates[0]
-            if cur is not None and healthy(cur) and serves(cur):
-                return cur.alias
-            if model and len(candidates) > 1 and (self.auto_failover or cur is None or not serves(cur)):
-                other = next((s for s in candidates if healthy(s) and serves(s)), None)
-                if other is None:
-                    other = await self._wake_standby_for(model, candidates=candidates)
-                if other is not None:
-                    return other.alias
-            return cur.alias if cur is not None else self.active_alias
-
-        now = time.monotonic()
-        all_healthy = [s for s in candidates if healthy(s)]
-        healthy_active = [s for s in all_healthy if serves(s)]
-        if not healthy_active and model:
-            woken = await self._wake_standby_for(model, candidates=candidates)
-            if woken is not None:
-                healthy_active = [woken]
-            else:
-                # No account in scope can serve the model: let one report it as unavailable.
-                healthy_active = all_healthy
-        # If every active slot in scope is busy or was used within Google's ~10s anti-burst window, lazily wake one IDLE standby.
-        needs_stagger = (not healthy_active) or all(
-            s.in_flight_load() > 0
-            or self.slot_earliest_dispatch_at(s) > now
-            or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
-            for s in healthy_active
-        )
-        if needs_stagger:
-            idle_cand = next(
-                (s for s in candidates if s.service.state is SessionState.AWAITING_OPERATOR and s.psid),
-                None,
-            )
-            if idle_cand is not None:
-                st = await self.ensure_active(idle_cand.alias)
-                if st == "active" and serves(idle_cand):
-                    healthy_active.append(idle_cand)
-                    self.append_log(
-                        method="SYS",
-                        path="/pool/balance",
-                        account=idle_cand.alias,
-                        model="-",
-                        status_code=200,
-                        status_text="warmed",
-                        latency_s=0.0,
-                        note=f"多号轮流已自动激活备用号 {idle_cand.alias}",
-                    )
-
-        if not healthy_active:
-            return candidates[0].alias if is_scoped else self.active_alias
-
-        chosen = min(
-            healthy_active,
-            key=lambda s: (s.in_flight_load(), self.slot_earliest_dispatch_at(s) > now, s.service.last_used_at),
-        )
-        if not is_scoped:
-            self.active_alias = chosen.alias
-        return chosen.alias
 
     def pinned_queue_budget_s(self) -> float:
         """Longest a pinned-route request waits in the local queue: the queue timeout, capped at 60s."""

@@ -14,7 +14,6 @@ from gemini_webapi.exceptions import APIError
 import httpx
 import pytest
 
-from app import generation
 from app.__main__ import _build_pool_from_payload
 from app.gemini_service import SessionState
 from app.main import create_app
@@ -34,12 +33,6 @@ HEADERS = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {TOKEN}"}
 
 def _output(text: str) -> SimpleNamespace:
     return SimpleNamespace(text=text, thoughts="", images=[], videos=[], media=[])
-
-
-class _FakeChat:
-    def __init__(self, cid: str) -> None:
-        self.cid = cid
-        self.metadata = [cid]
 
 
 class _VirtualClock:
@@ -115,9 +108,6 @@ class _ScriptedMockClient:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        return _FakeChat(f"{self.alias}-chat")
-
     async def close(self) -> None:
         return None
 
@@ -145,13 +135,13 @@ class _ScriptedMockClient:
         finally:
             self.in_flight -= 1
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking):
         res = await self._step()
         if isinstance(res, list):
             return _output(res[-1])
         return _output(str(res))
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking):
         res = await self._step()
         chunks = res if isinstance(res, list) else [str(res)]
         for piece in chunks:
@@ -193,13 +183,6 @@ def _chat_body(*, stream: bool = False, text: str = "hello") -> dict:
         "stream": stream,
         "messages": [{"role": "user", "content": text}],
     }
-
-
-@pytest.fixture(autouse=True)
-def _clean_chat_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
 
 
 # ---- 1. Environment variable parsing (0, invalid, negative, NaN/Inf, case-insensitivity, warnings) ----

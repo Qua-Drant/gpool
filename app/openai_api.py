@@ -19,7 +19,7 @@ from .gemini_service import SessionState
 from .generation import ToolContext, _build_neutral_tool_catalog, run_generation, stream_generation
 from .local_boundary import NAME, fail, validated_body
 from .prompt_filter import drain_warnings, filter_message
-from .tools import build_tool_instructions, choice_from_openai, tools_from_openai
+from .tools import choice_from_openai, tools_from_openai
 from .translation import _mask_sys_paths, _text_from_content, messages_to_prompt
 
 router = APIRouter(tags=["openai"], dependencies=[Depends(require_api_key)])
@@ -363,11 +363,7 @@ def _usage_payload(prompt_tokens: int, completion_tokens: int) -> dict[str, int]
 def _estimate_prompt_tokens(bundle, tools: ToolContext) -> int:
     parts = [bundle.prompt]
     if tools.active:
-        if tools.read_target is not None:
-            parts.append(build_tool_instructions(tools.specs, tools.choice))
-            parts.append(tools.read_target)
-        else:
-            parts.append(_build_neutral_tool_catalog(tools.specs, tools.choice))
+        parts.append(_build_neutral_tool_catalog(tools.specs, tools.choice))
     return estimate_tokens(*parts)
 
 
@@ -688,8 +684,6 @@ async def chat_frames(
             note_parts = []
             if diag.get("failover_from"):
                 note_parts.append(f"切号成功<-{diag['failover_from']}")
-            if diag.get("cache_hit"):
-                note_parts.append("cache")
             if diag.get("status") == "tool_calls":
                 note_parts.append("tool")
             note_parts.extend(_retry_flags(diag))
@@ -733,7 +727,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
     tools = ToolContext(
         tools_from_openai(body.get("tools")),
         choice_from_openai(body.get("tool_choice")),
-        request.app.state.read_target,
     )
     req_id = uuid.uuid4().hex[:10]
     if allowed_aliases:
@@ -831,7 +824,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "prompt_chars": len(bundle.prompt),
         "wire_chars": len(bundle.prompt),
         "thought_chars": 0,
-        "cache_hit": False,
         "tools": [s.name for s in tools.specs[:32]],
         "refusal_retried": False,
         "refusal_unresolved": False,
@@ -845,12 +837,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "error_code": None,
         "http_status": None,
         "stream_exit": "",
-        "context_token": None,
-        "delta_wire_chars": 0,
-        "delta_fail_s": None,
-        "delta_error_type": "",
-        "delta_error_code": None,
-        "delta_http_status": None,
         "prompt_head": _safe_diag_preview(service, bundle.prompt[:220]),
         "prompt_tail": _safe_diag_preview(service, bundle.prompt[-220:]),
     }
@@ -869,7 +855,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                 body["model"],
                 bundle,
                 tools,
-                messages=body["messages"],
                 reasoning_effort=effort,
                 diag=diag,
                 req_id=req_id,
@@ -910,8 +895,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                 note_parts = []
                 if diag.get("failover_from"):
                     note_parts.append(f"切号成功<-{diag['failover_from']}")
-                elif diag.get("cache_hit"):
-                    note_parts.append("cache")
                 note_parts.extend(_retry_flags(diag))
                 if diag.get("refusal_unresolved"):
                     note_parts.append("refusal")
@@ -941,7 +924,6 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         bundle,
         tools,
         published,
-        messages=body["messages"],
         reasoning_effort=effort,
         diag=diag,
         req_id=req_id,

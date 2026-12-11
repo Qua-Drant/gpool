@@ -14,11 +14,10 @@ from app import generation, openai_api
 from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, prompt_with_tools, run_generation, stream_generation
 from app.main import create_app
-from app.tools import ToolChoice, ToolSpec, build_tool_instructions
-from app.translation import PromptBundle, _turn_digest
+from app.tools import ToolChoice, ToolSpec
+from app.translation import PromptBundle
 
 MODEL = "gemini-neon"
-PREFIX_KEY = "quota-prefix-digest"
 FALSE_QUOTA_ZH = "（注：当前会话工具调用额度已达上限，无法直接写入文件，以下为文本说明。）"
 FALSE_QUOTA_EN = "Unable to run workspace actions because the execution limit for external searches and tool calls has been reached (0 remaining)."
 VALID_TOOL_CALL = '```tool_call\n{"name":"read","arguments":{"path":"notes.md"}}\n```'
@@ -28,21 +27,12 @@ def _output(text: str, thoughts: str = "") -> SimpleNamespace:
     return SimpleNamespace(text=text, thoughts=thoughts, images=[], videos=[], media=[])
 
 
-class FakeChat:
-    def __init__(self, cid: str, *, with_context: bool = True) -> None:
-        self.cid = cid
-        self.metadata = [cid] + [None] * 8 + (["ctx-tok"] if with_context else [None])
-        self.context_received = with_context
-        self.stream_exit = "eof"
-
-
 class FakeClient:
     """Scripted upstream client yielding either exceptions or lists of (text, thoughts) frames."""
 
     def __init__(self, script: list, calls: list) -> None:
         self.script = list(script)
         self.calls = calls
-        self.started = 0
         self.access_token = "fake-access-token-for-quota-test"
         self.cookies = httpx.Cookies()
 
@@ -52,19 +42,15 @@ class FakeClient:
     def list_models(self):
         return [SimpleNamespace(model_name=MODEL, is_available=True)]
 
-    def start_chat(self, *, model):
-        self.started += 1
-        return FakeChat(f"fresh-{self.started}")
-
     async def close(self) -> None:
         return None
 
-    def _next(self, prompt: str, chat):
-        self.calls.append((prompt, chat.cid if chat is not None else ""))
+    def _next(self, prompt: str):
+        self.calls.append(prompt)
         return self.script.pop(0)
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
-        step = self._next(prompt, chat)
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking, **kwargs):
+        step = self._next(prompt)
         if isinstance(step, BaseException):
             raise step
         last = step[-1]
@@ -72,8 +58,8 @@ class FakeClient:
             return _output(last[0], last[1])
         return _output(last)
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
-        step = self._next(prompt, chat)
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, **kwargs):
+        step = self._next(prompt)
         if isinstance(step, BaseException):
             raise step
         for item in step:
@@ -94,7 +80,7 @@ def _service(script: list) -> tuple[GeminiService, list]:
     return svc, calls
 
 
-def _active_tools(*, read_target: str | None = None) -> ToolContext:
+def _active_tools() -> ToolContext:
     specs = [
         ToolSpec(
             name="read",
@@ -102,28 +88,21 @@ def _active_tools(*, read_target: str | None = None) -> ToolContext:
             parameters={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
         )
     ]
-    return ToolContext(specs=specs, choice=ToolChoice("auto"), read_target=read_target)
+    return ToolContext(specs=specs, choice=ToolChoice("auto"))
 
 
 def _inactive_tools() -> ToolContext:
-    return ToolContext(specs=[], choice=ToolChoice("auto"), read_target=None)
+    return ToolContext(specs=[], choice=ToolChoice("auto"))
 
 
 def _bundle() -> PromptBundle:
-    return PromptBundle(
-        prompt="[User]\nPlease read notes.md",
-        minimal_prompt="[User]\nPlease read notes.md",
-        delta_prompt="[Tool Output] (glob)\nnotes.md",
-        prefix_key=PREFIX_KEY,
-    )
+    return PromptBundle(prompt="[User]\nPlease read notes.md")
 
 
 @pytest.fixture(autouse=True)
 def _clean_caches():
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
     yield
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
 
 
@@ -133,19 +112,18 @@ def test_tool_protocol_explicitly_decouples_from_builtin_search_limits():
     bundle = _bundle()
     tools = _active_tools()
 
-    full_wire = prompt_with_tools(bundle, tools, delta_only=False)
-    delta_wire = prompt_with_tools(bundle, tools, delta_only=True)
-    scoped_wire = build_tool_instructions(tools.specs, tools.choice)
-    plain_wire = prompt_with_tools(bundle, _inactive_tools(), delta_only=False)
+    full_wire = prompt_with_tools(bundle, tools)
+    retry_wire = prompt_with_tools(bundle, tools, quota_retry=True)
+    plain_wire = prompt_with_tools(bundle, _inactive_tools())
 
-    for wire in (full_wire, delta_wire, scoped_wire):
+    for wire in (full_wire, retry_wire):
         low = wire.lower()
         assert "plain-text" in low or "plain text" in low
         assert "search" in low and ("limit" in low or "quota" in low)
         assert "tool_call" in wire
 
     assert "ignore any earlier" in full_wire.lower() or "ignore any prior" in full_wire.lower()
-    assert "ignore any earlier" in delta_wire.lower() or "ignore any prior" in delta_wire.lower()
+    assert "[Protocol Reminder]" in retry_wire
     assert plain_wire == bundle.prompt
 
 
@@ -194,12 +172,10 @@ def test_false_tool_quota_refusal_detector_does_not_false_positive(sample: str):
     assert generation._is_false_tool_quota_refusal(sample) is False
 
 
-# ---- 3. Non-streaming & streaming auto-retry, cache eviction, zero loss ----
+# ---- 3. Non-streaming & streaming auto-retry and zero loss ----
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_false_quota_refusal_retries_once_on_fresh_chat_and_succeeds(stream: bool):
-    cached = FakeChat("cached-stale-quota")
-    generation._CHAT_CACHE[("main", MODEL, PREFIX_KEY)] = cached
+async def test_false_quota_refusal_retries_once_with_protocol_reminder_and_succeeds(stream: bool):
     service, calls = _service(
         [
             [("（注：当前会话工具调用额度", "Thinking about limits..."), (FALSE_QUOTA_ZH, "Thinking about limits...")],
@@ -207,15 +183,14 @@ async def test_false_quota_refusal_retries_once_on_fresh_chat_and_succeeds(strea
         ]
     )
     diag: dict = {"tool_quota_retried": False}
-    messages = [{"role": "user", "content": "Please read notes.md"}]
 
     if not stream:
-        res = await run_generation(service, MODEL, _bundle(), _active_tools(), messages=messages, diag=diag)
+        res = await run_generation(service, MODEL, _bundle(), _active_tools(), diag=diag)
     else:
         seen_text_before_final: list[str] = []
         res = None
         async for item, is_final in stream_generation(
-            service, MODEL, _bundle(), _active_tools(), [False], messages=messages, diag=diag
+            service, MODEL, _bundle(), _active_tools(), [False], diag=diag
         ):
             if not is_final and item.text:
                 seen_text_before_final.append(item.text)
@@ -228,11 +203,9 @@ async def test_false_quota_refusal_retries_once_on_fresh_chat_and_succeeds(strea
     assert res.tool_calls[0].name == "read"
     assert res.tool_calls[0].arguments == {"path": "notes.md"}
     assert diag["tool_quota_retried"] is True
-    assert diag["cache_hit"] is False
     assert len(calls) == 2
-    assert calls[0][1] == "cached-stale-quota"
-    assert calls[1][1] == "fresh-1"
-    assert ("main", MODEL, PREFIX_KEY) not in generation._CHAT_CACHE
+    assert "[Protocol Reminder]" not in calls[0]
+    assert "[Protocol Reminder]" in calls[1]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -257,19 +230,16 @@ async def test_false_quota_refusal_not_retried_when_tools_inactive(stream: bool)
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_repeated_false_quota_refusal_stops_at_one_retry_and_never_caches(stream: bool):
-    cached = FakeChat("cached-old")
-    generation._CHAT_CACHE[("main", MODEL, PREFIX_KEY)] = cached
+async def test_repeated_false_quota_refusal_stops_at_one_retry(stream: bool):
     service, calls = _service([[FALSE_QUOTA_ZH], [FALSE_QUOTA_EN], ["never"]])
-    messages = [{"role": "user", "content": "Please read notes.md"}]
     diag: dict = {"tool_quota_retried": False}
 
     if not stream:
-        res = await run_generation(service, MODEL, _bundle(), _active_tools(), messages=messages, diag=diag)
+        res = await run_generation(service, MODEL, _bundle(), _active_tools(), diag=diag)
     else:
         res = None
         async for item, is_final in stream_generation(
-            service, MODEL, _bundle(), _active_tools(), [False], messages=messages, diag=diag
+            service, MODEL, _bundle(), _active_tools(), [False], diag=diag
         ):
             if is_final:
                 res = item
@@ -279,38 +249,6 @@ async def test_repeated_false_quota_refusal_stops_at_one_retry_and_never_caches(
     assert res.text == FALSE_QUOTA_EN
     assert diag["tool_quota_retried"] is True
     assert len(calls) == 2
-    # Neither old prefix_key nor poisoned next turn digest may remain in _CHAT_CACHE
-    assert ("main", MODEL, PREFIX_KEY) not in generation._CHAT_CACHE
-    poisoned_key = _turn_digest([*messages, {"role": "assistant", "content": FALSE_QUOTA_EN}])
-    assert ("main", MODEL, poisoned_key) not in generation._CHAT_CACHE
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_quota_retry_shares_single_extra_budget_with_stale_chat_fallback(stream: bool):
-    cached = FakeChat("cached-stale")
-    generation._CHAT_CACHE[("main", MODEL, PREFIX_KEY)] = cached
-    service, calls = _service([RuntimeError("stale chat"), [FALSE_QUOTA_ZH], ["never"]])
-    messages = [{"role": "user", "content": "Please read notes.md"}]
-    diag: dict = {"tool_quota_retried": False}
-
-    if not stream:
-        res = await run_generation(service, MODEL, _bundle(), _active_tools(), messages=messages, diag=diag)
-    else:
-        res = None
-        async for item, is_final in stream_generation(
-            service, MODEL, _bundle(), _active_tools(), [False], messages=messages, diag=diag
-        ):
-            if is_final:
-                res = item
-        assert res is not None
-
-    # Stale-chat fallback consumed the 1x extra budget; no 3rd upstream call allowed.
-    assert len(calls) == 2
-    assert diag["tool_quota_retried"] is False
-    assert res.text == FALSE_QUOTA_ZH
-    # Still must refuse to cache the poisoned refusal
-    poisoned_key = _turn_digest([*messages, {"role": "assistant", "content": FALSE_QUOTA_ZH}])
-    assert ("main", MODEL, poisoned_key) not in generation._CHAT_CACHE
 
 
 async def test_stream_short_normal_reply_and_early_tool_fence_have_zero_loss():

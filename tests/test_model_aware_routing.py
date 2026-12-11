@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app import generation
 from app.errors import UpstreamError
 from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, run_generation, stream_generation
@@ -54,17 +53,14 @@ class RegistryClient:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        return SimpleNamespace(cid="", metadata=[])
-
     async def close(self) -> None:
         return None
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking):
         self.calls.append(self.alias)
         return SimpleNamespace(text=f"from {self.alias}", thoughts="", images=[], videos=[], media=[])
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking):
         self.calls.append(self.alias)
         yield SimpleNamespace(text=f"from {self.alias}", thoughts="", images=[], videos=[], media=[])
 
@@ -77,10 +73,21 @@ def _activate(service: GeminiService, client: RegistryClient, last_used: float) 
     service._detect_tier()
 
 
-def _pool(plans: dict[str, str], *, load_balance: bool = True, idle: tuple[str, ...] = ()) -> tuple[AccountPool, list]:
+def _pool(
+    plans: dict[str, str],
+    *,
+    load_balance: bool = True,
+    idle: tuple[str, ...] = (),
+    reserved_accounts: tuple[str, ...] = (),
+) -> tuple[AccountPool, list]:
     """Accounts in order; the last one is least recently used, so plain LRU routing would pick it first."""
     calls: list = []
-    pool = AccountPool(fixture_port=None, auto_failover=True, load_balance=load_balance)
+    pool = AccountPool(
+        fixture_port=None,
+        auto_failover=True,
+        load_balance=load_balance,
+        reserved_accounts=reserved_accounts,
+    )
     now = time.monotonic()
     for offset, (alias, plan) in enumerate(plans.items()):
         slot = pool.add_slot(alias, f"psid-{alias}", f"ts-{alias}", {})
@@ -93,42 +100,46 @@ def _pool(plans: dict[str, str], *, load_balance: bool = True, idle: tuple[str, 
 
 
 def _bundle() -> PromptBundle:
-    return PromptBundle(prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT")
+    return PromptBundle(prompt="FULL PROMPT")
 
 
 def _tools() -> ToolContext:
-    return ToolContext(specs=[], choice=ToolChoice(), read_target=None)
+    return ToolContext(specs=[], choice=ToolChoice())
 
 
-@pytest.fixture(autouse=True)
-def _clean_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
+async def _pick_via_acquire(pool: AccountPool, **kwargs) -> str:
+    lease = await pool.acquire_slot(**kwargs)
+    try:
+        return lease.alias
+    finally:
+        pool.release_slot(lease)
 
 
-# ---- routing ----
+# ---- routing (via acquire_slot / release_slot) ----
 
 async def test_load_balance_skips_an_account_without_the_model():
     pool, _ = _pool({"main": "PRO", "alt1": "PRO", "alt2": "PLUS"})
 
-    assert await pool.select_account_for_request(model="gemini-neon") == "alt1"
+    assert await _pick_via_acquire(pool, model="gemini-neon") == "alt1"
     # A model the PLUS account has still goes to it as the least recently used one.
-    assert await pool.select_account_for_request(model="gemini-4-hydrogen") == "alt2"
+    assert await _pick_via_acquire(pool, model="gemini-4-hydrogen") == "alt2"
+    assert all(s.reserved_generations == 0 for s in pool.slots)
 
 
 async def test_sticky_owner_without_the_model_is_skipped():
     pool, _ = _pool({"main": "PRO", "alt2": "PLUS"})
 
-    assert await pool.select_account_for_request(sticky_alias="alt2", model="gemini-neon") == "main"
+    assert await _pick_via_acquire(pool, sticky_alias="alt2", model="gemini-neon") == "main"
+    assert all(s.reserved_generations == 0 for s in pool.slots)
 
 
 async def test_fixed_mode_moves_off_an_active_account_without_the_model():
     pool, _ = _pool({"main": "PRO", "alt2": "PLUS"}, load_balance=False)
     pool.active_alias = "alt2"
 
-    assert await pool.select_account_for_request(model="gemini-neon") == "main"
-    assert await pool.select_account_for_request(model="gemini-4-hydrogen") == "alt2"
+    assert await _pick_via_acquire(pool, model="gemini-neon") == "main"
+    assert await _pick_via_acquire(pool, model="gemini-4-hydrogen") == "alt2"
+    assert all(s.reserved_generations == 0 for s in pool.slots)
 
 
 async def test_idle_standby_is_woken_when_no_active_account_has_the_model(monkeypatch):
@@ -141,7 +152,38 @@ async def test_idle_standby_is_woken_when_no_active_account_has_the_model(monkey
 
     monkeypatch.setattr(pool, "ensure_active", fake_ensure_active)
 
-    assert await pool.select_account_for_request(model="gemini-neon") == "main"
+    assert await _pick_via_acquire(pool, model="gemini-neon") == "main"
+    assert all(s.reserved_generations == 0 for s in pool.slots)
+
+
+async def test_acquire_slot_respects_reserved_accounts_scope_and_stagger_wake(monkeypatch):
+    pool, _ = _pool(
+        {"main": "PRO", "alt1": "PRO", "alt2": "PRO"},
+        idle=("alt1",),
+        reserved_accounts=("alt2",),
+    )
+    # Mark main as used within the 10s anti-burst stagger window so acquire_slot wakes idle alt1.
+    pool.get_slot("main").service.last_used_at = time.monotonic() - 1.0
+    pool.get_slot("alt2").service.last_used_at = 0.0
+    woken: list[str] = []
+
+    async def fake_ensure_active(alias: str) -> str:
+        woken.append(alias)
+        slot = pool.get_slot(alias)
+        _activate(slot.service, slot.client_for_wake, 0.0)
+        return "active"
+
+    monkeypatch.setattr(pool, "ensure_active", fake_ensure_active)
+
+    # Unscoped acquire skips reserved alt2, wakes idle alt1 for stagger, and picks alt1.
+    assert await _pick_via_acquire(pool, model="gemini-neon") == "alt1"
+    assert woken == ["alt1"]
+    assert pool.active_alias == "alt1"
+
+    # Explicit scope reaches reserved alt2 without mutating global active_alias.
+    assert await _pick_via_acquire(pool, model="gemini-neon", allowed_aliases=("alt2",)) == "alt2"
+    assert pool.active_alias == "alt1"
+    assert all(s.reserved_generations == 0 for s in pool.slots)
 
 
 async def test_failover_skips_a_candidate_without_the_model():
@@ -268,7 +310,7 @@ async def test_listed_but_locked_model_is_never_sent_to_that_account(stream):
 
     assert calls == ["main"]
     assert diag["model_skipped"] == ["alt2"]
-    assert await pool.select_account_for_request(model="gemini-4-hydrogen") == "alt2"
+    assert await _pick_via_acquire(pool, model="gemini-4-hydrogen") == "alt2"
 
 
 def test_snapshot_lists_only_selectable_models_and_shows_locked_ones():

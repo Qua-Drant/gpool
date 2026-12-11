@@ -13,11 +13,6 @@ from urllib.parse import urlsplit
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import COOKIE_1PSID, COOKIE_1PSIDTS
 from gemini_webapi.utils import extract_cookie_value
-from gemini_webapi.utils.local_transport import (
-    get_extra_cookies,
-    get_extra_cookies_version,
-    set_extra_cookies,
-)
 
 from .errors import BLOCKED, FAILED, MISSING, UpstreamError, circuit_open, classify_upstream, detached
 from .model_selection import supports_model
@@ -359,11 +354,13 @@ class GeminiService:
                 self._extra_cookies = {
                     k: v for k, v in extra_cookies.items() if k and v and k not in (COOKIE_1PSID, COOKIE_1PSIDTS)
                 }
+            else:
+                self._extra_cookies = {}
             candidate = GeminiClient(
                 psid,
                 psidts,
                 fixture_port=self.fixture_port,
-                extra_cookies=self._extra_cookies if extra_cookies is not None else None,
+                extra_cookies=self._extra_cookies or None,
             )
             try:
                 await candidate.init(timeout=60.0, watchdog_timeout=300.0, auto_refresh=False, verbose=False)
@@ -503,8 +500,6 @@ class GeminiService:
         self.closed_to_reconnects = published
         self.state = SessionState.TRIPPED
         await self._close()
-        if not self._extra_cookies:
-            set_extra_cookies(None)
 
     def _is_transient_fault(self, exc: Exception, error: UpstreamError) -> bool:
         is_cred_leak = isinstance(exc, ValueError) and "Credential-shaped" in str(exc)
@@ -586,7 +581,6 @@ class GeminiService:
             self.error = BLOCKED
             await self._close()
             self._extra_cookies.clear()
-            set_extra_cookies(None)
 
     async def verify_rotation(self) -> str:
         if self.fixture_port is None:
@@ -601,27 +595,29 @@ class GeminiService:
         except UpstreamError as exc:
             return exc.code
 
+    def _extra_guard_values(self) -> tuple[str | None, str | None]:
+        extra = self._extra_cookies
+        return (extra.get("OSID"), extra.get("__Secure-OSID")) if extra else (None, None)
+
     def refresh_secret_cache(self) -> tuple[str, ...]:
         """Atomically rebuild cached non-empty credentials tuple for O(1)-setup output guarding."""
         client = self.client
-        extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
+        extra_vals = self._extra_guard_values()
         if client is None:
             self._secret_cache = ()
-            self._secret_cache_key = (None, None, (), extra_ver)
+            self._secret_cache_key = (None, None, (), extra_vals)
             self._secret_cache_version += 1
             return ()
         token = getattr(client, "access_token", None)
         auth_cookies = _read_auth_cookies(client.cookies)
-        extra = self._extra_cookies or get_extra_cookies()
         raw_values = (
             token,
             *auth_cookies,
-            extra.get("OSID"),
-            extra.get("__Secure-OSID"),
+            *extra_vals,
         )
         secrets = tuple(dict.fromkeys(v for v in raw_values if isinstance(v, str) and v))
         self._secret_cache = secrets
-        self._secret_cache_key = (client, token, auth_cookies, extra_ver)
+        self._secret_cache_key = (client, token, auth_cookies, extra_vals)
         self._secret_cache_version += 1
         return secrets
 
@@ -631,8 +627,8 @@ class GeminiService:
             return ()
         token = getattr(client, "access_token", None)
         auth_cookies = _read_auth_cookies(client.cookies)
-        extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
-        key = (client, token, auth_cookies, extra_ver)
+        extra_vals = self._extra_guard_values()
+        key = (client, token, auth_cookies, extra_vals)
         if key != self._secret_cache_key:
             return self.refresh_secret_cache()
         return self._secret_cache

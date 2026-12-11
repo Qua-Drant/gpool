@@ -42,9 +42,6 @@ class _FakeClient:
     def list_models(self):
         return [SimpleNamespace(model_name=MODEL, is_available=True)]
 
-    def start_chat(self, *, model):
-        return SimpleNamespace(cid="fake-cid", metadata=[], context_received=False, stream_exit="eof")
-
     async def close(self) -> None:
         return None
 
@@ -52,14 +49,14 @@ class _FakeClient:
         self.calls.append(prompt)
         return self.script.pop(0)
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking, **kwargs):
         step = self._next(prompt)
         last = step[-1]
         if isinstance(last, tuple):
             return _output(last[0], last[1])
         return _output(last)
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, **kwargs):
         step = self._next(prompt)
         for item in step:
             if isinstance(item, tuple):
@@ -136,10 +133,8 @@ def _parse_sse(body_text: str) -> tuple[list[dict], bool]:
 
 @pytest.fixture(autouse=True)
 def _reset_caches():
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
     yield
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
 
 
@@ -163,14 +158,11 @@ def test_older_tool_outputs_truncated_head_tail_while_last_3_kept_intact(monkeyp
         assert marker in bundle.prompt
         assert blobs[idx][-1500:] in bundle.prompt
         assert f":MID<T{idx}>:" not in bundle.prompt
-        assert marker in bundle.minimal_prompt
-        assert f":MID<T{idx}>:" not in bundle.minimal_prompt
 
     # Most recent 3 tool outputs remain completely intact
     for idx in (2, 3, 4):
         assert blobs[idx] in bundle.prompt
         assert f":MID<T{idx}>:" in bundle.prompt
-        assert blobs[idx] in bundle.minimal_prompt
 
 
 def test_tool_output_threshold_boundary_3600_vs_3601(monkeypatch):
@@ -300,7 +292,7 @@ def test_truncate_earlier_tool_output_never_expands_or_exceeds_max_chars():
     assert translation._truncate_earlier_tool_output(t53, 52) == t53
 
 
-def test_turn_digest_and_prefix_key_invariant_under_tool_truncation(monkeypatch):
+def test_tool_truncation_never_mutates_input_messages_in_place(monkeypatch):
     msgs = _build_multi_tool_messages([4600, 4800, 4000, 4000, 4000])
     snapshot_before = copy.deepcopy(msgs)
 
@@ -310,23 +302,8 @@ def test_turn_digest_and_prefix_key_invariant_under_tool_truncation(monkeypatch)
     monkeypatch.setenv("GPOOL_TOOL_OUTPUT_KEEP_RECENT", "0")
     b_off = translation.messages_to_prompt(msgs)
 
-    raw_digest = translation._turn_digest(msgs)
-
     assert len(b_on.prompt) < len(b_off.prompt)
-    assert b_on.full_key == b_off.full_key == raw_digest
-    assert b_on.prefix_key == b_off.prefix_key
     assert msgs == snapshot_before  # never mutated in place
-
-    # Mutating only the omitted middle of an earlier tool output must change _turn_digest / full_key
-    msgs_changed = copy.deepcopy(msgs)
-    for m in msgs_changed:
-        if m.get("role") == "tool" and ":MID<T0>:" in m["content"]:
-            m["content"] = m["content"].replace(":MID<T0>:", ":MID<X0>:")
-            break
-    monkeypatch.delenv("GPOOL_TOOL_OUTPUT_KEEP_RECENT", raising=False)
-    b_changed = translation.messages_to_prompt(msgs_changed)
-    assert b_changed.prompt == b_on.prompt  # omitted middle produces identical truncated prompt
-    assert b_changed.full_key != b_on.full_key  # digest still reflects full original text
 
 
 def test_tool_output_truncation_handles_list_content_blocks(monkeypatch):
@@ -353,7 +330,6 @@ def test_tool_output_truncation_handles_list_content_blocks(monkeypatch):
     assert f"[earlier tool output truncated: {expected_omitted} chars omitted]" in bundle.prompt
     assert joined[:1500] in bundle.prompt
     assert joined[-1500:] in bundle.prompt
-    assert bundle.full_key == translation._turn_digest(msgs)
 
 
 # ---- #7: Conservative mixed-language token estimation & usage ----
@@ -740,12 +716,11 @@ def test_neutral_tool_catalog_snapshot_includes_readonly_batching_and_sequential
     assert "depend" in note_low
     assert ("write" in note_low or "side effect" in note_low) and "sequential" in note_low
 
-    # Scoped single-file read_target mode keeps single-call instructions and does not add batching hint
-    scoped_wire = prompt_with_tools(
+    wire = prompt_with_tools(
         translation.PromptBundle(prompt="[User]\nRead target"),
-        ToolContext(specs=[specs[0]], choice=ToolChoice("auto"), read_target="notes.md"),
+        ToolContext(specs=[specs[0]], choice=ToolChoice("auto")),
     )
-    assert generation._TOOL_PARALLEL_READONLY_NOTE not in scoped_wire
+    assert generation._TOOL_PARALLEL_READONLY_NOTE in wire
 
 
 async def test_multi_tool_call_parsing_and_end_to_end_delivery_stream_and_nonstream():

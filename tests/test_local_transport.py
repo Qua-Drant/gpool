@@ -70,3 +70,31 @@ def test_disk_cookie_cache_and_browser_cookie_loading_disabled():
         save_cookies({})
     with pytest.raises(PermissionError):
         get_cookies_cache_path()
+
+
+def test_per_instance_extra_cookies_isolation_and_global_helpers_retired():
+    from pathlib import Path
+    from gemini_webapi.constants import COOKIE_1PSID, COOKIE_1PSIDTS
+
+    for retired in (
+        "_EXTRA_COOKIES",
+        "_EXTRA_COOKIES_VERSION",
+        "set_extra_cookies",
+        "get_extra_cookies",
+        "get_extra_cookies_version",
+    ):
+        assert not hasattr(local_transport, retired)
+
+    t1 = local_transport.SessionTransport(
+        extra_cookies={"OSID": "osid-a", COOKIE_1PSID: "ignored", COOKIE_1PSIDTS: "ignored"}
+    )
+    t2 = local_transport.SessionTransport(extra_cookies={"__Secure-OSID": "osid-b"})
+    t3 = local_transport.SessionTransport()
+
+    assert t1._extra_cookies == {"OSID": "osid-a"}
+    assert t2._extra_cookies == {"__Secure-OSID": "osid-b"}
+    assert t3._extra_cookies == {}
+
+    head = "\n".join(Path(local_transport.__file__).read_text(encoding="utf-8").splitlines()[:8])
+    assert "AGPL-3.0 §5(a)" in head
+    assert "2026-12-11" in head

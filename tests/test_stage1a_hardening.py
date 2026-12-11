@@ -305,18 +305,18 @@ def test_prompt_filter_enables_lru_caching_and_invalidates_on_change(
     # Byte-identical to uncached implementation
     assert b1.prompt == (
         "[Workspace Context]\n"
-        + translation._clean_system_chunk_impl(msgs[0]["content"])[0]
+        + translation._clean_system_chunk_impl(msgs[0]["content"])
         + "\n\n[User]\n"
         + translation._clean_user_text_no_plugin(
-            prompt_filter.filter_message(msgs[1]["content"], role="user", view="full"), False
+            prompt_filter.filter_message(msgs[1]["content"], role="user", view="full")
         )
         + "\n\n[Tool Output]\n(c1)\n"
         + translation._clean_user_text_no_plugin(
-            prompt_filter.filter_message(msgs[2]["content"], role="tool", view="full"), False
+            prompt_filter.filter_message(msgs[2]["content"], role="tool", view="full")
         )
         + "\n\n[User]\n"
         + translation._clean_user_text_no_plugin(
-            prompt_filter.filter_message(msgs[3]["content"], role="user", view="latest"), False
+            prompt_filter.filter_message(msgs[3]["content"], role="user", view="latest")
         )
     )
     assert cat1 == generation._build_neutral_tool_catalog_impl(specs, choice)
@@ -366,7 +366,7 @@ def test_prompt_filter_lru_respects_64kb_and_64_entry_caps_and_fail_open(
     # 64KB cap enforced when plugin is enabled
     big_text = "x" * (translation._MAX_CACHE_TEXT_LEN + 100)
     translation._clean_system_chunk(big_text)
-    translation._clean_user_text(big_text, strip_reminders=False, is_latest=True, role="user")
+    translation._clean_user_text(big_text, is_latest=True, role="user")
     assert translation._clean_system_chunk_cached.cache_info().currsize == 0
     assert translation._clean_user_text_cached.cache_info().currsize == 0
 
@@ -376,7 +376,7 @@ def test_prompt_filter_lru_respects_64kb_and_64_entry_caps_and_fail_open(
     assert generation._TOOL_CATALOG_CACHE_MAX == 64
     for i in range(70):
         translation._clean_system_chunk(f"Instructions from: f{i}.md\nRule {i}")
-        translation._clean_user_text(f"msg {i}", strip_reminders=False, is_latest=False, role="user")
+        translation._clean_user_text(f"msg {i}", is_latest=False, role="user")
         generation._build_neutral_tool_catalog(
             [ToolSpec(name=f"custom_{i}", description=f"desc {i}")],
             ToolChoice("auto"),
@@ -497,7 +497,6 @@ async def test_streaming_chat_frames_holds_backticks_immediately_after_closed_co
     tools = generation.ToolContext(
         specs=[ToolSpec(name="read", description="read file")],
         choice=ToolChoice("auto"),
-        read_target=None,
     )
 
     async def _upstream():
@@ -556,7 +555,6 @@ async def test_streaming_chat_frames_holds_split_tool_and_function_json_fences(k
     tools = generation.ToolContext(
         specs=[ToolSpec(name="read", description="read file")],
         choice=ToolChoice("auto"),
-        read_target=None,
     )
 
     async def _upstream():

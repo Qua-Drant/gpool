@@ -273,7 +273,6 @@ class _StreamClient:
 async def test_streaming_request_records_slot_then_first_token_in_order(monkeypatch):
     import httpx
 
-    generation._CHAT_CACHE.clear()
     pool = AccountPool(fixture_port=None, port=48963)
     slot = pool.add_slot("main", "psid-main", "ts-main", {})
     client = _StreamClient()
@@ -291,11 +290,10 @@ async def test_streaming_request_records_slot_then_first_token_in_order(monkeypa
     pool.begin_request(req_id, MODEL, "main")
     diag = {"ttft_s": None, "wire_chars": 11, "queue_wait_ms": 0.0, "paced_ms": 0.0}
     published = [False]
-    tools = ToolContext(specs=[], choice=ToolChoice(), read_target=None)
+    tools = ToolContext(specs=[], choice=ToolChoice())
     upstream = stream_generation(pool, MODEL, PromptBundle(prompt="FULL PROMPT"), tools, published, diag=diag, req_id=req_id)
     async for _ in chat_frames(upstream, MODEL, published, tools, diag, service=pool, req_id=req_id):
         pass
-    generation._CHAT_CACHE.clear()
 
     assert calls[:2] == ["slot", "first"]
     assert calls.count("first") == 1
@@ -327,7 +325,7 @@ async def test_chat_frames_reports_retry_flags_and_wire_chars_to_history():
 
     svc = _RecordingService()
     diag = {"ttft_s": None, "wire_chars": 777, "refusal_retried": True, "tool_quota_retried": True, "failover_from": "alt1"}
-    tools = ToolContext(specs=[], choice=ToolChoice("none"), read_target=None)
+    tools = ToolContext(specs=[], choice=ToolChoice("none"))
     async for _ in openai_api.chat_frames(_upstream(), MODEL, [False], tools, diag, service=svc, req_id="r9"):
         pass
     assert svc.firsts == ["r9"]
