@@ -506,12 +506,6 @@ class AccountPool:
             self.last_notice = f"账号 {target.alias} 激活失败({status})，已保留 {self.active_alias}"
             return False, status
 
-    async def switch_by_index(self, one_based_index: int) -> tuple[bool, str]:
-        if 1 <= one_based_index <= len(self.slots):
-            return await self.switch_to(self.slots[one_based_index - 1].alias)
-        self.last_notice = f"槽位 {one_based_index} 不存在（当前共 {len(self.slots)} 个账号）"
-        return False, "out_of_range"
-
     def toggle_auto_failover(self) -> bool:
         self.auto_failover = not self.auto_failover
         state_str = "已开启" if self.auto_failover else "已关闭"
