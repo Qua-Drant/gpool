@@ -232,15 +232,23 @@ def _clean_system_chunk_impl(raw: str) -> tuple[str, str]:
 
 
 @lru_cache(maxsize=64)
-def _clean_system_chunk_cached(raw: str) -> tuple[str, str]:
+def _clean_system_chunk_cached(raw: str, filter_key: tuple[str, int, int] | None) -> tuple[str, str]:
     return _clean_system_chunk_impl(raw)
 
 
-def _clean_system_chunk(raw: str) -> tuple[str, str]:
+def _clean_system_chunk(
+    raw: str,
+    *,
+    _filter_enabled: bool | None = None,
+    _filter_key: tuple[str, int, int] | None = None,
+) -> tuple[str, str]:
     if not raw:
         return "", ""
-    if not prompt_filter.is_enabled() and len(raw) <= _MAX_CACHE_TEXT_LEN:
-        return _clean_system_chunk_cached(raw)
+    if _filter_enabled is None:
+        _filter_enabled = prompt_filter.is_enabled()
+        _filter_key = prompt_filter.cache_key() if _filter_enabled else None
+    if len(raw) <= _MAX_CACHE_TEXT_LEN and (not _filter_enabled or _filter_key is not None):
+        return _clean_system_chunk_cached(raw, _filter_key)
     return _clean_system_chunk_impl(raw)
 
 
@@ -261,35 +269,53 @@ def _clean_user_text_no_plugin(text: str, strip_reminders: bool) -> str:
     return _REMINDER_BLOCK_RE.sub(_repl, text).strip()
 
 
+def _clean_user_text_impl(
+    text: str,
+    strip_reminders: bool,
+    role: str,
+    view: str,
+    use_plugin: bool,
+) -> str:
+    cleaned = prompt_filter.filter_message(text, role=role, view=view) if use_plugin else text
+    return _clean_user_text_no_plugin(cleaned, strip_reminders)
+
+
 @lru_cache(maxsize=64)
-def _clean_user_text_cached(text: str, strip_reminders: bool) -> str:
-    return _clean_user_text_no_plugin(text, strip_reminders)
+def _clean_user_text_cached(
+    text: str,
+    strip_reminders: bool,
+    role: str,
+    view: str,
+    filter_key: tuple[str, int, int] | None,
+) -> str:
+    return _clean_user_text_impl(text, strip_reminders, role, view, filter_key is not None)
 
 
-def _clean_user_text(text: str, *, strip_reminders: bool, is_latest: bool, role: str = "user") -> str:
+def _clean_user_text(
+    text: str,
+    *,
+    strip_reminders: bool,
+    is_latest: bool,
+    role: str = "user",
+    _filter_enabled: bool | None = None,
+    _filter_key: tuple[str, int, int] | None = None,
+) -> str:
     if not text:
         return ""
-    if not prompt_filter.is_enabled():
+    if _filter_enabled is None:
+        _filter_enabled = prompt_filter.is_enabled()
+        _filter_key = prompt_filter.cache_key() if _filter_enabled else None
+    if not _filter_enabled:
         if "<" not in text:
             return text.strip()
         if len(text) <= _MAX_CACHE_TEXT_LEN:
-            return _clean_user_text_cached(text, strip_reminders)
+            return _clean_user_text_cached(text, strip_reminders, "", "", None)
         return _clean_user_text_no_plugin(text, strip_reminders)
 
     view = "compact" if strip_reminders else ("latest" if is_latest else "full")
-    cleaned = prompt_filter.filter_message(text, role=role, view=view)
-    if strip_reminders:
-        stripped = _REMINDER_BLOCK_RE.sub("", cleaned).strip()
-        if stripped:
-            return stripped
-        inner = [_mask_sys_paths(_DISCLAIMER_LINE_RE.sub("", m.group(1)).strip()) for m in _REMINDER_BLOCK_RE.finditer(cleaned)]
-        return "\n".join(p for p in inner if p)[:1200].strip()
-
-    def _repl(match: re.Match) -> str:
-        inner = _mask_sys_paths(_DISCLAIMER_LINE_RE.sub("", match.group(1)).strip())
-        return f"[Context Note]\n{inner[:1800]}\n[/Context Note]" if inner else ""
-
-    return _REMINDER_BLOCK_RE.sub(_repl, cleaned).strip()
+    if _filter_key is not None and len(text) <= _MAX_CACHE_TEXT_LEN:
+        return _clean_user_text_cached(text, strip_reminders, role, view, _filter_key)
+    return _clean_user_text_impl(text, strip_reminders, role, view, True)
 
 
 def _canon_text(text: str) -> str:
@@ -338,6 +364,8 @@ def _extract_trailing_delta(messages: list[dict[str, Any]]) -> tuple[str, str]:
     if last_asst < 0 or last_asst >= len(messages) - 1:
         return "", ""
     prefix_key = _turn_digest(messages[: last_asst + 1])
+    filter_enabled = prompt_filter.is_enabled()
+    filter_key = prompt_filter.cache_key() if filter_enabled else None
     delta_parts: list[str] = []
     for idx in range(last_asst + 1, len(messages)):
         msg = messages[idx]
@@ -345,7 +373,14 @@ def _extract_trailing_delta(messages: list[dict[str, Any]]) -> tuple[str, str]:
         if role in ("system", "developer"):
             continue
         raw = _text_from_content(msg.get("content"))
-        cleaned = _clean_user_text(raw, strip_reminders=False, is_latest=(idx == len(messages) - 1), role=role)
+        cleaned = _clean_user_text(
+            raw,
+            strip_reminders=False,
+            is_latest=(idx == len(messages) - 1),
+            role=role,
+            _filter_enabled=filter_enabled,
+            _filter_key=filter_key,
+        )
         if role in ("tool", "function"):
             name = msg.get("name") or msg.get("tool_call_id") or "tool"
             delta_parts.append(f"[Tool Output] ({name})\n{cleaned}".strip())
@@ -409,6 +444,8 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
     keep_recent = _env_nonneg_int(TOOL_OUTPUT_KEEP_RECENT_ENV, _DEFAULT_TOOL_OUTPUT_KEEP_RECENT)
     max_tool_chars = _env_nonneg_int(TOOL_OUTPUT_MAX_CHARS_ENV, _DEFAULT_TOOL_OUTPUT_MAX_CHARS)
+    filter_enabled = prompt_filter.is_enabled()
+    filter_key = prompt_filter.cache_key() if filter_enabled else None
 
     last_user_idx = -1
     tool_indices: list[int] = []
@@ -429,7 +466,11 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
         role = (msg.get("role") or "user").lower()
         raw_text = _text_from_content(msg.get("content"))
         if role in ("system", "developer"):
-            cleaned_sys, env_info = _clean_system_chunk(raw_text)
+            cleaned_sys, env_info = _clean_system_chunk(
+                raw_text,
+                _filter_enabled=filter_enabled,
+                _filter_key=filter_key,
+            )
             if cleaned_sys:
                 sys_chunks.append(cleaned_sys)
             if env_info:
@@ -438,7 +479,14 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
         label = _ROLE_LABELS.get(role, f"[{role.capitalize()}]")
         is_latest = idx == last_user_idx
-        text_full = _clean_user_text(raw_text, strip_reminders=False, is_latest=is_latest, role=role)
+        text_full = _clean_user_text(
+            raw_text,
+            strip_reminders=False,
+            is_latest=is_latest,
+            role=role,
+            _filter_enabled=filter_enabled,
+            _filter_key=filter_key,
+        )
 
         tool_calls = msg.get("tool_calls")
         call_text = ""
@@ -472,8 +520,17 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
     def _build_minimal() -> str:
         mini_turns: list[str] = []
+        mini_filter_enabled = prompt_filter.is_enabled()
+        mini_filter_key = prompt_filter.cache_key() if mini_filter_enabled else None
         for role, label, raw_text, call_text, tool_name, truncate_tool in raw_turns:
-            text_mini = _clean_user_text(raw_text, strip_reminders=True, is_latest=False, role=role)
+            text_mini = _clean_user_text(
+                raw_text,
+                strip_reminders=True,
+                is_latest=False,
+                role=role,
+                _filter_enabled=mini_filter_enabled,
+                _filter_key=mini_filter_key,
+            )
             if call_text:
                 text_mini = f"{text_mini}\n{call_text}".strip() if text_mini else call_text
             if tool_name:

@@ -68,7 +68,6 @@ class _Win32ConsoleReader:
         self._orig_mode = None
         self._InputRecord = None
         self._c_uint32 = None
-        self._vt_buf = ""
 
     def open(self) -> bool:
         if os.name != "nt" and self._k32_override is None:

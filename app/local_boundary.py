@@ -9,7 +9,6 @@ import orjson
 MAX_BODY = 16 * 1024 * 1024
 MAX_TOOLS = 128
 NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-CALL_ID = re.compile(r"^[\x21-\x7E]{1,128}$")
 CONTENT_TYPE = re.compile(r"^application/json(?:\s*;.*)?$", re.I)
 READ_FIELDS = {"path", "filePath", "offset", "limit"}
 _BAD_TEXT_CHARS_RE = re.compile(r"[\x00\ud800-\udfff]")

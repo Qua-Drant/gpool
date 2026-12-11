@@ -22,13 +22,15 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import stat
 from typing import Any, Callable
 
 ENV_VAR = "GPOOL_PROMPT_FILTER"
 HOOK_NAMES = ("mask_text", "filter_section", "filter_message")
 
 _logger = logging.getLogger("gpool.prompt_filter")
-_loaded: tuple[str, dict[str, Callable[..., Any]]] | None = None
+_loaded: tuple[str | tuple[str, int, int], dict[str, Callable[..., Any]]] | None = None
+_resolved_cache: tuple[str, int, int, str] | None = None
 _warned: set[str] = set()
 _pending: list[str] = []
 
@@ -58,9 +60,37 @@ def _load(path: str) -> dict[str, Callable[..., Any]]:
     return {name: fn for name in HOOK_NAMES if callable(fn := getattr(module, name, None))}
 
 
+def _stat_key(path: str) -> tuple[str, int, int] | None:
+    global _resolved_cache
+    if not path.lower().endswith(".py"):
+        return None
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        cached = _resolved_cache
+        if cached is not None and st.st_ino and cached[0] == path and cached[1] == st.st_dev and cached[2] == st.st_ino:
+            resolved = cached[3]
+        else:
+            resolved = os.path.normcase(os.path.realpath(path))
+            if st.st_ino:
+                _resolved_cache = (path, st.st_dev, st.st_ino, resolved)
+    except (OSError, ValueError):
+        return None
+    return (resolved, st.st_mtime_ns, st.st_size)
+
+
 def is_enabled() -> bool:
     """True when an external local prompt filter plugin path is configured."""
     return bool(os.environ.get(ENV_VAR, "").strip())
+
+
+def cache_key() -> tuple[str, int, int] | None:
+    """Return ``(resolved_path, mtime_ns, size)`` for the active plugin, or ``None`` if disabled or unavailable."""
+    path = os.environ.get(ENV_VAR, "").strip()
+    if not path:
+        return None
+    return _stat_key(path)
 
 
 def _hooks() -> dict[str, Callable[..., Any]]:
@@ -68,7 +98,8 @@ def _hooks() -> dict[str, Callable[..., Any]]:
     path = os.environ.get(ENV_VAR, "").strip()
     if not path:
         return {}
-    if _loaded is not None and _loaded[0] == path:
+    sig: str | tuple[str, int, int] = _stat_key(path) or path
+    if _loaded is not None and _loaded[0] == sig:
         return _loaded[1]
     try:
         hooks = _load(path)
@@ -78,7 +109,7 @@ def _hooks() -> dict[str, Callable[..., Any]]:
             f"load:{path}",
             f"Prompt filter plugin failed to load ({type(exc).__name__}: {exc}); prompts pass through unchanged.",
         )
-    _loaded = (path, hooks)
+    _loaded = (sig, hooks)
     return hooks
 
 

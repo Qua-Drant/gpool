@@ -537,7 +537,7 @@ def test_validate_call_item_skips_decode_when_read_target_none(monkeypatch):
     assert local_boundary.validate_call_item(call, read_target=None) == "c1"
 
 
-# ---- 8. PromptBundle lazy evaluation & GPOOL_PROMPT_FILTER cache bypass ----
+# ---- 8. PromptBundle lazy evaluation & GPOOL_PROMPT_FILTER keyed LRU caching ----
 
 def test_prompt_bundle_lazy_properties_not_evaluated_eagerly(monkeypatch):
     called = {"digest": 0, "delta": 0}
@@ -581,7 +581,9 @@ def test_prompt_bundle_lazy_properties_not_evaluated_eagerly(monkeypatch):
     assert called["digest"] == 2  # cached!
 
 
-def test_prompt_filter_bypasses_lru_caches_every_call(monkeypatch, tmp_path):
+def test_prompt_filter_uses_keyed_lru_caches_and_invalidates_on_edit(monkeypatch, tmp_path):
+    import os
+
     plugin = tmp_path / "counter_filter.py"
     plugin.write_text(
         "COUNT = {'mask': 0, 'section': 0, 'message': 0}\n"
@@ -600,20 +602,38 @@ def test_prompt_filter_bypasses_lru_caches_every_call(monkeypatch, tmp_path):
     monkeypatch.setattr(prompt_filter, "_loaded", None)
     monkeypatch.setattr(prompt_filter, "_warned", set())
     monkeypatch.setattr(prompt_filter, "_pending", [])
+    translation._clean_system_chunk_cached.cache_clear()
+    translation._clean_user_text_cached.cache_clear()
 
     msgs = [
         {"role": "system", "content": "Instructions from: demo.md\nBe accurate."},
         {"role": "user", "content": "Repeated message <system-reminder>hi</system-reminder>"},
     ]
     b1 = translation.messages_to_prompt(msgs)
+    counts_after_first = dict(prompt_filter._loaded[1]["filter_message"].__globals__["COUNT"])
     b2 = translation.messages_to_prompt(msgs)
+    counts_after_second = dict(prompt_filter._loaded[1]["filter_message"].__globals__["COUNT"])
     assert b1.prompt == b2.prompt
+    # Identical call with unchanged plugin hits LRU caches (zero additional hook calls).
+    assert counts_after_first["section"] >= 1
+    assert counts_after_first["mask"] >= 1
+    assert counts_after_first["message"] >= 1
+    assert counts_after_second == counts_after_first
 
-    counts = prompt_filter._loaded[1]["filter_message"].__globals__["COUNT"]
-    # Both calls must have invoked section, mask, and message hooks (cache bypassed when plugin enabled)
-    assert counts["section"] >= 2
-    assert counts["mask"] >= 2
-    assert counts["message"] >= 2
+    # Editing the plugin changes (mtime_ns, size), invalidates caches, and runs updated hooks.
+    st_before = os.stat(plugin)
+    plugin.write_text(
+        "def mask_text(t): return t\n"
+        "def filter_section(s): return '[Updated Section]'\n"
+        "def filter_message(t, *, role, view): return '[updated] ' + t\n",
+        encoding="utf-8",
+    )
+    st_after = os.stat(plugin)
+    if st_after.st_mtime_ns == st_before.st_mtime_ns:
+        os.utime(plugin, ns=(st_after.st_atime_ns, st_before.st_mtime_ns + 2_000_000_000))
+    b3 = translation.messages_to_prompt(msgs)
+    assert "[Updated Section]" in b3.prompt
+    assert "[updated] Repeated message" in b3.prompt
 
 
 # ---- 9. Batch C: expect_context_token=False, lock-free keepalive, _rotate_lock, conservative prewarm ----

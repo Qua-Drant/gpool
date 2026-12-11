@@ -394,7 +394,6 @@ class AccountPool:
         self._prewarm_task: asyncio.Task | None = None
         self._guard_slot_tuples: list[tuple[str, ...]] = []
         self._guard_secrets: tuple[str, ...] = ()
-        self._guard_max_secret_len: int = 0
 
         # Live runtime telemetry (strictly in-memory ring buffers, zero disk writes, zero secrets)
         self.started_at = time.monotonic()
@@ -1627,7 +1626,6 @@ class AccountPool:
         merged = tuple(dict.fromkeys(v for sec in slot_tuples for v in sec))
         self._guard_slot_tuples = slot_tuples
         self._guard_secrets = merged
-        self._guard_max_secret_len = max((len(v) for v in merged), default=0)
         return merged
 
     def guard_output(self, text: str) -> None:

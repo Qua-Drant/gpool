@@ -24,7 +24,6 @@ from .model_selection import supports_model
 
 # Conservative keepalive cadence (strictly 180s to stay well inside GFE idle drop without extra traffic).
 KEEPALIVE_INTERVAL_S = 180.0
-_SECRET_CACHE_EPOCH = 0
 
 
 def _read_auth_cookies(cookies: Any) -> tuple[str, ...]:
@@ -604,14 +603,12 @@ class GeminiService:
 
     def refresh_secret_cache(self) -> tuple[str, ...]:
         """Atomically rebuild cached non-empty credentials tuple for O(1)-setup output guarding."""
-        global _SECRET_CACHE_EPOCH
         client = self.client
         extra_ver = -1 if self._extra_cookies else get_extra_cookies_version()
         if client is None:
             self._secret_cache = ()
             self._secret_cache_key = (None, None, (), extra_ver)
             self._secret_cache_version += 1
-            _SECRET_CACHE_EPOCH += 1
             return ()
         token = getattr(client, "access_token", None)
         auth_cookies = _read_auth_cookies(client.cookies)
@@ -626,7 +623,6 @@ class GeminiService:
         self._secret_cache = secrets
         self._secret_cache_key = (client, token, auth_cookies, extra_ver)
         self._secret_cache_version += 1
-        _SECRET_CACHE_EPOCH += 1
         return secrets
 
     def get_guard_secrets(self) -> tuple[str, ...]:
