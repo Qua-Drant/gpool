@@ -3,11 +3,13 @@
 # explicit GPOOL_PROXY/HTTPS_PROXY/HTTP_PROXY opt-in (direct by default, no local port probing),
 # per-instance in-memory extra cookie injection, and loopback fixture_port support for offline testing.
 # Modified 2026-12-11: retired legacy single-account global _EXTRA_COOKIES helpers in favor of strict
-# per-instance SessionTransport._extra_cookies isolation.
+# per-instance SessionTransport._extra_cookies isolation; allowlisted POST Endpoint.UPLOAD via a
+# cookieless upload session with multipart forwarding and fixture_port loopback rewriting.
 """Allow only fixed authenticated endpoints over explicit proxy, direct transport, or synthetic fixture."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import re
 from urllib.parse import urlsplit
@@ -28,6 +30,7 @@ _ALLOWED = {
     Endpoint.BATCH_EXEC: "POST",
     Endpoint.GENERATE: "POST",
     Endpoint.ROTATE_COOKIES: "POST",
+    Endpoint.UPLOAD: "POST",
 }
 _VERIFICATION = re.compile(
     r"/sorry/|/signin/v\d+/challenge|/challenge/recaptcha|"
@@ -114,6 +117,8 @@ class SessionTransport(AsyncSession):
             if local_proxy is None
             else {CurlOpt.NOPROXY: b"127.0.0.1,localhost"}
         )
+        self._curl_opts = curl_opts
+        self._upload_session: AsyncSession | None = None
         super().__init__(
             impersonate="chrome" if fixture_port is None else None,
             proxy=local_proxy,
@@ -124,9 +129,71 @@ class SessionTransport(AsyncSession):
             curl_options=curl_opts,
         )
 
-    async def request(self, method, url, *, headers=None, params=None, data=None, stream=False):
+    def _get_upload_session(self) -> AsyncSession:
+        """Lazily create a dedicated cookieless session for content-push uploads."""
+        if self._upload_session is None:
+            self._upload_session = AsyncSession(
+                impersonate="chrome" if self.fixture_port is None else None,
+                proxy=self.local_proxy,
+                verify=True,
+                trust_env=False,
+                allow_redirects=False,
+                retry=0,
+                curl_options=self._curl_opts,
+            )
+        return self._upload_session
+
+    async def close(self) -> None:
+        upload_session, self._upload_session = self._upload_session, None
+        try:
+            if upload_session is not None:
+                upload_session.cookies.clear()
+                await upload_session.close()
+        finally:
+            await super().close()
+
+    async def request(
+        self,
+        method,
+        url,
+        *,
+        headers=None,
+        params=None,
+        data=None,
+        multipart=None,
+        stream=False,
+    ):
         if _ALLOWED.get(url) != method:
             raise PermissionError("The upstream endpoint is disabled.")
+        if not any(c.name == COOKIE_1PSID and c.value and not c.is_expired() for c in self.cookies.jar):
+            raise AuthError("The authenticated Google __Secure-1PSID cookie is unavailable.")
+
+        if url == Endpoint.UPLOAD:
+            self._check_session_closed()
+            target_url = (
+                f"http://127.0.0.1:{self.fixture_port}{urlsplit(url).path}"
+                if self.fixture_port is not None
+                else url
+            )
+            if isinstance(headers, Mapping):
+                upload_headers = {k: v for k, v in headers.items() if str(k).lower() != "cookie"}
+            elif headers:
+                upload_headers = [(k, v) for k, v in headers if str(k).lower() != "cookie"]
+            else:
+                upload_headers = None
+            upload_session = self._get_upload_session()
+            return await upload_session.request(
+                method,
+                target_url,
+                headers=upload_headers,
+                params=params,
+                data=data,
+                multipart=multipart,
+                stream=stream,
+                timeout=self.timeout,
+                discard_cookies=True,
+            )
+
         extras = self._extra_cookies
         if self.fixture_port is None and extras:
             existing = {c.name for c in self.cookies.jar}
@@ -138,8 +205,6 @@ class SessionTransport(AsyncSession):
                         else ".google.com"
                     )
                     self.cookies.set(_k, _v, domain=_dom, secure=True)
-        if not any(c.name == COOKIE_1PSID and c.value and not c.is_expired() for c in self.cookies.jar):
-            raise AuthError("The authenticated Google __Secure-1PSID cookie is unavailable.")
 
         if self.fixture_port is not None:
             url = f"http://127.0.0.1:{self.fixture_port}{urlsplit(url).path}"
@@ -147,7 +212,7 @@ class SessionTransport(AsyncSession):
             headers = {**(headers or {}), "Cookie": "; ".join(f"{k}={v}" for k, v in auth.items())}
 
         response = await super().request(
-            method, url, headers=headers, params=params, data=data, stream=stream
+            method, url, headers=headers, params=params, data=data, multipart=multipart, stream=stream
         )
         if self.fixture_port is not None:
             for cookie in response.cookies.jar:
