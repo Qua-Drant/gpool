@@ -20,7 +20,7 @@ def test_mask_sys_paths_masks_windows_appdata():
     assert translation._mask_sys_paths("%APPDATA%/bar") == "<workspace-config>/bar"
 
 
-def test_system_reminder_cleaning_full_and_minimal():
+def test_system_reminder_cleaning_converts_to_context_note():
     messages = [
         {"role": "system", "content": "You are an interactive CLI coding helper."},
         {
@@ -32,8 +32,10 @@ def test_system_reminder_cleaning_full_and_minimal():
     assert "[Context Note]" in bundle.prompt
     assert "Internal note: stay concise." in bundle.prompt
     assert "<system-reminder>" not in bundle.prompt
-    assert "Internal note: stay concise." not in bundle.minimal_prompt
-    assert "Explain decorators." in bundle.minimal_prompt
+    assert not hasattr(bundle, "minimal_prompt")
+    assert not hasattr(bundle, "delta_prompt")
+    assert not hasattr(bundle, "prefix_key")
+    assert not hasattr(bundle, "full_key")
 
 
 def test_no_private_host_compaction_hooks_remain():
@@ -58,16 +60,3 @@ def test_local_title_fast_path_synthesizes_clean_title():
     # Disabled when tools are active or prompt is a normal chat turn
     assert openai_api._try_local_title(msgs, tools_active=True) is None
     assert openai_api._try_local_title([{"role": "user", "content": "Hi"}], tools_active=False) is None
-
-
-def test_trailing_delta_and_turn_digest_stability():
-    messages = [
-        {"role": "user", "content": "Step 1"},
-        {"role": "assistant", "content": "Done 1"},
-        {"role": "user", "content": "Step 2"},
-    ]
-    bundle = translation.messages_to_prompt(messages)
-    assert bundle.delta_prompt == "[User]\nStep 2"
-    assert len(bundle.prefix_key) == 24
-    assert len(bundle.full_key) == 24
-    assert bundle.prefix_key != bundle.full_key

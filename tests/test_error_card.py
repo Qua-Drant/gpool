@@ -82,10 +82,8 @@ def card_outputs(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_caches():
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
     yield
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
 
 

@@ -31,7 +31,6 @@ from app.generation import (  # noqa: E402
     ToolContext,
     _IncrementalOutputGuard,
     _IncrementalWidgetStripper,
-    _supports_chat_kwarg,
     prompt_with_tools,
 )
 from app.main import create_app  # noqa: E402
@@ -166,7 +165,7 @@ async def bench_stream_250_frames() -> dict[str, float]:
     pool = _make_pool_3_accounts()
     client = GeminiClient("p", "t")
     resolved = SimpleNamespace(served_name="gemini-4-hydrogen")
-    tool_ctx = ToolContext(specs=tools_from_openai(_build_tools(12)), choice=ToolChoice("auto"), read_target=None)
+    tool_ctx = ToolContext(specs=tools_from_openai(_build_tools(12)), choice=ToolChoice("auto"))
 
     async def _run_once() -> tuple[float, float]:
         parser = StreamingFrameParser()
@@ -256,12 +255,11 @@ def bench_inbound_200kb() -> dict[str, float]:
             calls = m.get("tool_calls")
             if calls:
                 for call in calls:
-                    local_boundary.validate_call_item(call, read_target=None)
+                    local_boundary.validate_call_item(call)
             m["content"] = local_boundary.normalize_content(m.get("content"), _no_surrogates=True)
-        tool_ctx = ToolContext(specs=tools_from_openai(body["tools"]), choice=ToolChoice("auto"), read_target=None)
+        tool_ctx = ToolContext(specs=tools_from_openai(body["tools"]), choice=ToolChoice("auto"))
         bundle = translation.messages_to_prompt(body["messages"])
         _ = prompt_with_tools(bundle, tool_ctx)
-        _ = _supports_chat_kwarg(GeminiClient.generate_content_stream)
         return (time.perf_counter() - t0) * 1000.0
 
     # Cold run
@@ -305,9 +303,6 @@ async def bench_offline_e2e_44kb_150_frames() -> dict[str, float]:
         def resolve_model(self, name: str):
             return fake_model
 
-        def start_chat(self, *, model=None):
-            return SimpleNamespace(cid="", metadata=[], stream_exit="", context_received=False)
-
         async def generate_content_stream(
             self,
             prompt,
@@ -315,9 +310,9 @@ async def bench_offline_e2e_44kb_150_frames() -> dict[str, float]:
             model,
             temporary=True,
             extended_thinking=False,
-            chat=None,
             compute_deltas=False,
             expect_context_token=False,
+            stream_diag=None,
         ):
             parser = StreamingFrameParser()
             t_unesc = IncrementalHtmlUnescaper()
@@ -377,7 +372,6 @@ async def bench_offline_e2e_44kb_150_frames() -> dict[str, float]:
 async def _main_async() -> int:
     # Ensure clean environment (no external prompt filter plugin)
     os.environ.pop("GPOOL_PROMPT_FILTER", None)
-    generation._CHAT_CACHE.clear()
 
     stream_res = await bench_stream_250_frames()
     inbound_res = bench_inbound_200kb()

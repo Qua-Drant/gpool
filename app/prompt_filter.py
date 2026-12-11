@@ -9,8 +9,7 @@ The plugin module may define any of these optional hooks:
   Return replacement text to use as-is, or ``None`` to keep the built-in cleaning.
 * ``filter_message(text: str, *, role: str, view: str) -> str`` receives each conversation
   message text before the built-in cleaning. ``view`` is ``"full"``, ``"latest"`` (the newest
-  user turn of the full prompt), ``"compact"`` (the reminder-free fallback prompt) or
-  ``"title"`` (the local conversation-title shortcut).
+  user turn of the full prompt) or ``"title"`` (the local conversation-title shortcut).
 
 If the plugin cannot be loaded, raises, or returns the wrong type, one warning is logged (and
 queued for the dashboard notice line) and the text passes through unchanged, so a broken plugin

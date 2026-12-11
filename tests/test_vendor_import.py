@@ -112,12 +112,16 @@ def test_setup_script_single_step_install_and_legacy_vendor_cleanup():
 
     # Deterministic Windows PowerShell 5.1 AST syntax verification
     cmd = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "$errs = $null; "
-        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{setup_path}', [ref]$null, [ref]$errs); "
+        "[void][System.Management.Automation.Language.Parser]::ParseFile($env:GPOOL_TEST_SETUP_SCRIPT, [ref]$null, [ref]$errs); "
         "if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
     )
+    env = dict(os.environ)
+    env["GPOOL_TEST_SETUP_SCRIPT"] = str(setup_path)
     proc = subprocess.run(
         ["powershell", "-NoProfile", "-Command", cmd],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -134,6 +138,7 @@ def test_ci_workflow_is_zero_credential_offline_windows_py312():
 
     assert "push:" in text and "pull_request:" in text
     assert "contents: read" in text
+    assert "persist-credentials: false" in text
     assert "write" not in text.lower().split("permissions:", 1)[1].splitlines()[1]
     assert "runs-on: windows-latest" in text
     assert '"3.12"' in text or "'3.12'" in text

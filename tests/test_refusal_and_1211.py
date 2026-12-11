@@ -19,14 +19,13 @@ from app.generation import ToolContext, run_generation, stream_generation
 from app.main import create_app
 from app.pool import AccountPool
 from app.tools import ToolChoice, ToolSpec
-from app.translation import PromptBundle, _turn_digest
+from app.translation import PromptBundle
 from app.tui import Palette, UIState, _ANSI_RE, render_frame, vis_width
 
 MODEL_PRO = "gemini-neon"
 MODEL_COMMON = "gemini-4-hydrogen"
 PRO_MODELS = (MODEL_COMMON, MODEL_PRO, "gemini-carbon")
 PLUS_MODELS = (MODEL_COMMON,)
-PREFIX_KEY = "refusal-1211-prefix"
 
 CANNED_ENCOUNTERED = "I encountered an error doing what you asked. Could you try again?"
 CANNED_SEEM = "I seem to be encountering an error. Can I try something else for you?"
@@ -41,14 +40,6 @@ def _output(text: str, thoughts: str = "") -> SimpleNamespace:
     return SimpleNamespace(text=text, thoughts=thoughts, images=[], videos=[], media=[])
 
 
-class _FakeChat:
-    def __init__(self, cid: str, *, with_context: bool = True) -> None:
-        self.cid = cid
-        self.metadata = [cid] + [None] * 8 + (["ctx-tok"] if with_context else [None])
-        self.context_received = with_context
-        self.stream_exit = "context" if with_context else "tail_timeout"
-
-
 class _ScriptedClient:
     def __init__(
         self,
@@ -61,7 +52,6 @@ class _ScriptedClient:
         self.alias = alias
         self.script = list(script)
         self.calls = calls
-        self.started = 0
         self.access_token = f"fake-token-{alias}"
         self.cookies = httpx.Cookies()
         self.client = None
@@ -79,19 +69,15 @@ class _ScriptedClient:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        self.started += 1
-        return _FakeChat(f"{self.alias}-fresh-{self.started}")
-
     async def close(self) -> None:
         return None
 
-    def _next(self, prompt: str, chat):
-        self.calls.append((self.alias, prompt, chat.cid if chat is not None else ""))
+    def _next(self, prompt: str):
+        self.calls.append((self.alias, prompt))
         return self.script.pop(0)
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
-        step = self._next(prompt, chat)
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking, **kwargs):
+        step = self._next(prompt)
         if isinstance(step, tuple) and len(step) == 3 and step[0] == "delay":
             await asyncio.sleep(step[1])
             step = step[2]
@@ -102,8 +88,8 @@ class _ScriptedClient:
             return _output(last[0], last[1])
         return _output(last)
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None, **kwargs):
-        step = self._next(prompt, chat)
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, **kwargs):
+        step = self._next(prompt)
         if isinstance(step, BaseException):
             raise step
         for item in step:
@@ -135,20 +121,13 @@ def _make_pool(
     return pool, calls
 
 
-def _bundle(*, with_delta: bool = False) -> PromptBundle:
-    if with_delta:
-        return PromptBundle(
-            prompt="FULL PROMPT",
-            minimal_prompt="MINIMAL PROMPT",
-            delta_prompt="DELTA ONLY",
-            prefix_key=PREFIX_KEY,
-        )
-    return PromptBundle(prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT")
+def _bundle() -> PromptBundle:
+    return PromptBundle(prompt="FULL PROMPT")
 
 
 def _tools(*, active: bool = False) -> ToolContext:
     if not active:
-        return ToolContext(specs=[], choice=ToolChoice(), read_target=None)
+        return ToolContext(specs=[], choice=ToolChoice())
     specs = [
         ToolSpec(
             name="read",
@@ -156,7 +135,7 @@ def _tools(*, active: bool = False) -> ToolContext:
             parameters={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
         )
     ]
-    return ToolContext(specs=specs, choice=ToolChoice("auto"), read_target=None)
+    return ToolContext(specs=specs, choice=ToolChoice("auto"))
 
 
 async def _run(
@@ -166,16 +145,15 @@ async def _run(
     stream: bool,
     bundle: PromptBundle | None = None,
     tools: ToolContext | None = None,
-    messages: list[dict] | None = None,
     diag: dict | None = None,
 ):
     b = bundle or _bundle()
     t = tools or _tools()
     d = {} if diag is None else diag
     if not stream:
-        return (await run_generation(pool, model, b, t, messages=messages, diag=d)).text
+        return (await run_generation(pool, model, b, t, diag=d)).text
     final = None
-    async for res, is_final in stream_generation(pool, model, b, t, [False], messages=messages, diag=d):
+    async for res, is_final in stream_generation(pool, model, b, t, [False], diag=d):
         if is_final:
             final = res.text
     return final
@@ -183,10 +161,8 @@ async def _run(
 
 @pytest.fixture(autouse=True)
 def _clean_caches():
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
     yield
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
 
 
@@ -227,22 +203,16 @@ async def test_new_canned_errors_trigger_full_prompt_retry_and_recover(stream: b
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_unresolved_refusal_after_retry_sets_diag_and_never_caches(stream: bool):
-    cached = _FakeChat("cached-old", with_context=True)
-    generation._CHAT_CACHE[("main", MODEL_PRO, PREFIX_KEY)] = cached
+async def test_unresolved_refusal_after_retry_sets_diag_flag(stream: bool):
     pool, calls = _make_pool([("main", [[CANNED_ENCOUNTERED], [CANNED_SEEM], ["never"]], PRO_MODELS)])
-    messages = [{"role": "user", "content": "hello"}]
     diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
 
-    text = await _run(pool, MODEL_PRO, stream=stream, bundle=_bundle(with_delta=True), messages=messages, diag=diag)
+    text = await _run(pool, MODEL_PRO, stream=stream, diag=diag)
 
     assert text == CANNED_SEEM
     assert diag["refusal_retried"] is True
     assert diag["refusal_unresolved"] is True
     assert len(calls) == 2
-    assert ("main", MODEL_PRO, PREFIX_KEY) not in generation._CHAT_CACHE
-    poisoned_key = _turn_digest([*messages, {"role": "assistant", "content": CANNED_SEEM}])
-    assert ("main", MODEL_PRO, poisoned_key) not in generation._CHAT_CACHE
 
 
 async def test_stream_long_answer_starting_with_refusal_prefix_flushes_without_false_retry():
@@ -619,18 +589,16 @@ async def test_1211_all_supporting_slots_cooling_never_hammers_and_never_blocks_
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_1211_on_cached_chat_skips_same_account_retry_and_fails_over_once(stream: bool):
+async def test_1211_skips_same_account_retry_and_fails_over_once(stream: bool):
     pool, calls = _make_pool([
         ("alt1", [APIError("e1211", error_code=1211)], PRO_MODELS),
         ("main", [["ok-main"]], PRO_MODELS),
     ])
-    generation._CHAT_CACHE[("alt1", MODEL_PRO, PREFIX_KEY)] = _FakeChat("cached-alt1")
 
-    text = await _run(pool, MODEL_PRO, stream=stream, bundle=_bundle(with_delta=True))
+    text = await _run(pool, MODEL_PRO, stream=stream)
     assert text == "ok-main"
-    # Must NOT resend full prompt on alt1; directly fail over once to main.
+    # Must NOT resend on alt1; directly fail over once to main.
     assert [c[0] for c in calls] == ["alt1", "main"]
-    assert ("alt1", MODEL_PRO, PREFIX_KEY) not in generation._CHAT_CACHE
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -937,9 +905,7 @@ async def test_refusal_retry_resends_identical_full_prompt_with_tools(stream: bo
     assert len(calls) == 2
     first_wire, retry_wire = calls[0][1], calls[1][1]
     assert first_wire.startswith("FULL PROMPT")
-    assert "MINIMAL PROMPT" not in retry_wire
     assert retry_wire == first_wire
-    assert calls[0][2] != calls[1][2]
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -12,7 +12,6 @@ import pytest
 
 from gemini_webapi.exceptions import APIError, AuthError, TemporarilyBlockedError
 
-from app import generation
 from app.errors import UpstreamError
 from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, run_generation, stream_generation
@@ -27,7 +26,6 @@ MODEL_PRO = "gemini-neon"
 MODEL_COMMON = "gemini-4-hydrogen"
 PRO_MODELS = (MODEL_COMMON, MODEL_PRO, "gemini-carbon")
 PLUS_MODELS = (MODEL_COMMON,)
-PREFIX_KEY = "prefix-failover-test"
 
 
 def _strip_ansi(text: str) -> str:
@@ -38,12 +36,6 @@ def _output(text: str, thoughts: str = "") -> SimpleNamespace:
     return SimpleNamespace(text=text, thoughts=thoughts, images=[], videos=[], media=[])
 
 
-class _FakeChat:
-    def __init__(self, cid: str) -> None:
-        self.cid = cid
-        self.metadata = [cid]
-
-
 class _ScriptedClient:
     """Offline scripted Gemini client with configurable model list and response/error queue."""
 
@@ -51,7 +43,6 @@ class _ScriptedClient:
         self.alias = alias
         self.script = list(script)
         self.calls = calls
-        self.started = 0
         self.access_token = f"fake-token-{alias}"
         self.cookies = httpx.Cookies()
         self.client = None
@@ -69,19 +60,15 @@ class _ScriptedClient:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        self.started += 1
-        return _FakeChat(f"{self.alias}-fresh-{self.started}")
-
     async def close(self) -> None:
         return None
 
-    def _next(self, prompt: str, chat):
-        self.calls.append((self.alias, prompt, chat.cid if chat is not None else ""))
+    def _next(self, prompt: str):
+        self.calls.append((self.alias, prompt))
         return self.script.pop(0)
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
-        step = self._next(prompt, chat)
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking):
+        step = self._next(prompt)
         if isinstance(step, tuple) and step[0] == "delay":
             await asyncio.sleep(step[1])
             step = step[2]
@@ -89,8 +76,8 @@ class _ScriptedClient:
             raise step
         return _output(step[-1])
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
-        step = self._next(prompt, chat)
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking):
+        step = self._next(prompt)
         if isinstance(step, tuple) and step[0] == "delay":
             await asyncio.sleep(step[1])
             step = step[2]
@@ -126,19 +113,12 @@ def _make_pool(
     return pool, calls
 
 
-def _bundle(*, with_delta: bool = False) -> PromptBundle:
-    if with_delta:
-        return PromptBundle(
-            prompt="FULL PROMPT",
-            minimal_prompt="MINIMAL PROMPT",
-            delta_prompt="DELTA ONLY",
-            prefix_key=PREFIX_KEY,
-        )
-    return PromptBundle(prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT")
+def _bundle() -> PromptBundle:
+    return PromptBundle(prompt="FULL PROMPT")
 
 
 def _tools() -> ToolContext:
-    return ToolContext(specs=[], choice=ToolChoice(), read_target=None)
+    return ToolContext(specs=[], choice=ToolChoice())
 
 
 async def _run(pool: AccountPool, model: str, *, stream: bool, bundle: PromptBundle | None = None, diag: dict | None = None):
@@ -151,13 +131,6 @@ async def _run(pool: AccountPool, model: str, *, stream: bool, bundle: PromptBun
         if is_final:
             final = res.text
     return final
-
-
-@pytest.fixture(autouse=True)
-def _clean_chat_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
 
 
 # ---- 1. Consecutive 1155 (2x) -> cooldown + needs_renew + model-aware 1x failover ----
@@ -334,39 +307,19 @@ async def test_upstream_failover_retries_at_most_once_across_multiple_failing_sl
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_stale_chat_fallback_does_not_stack_upstream_failover(stream: bool):
-    pool, calls = _make_pool([
-        ("alt1", [RuntimeError("delta-fail"), RuntimeError("fresh-fail")], PRO_MODELS),
-        ("main", [["must-not-stack"]], PRO_MODELS),
-    ])
-    # Prime alt1 with 2 generic upstream_errors so the fallback failure hits threshold=3.
-    pool.record_upstream_error("alt1")
-    pool.record_upstream_error("alt1")
-    generation._CHAT_CACHE[("alt1", MODEL_PRO, PREFIX_KEY)] = _FakeChat("cached-alt1")
-
-    with pytest.raises(UpstreamError) as exc:
-        await _run(pool, MODEL_PRO, stream=stream, bundle=_bundle(with_delta=True))
-    assert exc.value.status_code == 502
-    # Strictly 2 upstream calls (delta + fresh full prompt), never a 3rd call via failover!
-    assert [c[0] for c in calls] == ["alt1", "alt1"]
-    assert pool.get_slot("alt1").service.cooldown_remaining_s() > 0
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_1155_on_cached_chat_does_not_waste_same_account_retry(stream: bool):
+async def test_1155_does_not_waste_same_account_retry_and_fails_over_on_second(stream: bool):
     pool, calls = _make_pool([
         ("alt1", [APIError("e1", error_code=1155), APIError("e2", error_code=1155)], PRO_MODELS),
         ("main", [["ok-main"]], PRO_MODELS),
     ])
-    generation._CHAT_CACHE[("alt1", MODEL_PRO, PREFIX_KEY)] = _FakeChat("cached-alt1")
 
     with pytest.raises(UpstreamError):
-        await _run(pool, MODEL_PRO, stream=stream, bundle=_bundle(with_delta=True))
-    # 1155 is account/session-level: must NOT resend full prompt on alt1.
+        await _run(pool, MODEL_PRO, stream=stream)
+    # 1155 is account/session-level: must NOT resend on alt1.
     assert [c[0] for c in calls] == ["alt1"]
 
     # 2nd 1155 hits threshold and fails over once to main cleanly.
-    assert await _run(pool, MODEL_PRO, stream=stream, bundle=_bundle(with_delta=True)) == "ok-main"
+    assert await _run(pool, MODEL_PRO, stream=stream) == "ok-main"
     assert [c[0] for c in calls] == ["alt1", "alt1", "main"]
 
 
@@ -650,14 +603,14 @@ async def test_g1_two_slot_loop_exhaustion_returns_429_and_preserves_needs_renew
     orig_gen = pool.get_slot("alt2").service.client.generate_content
     orig_stream = pool.get_slot("alt2").service.client.generate_content_stream
 
-    async def hook_gen(prompt, *, model, temporary, extended_thinking, chat=None):
+    async def hook_gen(prompt, *, model, temporary, extended_thinking):
         pool.get_slot("alt1").service.cooldown_until = 0.0
-        return await orig_gen(prompt, model=model, temporary=temporary, extended_thinking=extended_thinking, chat=chat)
+        return await orig_gen(prompt, model=model, temporary=temporary, extended_thinking=extended_thinking)
 
-    async def hook_stream(prompt, *, model, temporary, extended_thinking, chat=None):
+    async def hook_stream(prompt, *, model, temporary, extended_thinking):
         pool.get_slot("alt1").service.cooldown_until = 0.0
         async for item in orig_stream(
-            prompt, model=model, temporary=temporary, extended_thinking=extended_thinking, chat=chat
+            prompt, model=model, temporary=temporary, extended_thinking=extended_thinking
         ):
             yield item
 

@@ -10,7 +10,6 @@ MAX_BODY = 16 * 1024 * 1024
 MAX_TOOLS = 128
 NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 CONTENT_TYPE = re.compile(r"^application/json(?:\s*;.*)?$", re.I)
-READ_FIELDS = {"path", "filePath", "offset", "limit"}
 _BAD_TEXT_CHARS_RE = re.compile(r"[\x00\ud800-\udfff]")
 
 
@@ -32,15 +31,6 @@ def clean_text(value, *, _no_surrogates: bool = False) -> str | None:
     if not _BAD_TEXT_CHARS_RE.search(value):
         return value
     return _BAD_TEXT_CHARS_RE.sub("", value)
-
-
-def read_args(arguments, read_target) -> bool:
-    if not read_target or not isinstance(arguments, dict) or not arguments or arguments.keys() - READ_FIELDS:
-        return False
-    paths = arguments.keys() & {"path", "filePath"}
-    if len(paths) != 1 or arguments[next(iter(paths))] != read_target:
-        return False
-    return all(type(arguments[key]) is int and 0 <= arguments[key] <= 10000 for key in arguments.keys() - paths)
 
 
 def reject_constant(_):
@@ -78,7 +68,7 @@ def normalize_content(content, *, _no_surrogates: bool = False) -> str:
     reject("Invalid message content.")
 
 
-def validate_tool_item(tool, read_target: str | None) -> None:
+def validate_tool_item(tool) -> None:
     if not isinstance(tool, dict) or tool.get("type", "function") != "function":
         reject("Unsupported tool definition.")
     fn = tool.get("function") or tool
@@ -87,14 +77,12 @@ def validate_tool_item(tool, read_target: str | None) -> None:
     name = fn.get("name")
     if not isinstance(name, str) or not NAME.fullmatch(name):
         reject("Invalid tool function name.")
-    if read_target is not None and name != "read":
-        reject("Scoped mode only allows the read tool.")
     params = fn.get("parameters")
     if params is not None and not isinstance(params, dict):
         reject("Tool parameters must be a JSON Schema object.")
 
 
-def validate_call_item(call, read_target: str | None) -> str:
+def validate_call_item(call) -> str:
     if not isinstance(call, dict) or call.get("type", "function") != "function":
         reject("Invalid assistant tool_calls item.")
     call_id = call.get("id")
@@ -105,13 +93,6 @@ def validate_call_item(call, read_target: str | None) -> str:
     args_raw = fn.get("arguments", "{}")
     if not isinstance(name, str) or not NAME.fullmatch(name) or not isinstance(args_raw, str):
         reject("Malformed tool_call function name or arguments.")
-    if read_target is not None:
-        try:
-            parsed_args = decode_json(args_raw) if args_raw.strip() else {}
-        except (ValueError, RecursionError):
-            parsed_args = {}
-        if name != "read" or not read_args(parsed_args, read_target):
-            reject("Scoped mode rejected tool_call arguments.")
     return call_id
 
 
@@ -154,15 +135,12 @@ async def validated_body(request: Request) -> dict:
             if type(val) not in (int, float) or (type(val) is float and not math.isfinite(val)):
                 reject(f"Invalid numeric parameter: {num_field}")
 
-    read_target = request.app.state.read_target
     tools = body.get("tools")
     if tools is not None:
         if not isinstance(tools, list) or len(tools) > MAX_TOOLS:
             reject("Invalid tools list.")
-        if read_target is not None and len(tools) > 1:
-            reject("Scoped mode allows at most one tool.")
         for t in tools:
-            validate_tool_item(t, read_target)
+            validate_tool_item(t)
 
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -179,7 +157,7 @@ async def validated_body(request: Request) -> dict:
             if role != "assistant" or not isinstance(calls, list):
                 reject("Invalid tool_calls on message.")
             for call in calls:
-                validate_call_item(call, read_target)
+                validate_call_item(call)
         content = message.get("content")
         if content is None and role == "assistant" and calls:
             message["content"] = None

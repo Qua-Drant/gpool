@@ -9,7 +9,6 @@ from gemini_webapi.exceptions import APIError, TemporarilyBlockedError
 import httpx
 import pytest
 
-from app import generation
 from app.errors import EXPIRED
 from app.gemini_service import GeminiService, SessionState
 from app.main import create_app
@@ -19,14 +18,6 @@ MODEL_COMMON = "gemini-4-hydrogen"
 MODEL_PRO = "gemini-neon"
 PRO_MODELS = (MODEL_COMMON, MODEL_PRO)
 PLUS_MODELS = (MODEL_COMMON,)
-
-
-class _FakeChat:
-    def __init__(self, cid: str) -> None:
-        self.cid = cid
-        self.metadata = [cid] + [None] * 8 + [f"ctx-{cid}"]
-        self.context_received = True
-        self.stream_exit = "complete"
 
 
 class _ScopedMockClient:
@@ -51,26 +42,23 @@ class _ScopedMockClient:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        return _FakeChat(f"{self.alias}-chat")
-
     async def close(self) -> None:
         return None
 
-    def _next(self, prompt: str, chat):
-        self.calls.append((self.alias, prompt, chat.cid if chat is not None else ""))
+    def _next(self, prompt: str):
+        self.calls.append((self.alias, prompt))
         if self.script:
             return self.script.pop(0)
         return [f"reply-from-{self.alias}"]
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
-        step = self._next(prompt, chat)
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking):
+        step = self._next(prompt)
         if isinstance(step, BaseException):
             raise step
         return SimpleNamespace(text=step[-1], thoughts="", images=[], videos=[], media=[])
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
-        step = self._next(prompt, chat)
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking):
+        step = self._next(prompt)
         if isinstance(step, BaseException):
             raise step
         for item in step:
@@ -115,13 +103,6 @@ def _http_client(service, token: str = "e" * 64):
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000), raise_app_exceptions=False)
     headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
     return httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963"), headers
-
-
-@pytest.fixture(autouse=True)
-def _clean_chat_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
 
 
 # ---- 1. Single-account path pinning: isolation, no failover leak, independent of global main ----
@@ -251,9 +232,9 @@ async def test_subpool_balances_and_fails_over_strictly_inside_scope(scope_segme
     assert pool.active_alias == "main"
 
 
-# ---- 3. Multi-turn _CHAT_CACHE isolation across scopes ----
+# ---- 3. Multi-turn isolation across scopes ----
 
-async def test_chat_cache_never_leaks_across_scopes():
+async def test_multi_turn_requests_never_leak_across_scopes():
     pool, calls, _ = _make_pool([
         ("main", PRO_MODELS, None),
         ("alt2", PRO_MODELS, None),
@@ -273,9 +254,8 @@ async def test_chat_cache_never_leaks_across_scopes():
             json={"model": MODEL_COMMON, "stream": False, "messages": turn1},
         )
         assert r1.status_code == 200
-        assert any(alias == "main" for alias, _, _ in generation._CHAT_CACHE.keys())
 
-        # Same prefix sent via /a/alt2/v1 must NEVER route to main or reuse main's cached chat!
+        # Same prefix sent via /a/alt2/v1 must NEVER route to main and must carry full conversation text.
         r2 = await http.post(
             "/a/alt2/v1/chat/completions",
             headers=headers,
@@ -285,9 +265,9 @@ async def test_chat_cache_never_leaks_across_scopes():
         assert r2.json()["choices"][0]["message"]["content"] == "reply-from-alt2"
         diag = (await http.get("/v1/diag", headers=headers)).json()["recent_requests"][-1]
         assert diag["account"] == "alt2"
-        assert diag["cache_hit"] is False
 
     assert [c[0] for c in calls] == ["main", "alt2"]
+    assert "turn one" in calls[1][1] and "turn two" in calls[1][1]
 
 
 # ---- 4. Header X-GPool-Account, conflict rejection, auth-first, fail-closed validation ----
@@ -491,7 +471,7 @@ async def test_local_title_fastpath_on_scoped_route_attributes_to_scope():
     assert pool.active_alias == "main"
 
 
-# ---- 7. S3: activate_initial prefers non-reserved slots; unscoped _CHAT_CACHE skips reserved ----
+# ---- 7. S3: activate_initial prefers non-reserved slots; unscoped multi-turn skips reserved ----
 
 async def test_s3_activate_initial_failover_prefers_non_reserved_over_reserved(monkeypatch):
     pool = AccountPool(auto_failover=True, reserved_accounts=("alt2",))
@@ -517,7 +497,7 @@ async def test_s3_activate_initial_failover_prefers_non_reserved_over_reserved(m
     assert attempted == ["main", "alt1"]
 
 
-async def test_s3_unscoped_chat_cache_lookup_skips_reserved_account():
+async def test_s3_unscoped_multi_turn_skips_reserved_account():
     pool, calls, _ = _make_pool(
         [
             ("main", PRO_MODELS, None),
@@ -526,6 +506,7 @@ async def test_s3_unscoped_chat_cache_lookup_skips_reserved_account():
         ],
         reserved_accounts=("alt2",),
     )
+    pool.get_slot("alt2").service.last_used_at = 0.0
     pool.get_slot("main").service.last_used_at = 1.0
     pool.get_slot("alt1").service.last_used_at = 100.0
     http, headers = _http_client(pool)
@@ -537,21 +518,17 @@ async def test_s3_unscoped_chat_cache_lookup_skips_reserved_account():
     ]
 
     async with http:
-        # Turn 1 routes to main (LRU), populates _CHAT_CACHE for main.
         r1 = await http.post(
             "/v1/chat/completions",
             headers=headers,
             json={"model": MODEL_COMMON, "stream": False, "messages": turn1},
         )
         assert r1.status_code == 200
-        # Make alt1 least recently used so plain LRU would miss main's cache if sticky is shadowed by reserved alt2.
-        pool.get_slot("alt1").service.last_used_at = 0.0
+        # Even with reserved alt2 at earliest last_used_at, unscoped turn 2 must stay in default pool.
+        pool.get_slot("alt2").service.last_used_at = 0.0
+        pool.get_slot("alt1").service.last_used_at = 5.0
         pool.get_slot("main").service.last_used_at = 200.0
-        main_key = next(k for k in generation._CHAT_CACHE.keys() if k[0] == "main")
-        generation._CHAT_CACHE[("alt2", main_key[1], main_key[2])] = _FakeChat("reserved-shadow")
-        generation._CHAT_CACHE.move_to_end(("alt2", main_key[1], main_key[2]))
 
-        # Unscoped lookup must skip reserved alt2, find main's sticky entry, and hit main's cache!
         r2 = await http.post(
             "/v1/chat/completions",
             headers=headers,
@@ -559,6 +536,6 @@ async def test_s3_unscoped_chat_cache_lookup_skips_reserved_account():
         )
         assert r2.status_code == 200
         diag = (await http.get("/v1/diag", headers=headers)).json()["recent_requests"][-1]
-        assert diag["account"] == "main"
-        assert diag["cache_hit"] is True
+        assert diag["account"] == "alt1"
+    assert [c[0] for c in calls] == ["main", "alt1"]
 

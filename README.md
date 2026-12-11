@@ -199,7 +199,7 @@ Point `GPOOL_PROMPT_FILTER` to a trusted local `.py` file implementing any of th
 | --- | --- | --- |
 | `mask_text(text)` | Text entering built-in local path masking | Masked text |
 | `filter_section(section)` | Each system instruction section | Replacement text, or `None` to keep built-in cleaning |
-| `filter_message(text, *, role, view)` | Each message before built-in cleaning (`view`: `full` / `latest` / `compact` / `title`) | Filtered text |
+| `filter_message(text, *, role, view)` | Each message before built-in cleaning (`view`: `full` / `latest` / `title`) | Filtered text |
 
 </details>
 

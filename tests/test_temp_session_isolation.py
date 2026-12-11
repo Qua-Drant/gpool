@@ -345,10 +345,8 @@ def iso_upstream():
 
 @pytest.fixture(autouse=True)
 def _clean_generation_caches():
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
     yield
-    generation._CHAT_CACHE.clear()
     generation._TOOL_CATALOG_CACHE.clear()
 
 
@@ -462,8 +460,8 @@ async def test_mid_stream_task_cancel_after_cid_still_deletes_cid(iso_upstream, 
 async def test_error_card_retry_deletes_both_initial_and_retry_cids(iso_upstream, iso_service, stream: bool):
     up: _IsolationUpstream = iso_upstream.upstream
     up.scripted_replies = ["CARD:Something went wrong.", "Recovered answer"]
-    bundle = PromptBundle(prompt="hello", delta_prompt="", prefix_key="")
-    tools = ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+    bundle = PromptBundle(prompt="hello")
+    tools = ToolContext(specs=[], choice=ToolChoice("none", ()))
 
     if not stream:
         res = await run_generation(iso_service, "gemini-4-carbon", bundle, tools)
@@ -486,8 +484,8 @@ async def test_error_card_retry_deletes_both_initial_and_retry_cids(iso_upstream
 async def test_canned_refusal_retry_deletes_both_initial_and_retry_cids(iso_upstream, iso_service):
     up: _IsolationUpstream = iso_upstream.upstream
     up.scripted_replies = ["I'm unable to fulfill this request.", "Recovered after refusal"]
-    bundle = PromptBundle(prompt="hello", delta_prompt="", prefix_key="")
-    tools = ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+    bundle = PromptBundle(prompt="hello")
+    tools = ToolContext(specs=[], choice=ToolChoice("none", ()))
 
     res = await run_generation(iso_service, "gemini-4-neon", bundle, tools)
     assert res.text == "Recovered after refusal"
@@ -554,8 +552,8 @@ async def test_delete_http_error_is_silent_and_does_not_trip_or_close_service(
     up: _IsolationUpstream = iso_upstream.upstream
     up.delete_http_status = delete_status
     client = iso_service.client
-    bundle = PromptBundle(prompt="hello", delta_prompt="", prefix_key="")
-    tools = ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+    bundle = PromptBundle(prompt="hello")
+    tools = ToolContext(specs=[], choice=ToolChoice("none", ()))
 
     res1 = await run_generation(iso_service, "gemini-4-carbon", bundle, tools)
     assert res1.text.startswith("Answer ")
@@ -750,7 +748,8 @@ def test_constants_and_agpl_headers_and_generation_call_sites():
     )
     assert "GzXR5e" in client_head or "DELETE_CONVERSATION" in client_head
 
-    # Every generate_content / generate_content_stream call in app/generation.py must explicitly pass temporary=True.
+    # Every generate_content / generate_content_stream call in app/generation.py must explicitly pass temporary=True,
+    # never pass chat=..., and app/generation.py must never call start_chat(...).
     gen_tree = ast.parse((REPO_ROOT / "app/generation.py").read_text(encoding="utf-8"))
     gen_calls = [
         node
@@ -759,13 +758,24 @@ def test_constants_and_agpl_headers_and_generation_call_sites():
         and isinstance(node.func, ast.Attribute)
         and node.func.attr in ("generate_content", "generate_content_stream")
     ]
-    assert len(gen_calls) >= 6
+    assert len(gen_calls) >= 4
     for call in gen_calls:
         temp_kw = next((kw for kw in call.keywords if kw.arg == "temporary"), None)
         assert temp_kw is not None, f"Missing temporary=True at app/generation.py:{call.lineno}"
         assert isinstance(temp_kw.value, ast.Constant) and temp_kw.value.value is True, (
             f"Expected temporary=True at app/generation.py:{call.lineno}"
         )
+        assert not any(kw.arg == "chat" for kw in call.keywords), (
+            f"Unexpected chat= kwarg at app/generation.py:{call.lineno}"
+        )
+    start_chat_calls = [
+        node
+        for node in ast.walk(gen_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "start_chat"
+    ]
+    assert start_chat_calls == []
 
 
 # ---- 5. Multi-turn cache isolation (G1) and _recent_chats exclusion (S1) ----
@@ -781,11 +791,11 @@ async def _run_turn(
     diag: dict | None = None,
 ):
     bundle = messages_to_prompt(messages)
-    t = tools or ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+    t = tools or ToolContext(specs=[], choice=ToolChoice("none", ()))
     if not stream:
-        return await run_generation(svc, model_name, bundle, t, messages=messages, diag=diag)
+        return await run_generation(svc, model_name, bundle, t, diag=diag)
     final_res = None
-    async for res, is_final in stream_generation(svc, model_name, bundle, t, [False], messages=messages, diag=diag):
+    async for res, is_final in stream_generation(svc, model_name, bundle, t, [False], diag=diag):
         if is_final:
             final_res = res
     assert final_res is not None
@@ -794,11 +804,9 @@ async def _run_turn(
 
 @pytest.mark.parametrize("model_name", ["gemini-4-neon", "gemini-4-carbon"])
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("expect_ctx", [False, True])
-async def test_neon_and_carbon_two_turn_never_caches_deleted_cid_and_preserves_retry_budget(
-    iso_upstream, iso_service, monkeypatch, model_name: str, stream: bool, expect_ctx: bool
+async def test_neon_and_carbon_two_turn_never_reuses_deleted_cid_and_preserves_retry_budget(
+    iso_upstream, iso_service, model_name: str, stream: bool
 ):
-    monkeypatch.setattr(generation, "_expect_context_token", lambda _svc: expect_ctx)
     up: _IsolationUpstream = iso_upstream.upstream
     up.scripted_replies = [
         "Noted the secret.",
@@ -813,9 +821,6 @@ async def test_neon_and_carbon_two_turn_never_caches_deleted_cid_and_preserves_r
     cid1 = up.generate_requests[0]["cid_assigned"]
     assert await up.wait_for_deletes(1) == [cid1]
     await _wait_tasks_empty(iso_service.client)
-
-    assert len(generation._CHAT_CACHE) == 0
-    assert diag1.get("context_token") is False
 
     messages2 = [
         *messages1,
@@ -832,20 +837,16 @@ async def test_neon_and_carbon_two_turn_never_caches_deleted_cid_and_preserves_r
     await _wait_tasks_empty(iso_service.client)
 
     assert sorted(deleted) == sorted(expected_cids)
-    assert diag2.get("cache_hit") is False
-    assert diag2.get("context_token") is False
     assert diag2.get("refusal_retried") is True
     assert diag2.get("refusal_unresolved") is not True
     assert up.generate_requests[1]["req_cid"] == ""
     assert up.generate_requests[1]["req_cid_was_deleted"] is False
     assert "SECRET_TURN1_TOKEN" in up.generate_requests[1]["prompt"]
-    assert len(generation._CHAT_CACHE) == 0
 
 
 async def test_carbon_stream_turn2_preserves_extra_used_for_tool_quota_retry(
-    iso_upstream, iso_service, monkeypatch
+    iso_upstream, iso_service
 ):
-    monkeypatch.setattr(generation, "_expect_context_token", lambda _svc: False)
     up: _IsolationUpstream = iso_upstream.upstream
     up.scripted_replies = [
         "Ready to inspect.",
@@ -855,14 +856,12 @@ async def test_carbon_stream_turn2_preserves_extra_used_for_tool_quota_retry(
     tools = ToolContext(
         specs=[ToolSpec(name="read", description="Read file", parameters={"type": "object", "properties": {"path": {"type": "string"}}})],
         choice=ToolChoice("auto", ()),
-        read_target=None,
     )
 
     messages1 = [{"role": "user", "content": "Remember TARGET_FILE_ALPHA"}]
     res1 = await _run_turn(iso_service, "gemini-4-carbon", messages1, stream=True, tools=tools, diag={})
     assert res1.text == "Ready to inspect."
     assert len(await up.wait_for_deletes(1)) == 1
-    assert len(generation._CHAT_CACHE) == 0
 
     messages2 = [
         *messages1,
@@ -873,7 +872,6 @@ async def test_carbon_stream_turn2_preserves_extra_used_for_tool_quota_retry(
     res2 = await _run_turn(iso_service, "gemini-4-carbon", messages2, stream=True, tools=tools, diag=diag2)
     assert len(res2.tool_calls) == 1
     assert res2.tool_calls[0].name == "read"
-    assert diag2.get("cache_hit") is False
     assert diag2.get("tool_quota_retried") is True
     assert up.generate_requests[1]["req_cid"] == ""
     assert "TARGET_FILE_ALPHA" in up.generate_requests[1]["prompt"]
@@ -882,7 +880,6 @@ async def test_carbon_stream_turn2_preserves_extra_used_for_tool_quota_retry(
     assert len(expected_cids) == 3
     assert sorted(await up.wait_for_deletes(3)) == sorted(expected_cids)
     await _wait_tasks_empty(iso_service.client)
-    assert len(generation._CHAT_CACHE) == 0
 
 
 @pytest.mark.parametrize("model_number", [3, 8])
@@ -931,10 +928,9 @@ async def test_temporary_chat_does_not_pollute_recent_chats(iso_upstream, iso_se
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_hydrogen_control_two_turn_continuation_still_caches_and_reuses_cid(
-    iso_upstream, iso_service, monkeypatch, stream: bool
+async def test_hydrogen_control_two_turn_stateless_temp_never_deletes_and_sends_full_prompt(
+    iso_upstream, iso_service, stream: bool
 ):
-    monkeypatch.setattr(generation, "_expect_context_token", lambda _svc: True)
     up: _IsolationUpstream = iso_upstream.upstream
     up.scripted_replies = ["Noted hydrogen.", "Continued cleanly."]
 
@@ -942,9 +938,7 @@ async def test_hydrogen_control_two_turn_continuation_still_caches_and_reuses_ci
     diag1: dict = {}
     res1 = await _run_turn(iso_service, "gemini-4-hydrogen", messages1, stream=stream, diag=diag1)
     assert res1.text == "Noted hydrogen."
-    cid1 = up.generate_requests[0]["cid_assigned"]
-    assert diag1.get("context_token") is True
-    assert len(generation._CHAT_CACHE) == 1
+    assert diag1.get("stream_exit") in ("context", "eof", "tail_timeout")
 
     messages2 = [
         *messages1,
@@ -957,8 +951,6 @@ async def test_hydrogen_control_two_turn_continuation_still_caches_and_reuses_ci
 
     await asyncio.sleep(0.15)
     assert up.delete_cids == []
-    assert diag2.get("cache_hit") is True
-    assert diag2.get("context_token") is True
-    assert up.generate_requests[1]["req_cid"] == cid1
-    assert up.generate_requests[1]["req_token"] == f"ctx-{cid1}"
-    assert "SECRET_HYDROGEN_42" not in up.generate_requests[1]["prompt"]
+    assert up.generate_requests[1]["req_cid"] == ""
+    assert "SECRET_HYDROGEN_42" in up.generate_requests[1]["prompt"]
+    assert diag2.get("stream_exit") in ("context", "eof", "tail_timeout")

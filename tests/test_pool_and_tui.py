@@ -25,12 +25,19 @@ async def test_pool_load_balance_sticky_and_failover():
     s2.service.state = SessionState.ACTIVE
     s2.service.last_used_at = now - 30.0
 
-    # Sticky owner wins when healthy
-    assert await pool.select_account_for_request(sticky_alias="main") == "main"
+    # Sticky owner wins when healthy and reserves/releases slot cleanly
+    sticky_lease = await pool.acquire_slot(sticky_alias="main")
+    assert sticky_lease.alias == "main"
+    assert s1.reserved_generations == 1
+    pool.release_slot(sticky_lease)
+    assert s1.reserved_generations == 0
 
     # Without sticky owner, least-recently-used healthy slot is chosen
-    chosen = await pool.select_account_for_request()
-    assert chosen == "alt1"
+    lru_lease = await pool.acquire_slot()
+    assert lru_lease.alias == "alt1"
+    assert s2.reserved_generations == 1
+    pool.release_slot(lru_lease)
+    assert s2.reserved_generations == 0
 
     # Rate-limit failover puts alt1 in cooldown and routes to main
     next_alias = await pool.try_failover("alt1", "rate_limited")

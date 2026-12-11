@@ -199,7 +199,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | --- | --- | --- |
 | `mask_text(text)` | 即将进入内置本机路径遮蔽的文本 | 遮蔽后的文本 |
 | `filter_section(section)` | 系统指令的每一段 | 直接采用的替换文本；返回 `None` 则沿用内置清洗 |
-| `filter_message(text, *, role, view)` | 内置清洗前的每条消息（`view` 为 `full` / `latest` / `compact` / `title`） | 过滤后的文本 |
+| `filter_message(text, *, role, view)` | 内置清洗前的每条消息（`view` 为 `full` / `latest` / `title`） | 过滤后的文本 |
 
 </details>
 

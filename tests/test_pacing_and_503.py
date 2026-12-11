@@ -12,7 +12,6 @@ from gemini_webapi.exceptions import APIError, TemporarilyBlockedError
 import httpx
 import pytest
 
-from app import generation
 from app.__main__ import _build_pool_from_payload
 from app.errors import UpstreamError
 from app.gemini_service import SessionState
@@ -31,12 +30,6 @@ PRO_MODELS = (MODEL_COMMON, MODEL_PRO)
 
 def _output(text: str) -> SimpleNamespace:
     return SimpleNamespace(text=text, thoughts="", images=[], videos=[], media=[])
-
-
-class _FakeChat:
-    def __init__(self, cid: str) -> None:
-        self.cid = cid
-        self.metadata = [cid]
 
 
 class _PacingMockClient:
@@ -72,9 +65,6 @@ class _PacingMockClient:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        return _FakeChat(f"{self.alias}-chat")
-
     async def close(self) -> None:
         return None
 
@@ -96,11 +86,11 @@ class _PacingMockClient:
         finally:
             self.in_flight -= 1
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking):
         step = await self._run_step()
         return _output(step[-1])
 
-    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content_stream(self, prompt, *, model, temporary, extended_thinking):
         step = await self._run_step()
         for item in step:
             if isinstance(item, BaseException):
@@ -128,26 +118,12 @@ def _make_pool(
     return pool, events, clients
 
 
-def _bundle(*, prefix_key: str = "") -> PromptBundle:
-    if prefix_key:
-        return PromptBundle(
-            prompt="FULL PROMPT",
-            minimal_prompt="MINIMAL PROMPT",
-            delta_prompt="DELTA ONLY",
-            prefix_key=prefix_key,
-        )
-    return PromptBundle(prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT")
+def _bundle() -> PromptBundle:
+    return PromptBundle(prompt="FULL PROMPT")
 
 
 def _tools() -> ToolContext:
-    return ToolContext(specs=[], choice=ToolChoice(), read_target=None)
-
-
-@pytest.fixture(autouse=True)
-def _clean_chat_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
+    return ToolContext(specs=[], choice=ToolChoice())
 
 
 # ---- 1. Single-account serialization + min_interval_s pacing ----
@@ -438,10 +414,10 @@ def test_503_never_shrinks_or_overwrites_1155_renew_cooldown(monkeypatch):
     assert "建议续期" in pool.last_notice
 
 
-# ---- 6. 503 stale-chat exclusion & single-hop failover anti-amplification ----
+# ---- 6. 503 single-hop failover anti-amplification ----
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_503_skips_stale_chat_retry_and_fails_over_at_most_once(stream: bool):
+async def test_503_fails_over_at_most_once_without_same_account_retry(stream: bool):
     pool, events, _ = _make_pool(
         [
             ("alt1", [APIError("overload", status_code=503)]),
@@ -452,19 +428,18 @@ async def test_503_skips_stale_chat_retry_and_fails_over_at_most_once(stream: bo
         load_balance=False,
         backoff_503_base_s=10.0,
     )
-    generation._CHAT_CACHE[("alt1", MODEL_COMMON, "pk-503")] = _FakeChat("cached-alt1")
 
     with pytest.raises(UpstreamError) as exc:
         if stream:
-            async for _ in stream_generation(pool, MODEL_COMMON, _bundle(prefix_key="pk-503"), _tools(), [False], diag={}):
+            async for _ in stream_generation(pool, MODEL_COMMON, _bundle(), _tools(), [False], diag={}):
                 pass
         else:
-            await run_generation(pool, MODEL_COMMON, _bundle(prefix_key="pk-503"), _tools(), diag={})
+            await run_generation(pool, MODEL_COMMON, _bundle(), _tools(), diag={})
 
     assert exc.value.status_code == 503
     assert exc.value.code == "upstream_overloaded"
     assert (exc.value.retry_after or 0) >= 10
-    # Must NOT resend full prompt on alt1, and must NOT cascade beyond 1 failover hop to main.
+    # Must NOT resend on alt1, and must NOT cascade beyond 1 failover hop to main.
     assert [alias for alias, _ in events] == ["alt1", "alt2"]
     assert pool.get_slot("alt1").needs_renew is False
     assert pool.get_slot("alt2").needs_renew is False

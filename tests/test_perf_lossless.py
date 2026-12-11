@@ -32,7 +32,6 @@ from gemini_webapi.client import POST_COMPLETE_IDLE_S, STREAM_EXIT_TAIL_TIMEOUT,
 from gemini_webapi.constants import COOKIE_1PSID, COOKIE_1PSIDTS
 from gemini_webapi.types.candidate import Candidate, IncrementalHtmlUnescaper
 from gemini_webapi.utils import parsing as parsing_mod
-from gemini_webapi.utils.local_transport import set_extra_cookies
 from gemini_webapi.utils.parsing import StreamingFrameParser
 
 
@@ -367,23 +366,26 @@ def test_incremental_guard_catches_split_rollback_and_rotated_secrets():
     with pytest.raises(ValueError, match="Credential-shaped"):
         guard4.check(pool, safe_before_rot + " more")
 
-    # Case E: Global extra cookies change detected via version bump
-    set_extra_cookies({"__Secure-OSID": "synthetic-global-osid-12345"})
-    try:
-        s3 = GeminiService(None, alias="solo")
-        s3.client = SimpleNamespace(access_token="solo-tok", cookies=httpx.Cookies())
-        s3.state = SessionState.ACTIVE
-        with pytest.raises(ValueError, match="Credential-shaped"):
-            s3.guard_output("leak synthetic-global-osid-12345 here")
-    finally:
-        set_extra_cookies(None)
+    # Case E: Per-instance extra cookies change detected live without leaking across accounts
+    s3 = GeminiService(None, alias="solo")
+    s3.client = SimpleNamespace(access_token="solo-tok", cookies=httpx.Cookies())
+    s3.state = SessionState.ACTIVE
+    s3.refresh_secret_cache()
+    s3._extra_cookies = {"__Secure-OSID": "synthetic-inst-osid-12345"}
+    with pytest.raises(ValueError, match="Credential-shaped"):
+        s3.guard_output("leak synthetic-inst-osid-12345 here")
+    # Unrelated account instance does not inherit s3's extra cookies
+    s4 = GeminiService(None, alias="other")
+    s4.client = SimpleNamespace(access_token="other-tok", cookies=httpx.Cookies())
+    s4.state = SessionState.ACTIVE
+    s4.guard_output("no leak synthetic-inst-osid-12345 on unrelated account")
 
 
 # ---- 6. Tool fence incremental cursor in chat_frames ----
 
 async def _collect_sse_frames(chunks: list[str], *, final_text: str | None = None, tool_calls=None):
     resolved = SimpleNamespace(served_name="gemini-4-hydrogen")
-    tools = ToolContext(specs=[ToolSpec(name="read")], choice=ToolChoice("auto"), read_target=None)
+    tools = ToolContext(specs=[ToolSpec(name="read")], choice=ToolChoice("auto"))
 
     async def _upstream():
         for ch in chunks:
@@ -468,7 +470,7 @@ async def test_chat_frames_leading_whitespace_brace_holds_immediately():
 
 async def test_chat_frames_emits_reasoning_placeholder_immediately():
     resolved = SimpleNamespace(served_name="gemini-4-hydrogen")
-    tools = ToolContext(specs=[], choice=ToolChoice("none"), read_target=None)
+    tools = ToolContext(specs=[], choice=ToolChoice("none"))
 
     async def _upstream():
         yield (generation.GenerationResult("ok", resolved), True)
@@ -488,7 +490,7 @@ async def test_chat_frames_emits_reasoning_placeholder_immediately():
     assert openai_api.REASONING_PLACEHOLDER == "哈基米思考中…\n"
 
 
-# ---- 7. Inbound local_boundary: orjson, lone surrogates, clean_text, read_target ----
+# ---- 7. Inbound local_boundary: orjson, lone surrogates, clean_text ----
 
 async def test_local_boundary_surrogates_nul_and_non_finite_json():
     token = secrets.token_hex(32)
@@ -528,57 +530,16 @@ async def test_local_boundary_surrogates_nul_and_non_finite_json():
         assert resp.status_code == 400
 
 
-def test_validate_call_item_skips_decode_when_read_target_none(monkeypatch):
+def test_validate_call_item_skips_json_decode(monkeypatch):
     def _forbid(*args, **kwargs):
-        raise AssertionError("decode_json must be skipped when read_target is None")
+        raise AssertionError("decode_json must not run during validate_call_item")
 
     monkeypatch.setattr(local_boundary, "decode_json", _forbid)
     call = {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"ls"}'}}
-    assert local_boundary.validate_call_item(call, read_target=None) == "c1"
+    assert local_boundary.validate_call_item(call) == "c1"
 
 
-# ---- 8. PromptBundle lazy evaluation & GPOOL_PROMPT_FILTER keyed LRU caching ----
-
-def test_prompt_bundle_lazy_properties_not_evaluated_eagerly(monkeypatch):
-    called = {"digest": 0, "delta": 0}
-    orig_digest = translation._turn_digest
-    orig_delta = translation._extract_trailing_delta
-
-    def _spy_digest(msgs):
-        called["digest"] += 1
-        return orig_digest(msgs)
-
-    def _spy_delta(msgs):
-        called["delta"] += 1
-        return orig_delta(msgs)
-
-    monkeypatch.setattr(translation, "_turn_digest", _spy_digest)
-    monkeypatch.setattr(translation, "_extract_trailing_delta", _spy_delta)
-
-    msgs = [
-        {"role": "system", "content": "Workspace instructions"},
-        {"role": "user", "content": "Turn 1"},
-        {"role": "assistant", "content": "Reply 1"},
-        {"role": "user", "content": "Turn 2"},
-    ]
-    bundle = translation.messages_to_prompt(msgs)
-    assert bundle.prompt
-    assert called == {"digest": 0, "delta": 0}
-    assert bundle._minimal_prompt is None
-    assert bundle._full_key is None
-    assert bundle._delta_prompt is None
-
-    # Accessing properties lazily computes exact values once and caches them
-    assert bundle.delta_prompt == "[User]\nTurn 2"
-    assert len(bundle.prefix_key) == 24
-    assert called["delta"] == 1
-    _ = bundle.delta_prompt
-    assert called["delta"] == 1  # cached!
-
-    assert len(bundle.full_key) == 24
-    assert called["digest"] == 2  # once inside _extract_trailing_delta + once for full_key
-    _ = bundle.full_key
-    assert called["digest"] == 2  # cached!
+# ---- 8. GPOOL_PROMPT_FILTER keyed LRU caching ----
 
 
 def test_prompt_filter_uses_keyed_lru_caches_and_invalidates_on_edit(monkeypatch, tmp_path):

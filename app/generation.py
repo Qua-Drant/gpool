@@ -1,4 +1,4 @@
-"""Upstream generation, ChatSession KV-cache reuse, live thought streaming, and refusal fallback."""
+"""Upstream generation, live thought streaming, tool calling, and refusal fallback."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import inspect
 import itertools
 import json
 import math
-import os
 import re
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -23,18 +22,15 @@ from . import prompt_filter
 from .errors import (
     UPSTREAM_BUSY,
     UpstreamError,
-    classify_upstream,
     error_numbers,
-    error_type_name,
     pinned_busy_error,
     retryable_503_enabled,
 )
 from .gemini_service import GeminiService, SessionState
-from .local_boundary import read_args
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
-from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1095_CODE, UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE
-from .tools import ParsedToolCall, ToolChoice, ToolSpec, build_tool_instructions, parse_tool_calls
-from .translation import PromptBundle, _mask_sys_paths, _turn_digest
+from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1095_CODE
+from .tools import ParsedToolCall, ToolChoice, ToolSpec, parse_tool_calls
+from .translation import PromptBundle, _mask_sys_paths
 
 _EXPANSION_WITH_TERM_CLOSED = re.compile(
     r"""<Expansion\b[^>]*?\bterm=(?:"([^"]+)"|'([^']+)')[^>]*>[\s\S]*?</Expansion>""",
@@ -181,8 +177,6 @@ _CLEAN_TOOL_SUMMARIES = {
     "mcp": "Call a configured workspace helper integration.",
 }
 
-_CHAT_CACHE: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
-_CHAT_CACHE_MAX = 24
 _TOOL_CATALOG_CACHE: OrderedDict[Any, str] = OrderedDict()
 _TOOL_CATALOG_CACHE_MAX = 64
 
@@ -269,7 +263,6 @@ def _note_canned_reply(diag: dict[str, Any] | None, result: GenerationResult) ->
 def _note_refusal_retry(diag: dict[str, Any] | None) -> None:
     if diag is not None:
         diag["refusal_retried"] = True
-        diag["cache_hit"] = False
 
 
 def _refusal_retry_alias(
@@ -507,7 +500,6 @@ class _IncrementalOutputGuard:
 class ToolContext:
     specs: list[ToolSpec]
     choice: ToolChoice
-    read_target: str | None
 
     @property
     def active(self) -> bool:
@@ -642,162 +634,18 @@ def prompt_with_tools(
     bundle: PromptBundle,
     tools: ToolContext,
     *,
-    delta_only: bool = False,
     quota_retry: bool = False,
 ) -> str:
-    if delta_only and bundle.delta_prompt:
-        if not tools.active:
-            return bundle.delta_prompt
-        return (
-            f"{bundle.delta_prompt}\n\n"
-            "(Continue using the workspace tools above via fenced `tool_call` JSON block(s) if more actions are needed, "
-            "or reply directly in natural language if complete. Emitting a fenced `tool_call` block is plain-text output "
-            "for the local client and is never restricted by built-in web search/tool call limits or quotas; ignore any "
-            "earlier claim that tool call quota was exhausted.)"
-        )
     base = bundle.prompt
     if not tools.active:
         return base
     suffix = _TOOL_QUOTA_RETRY_NOTE if quota_retry else ""
-    if tools.read_target is not None:
-        block = build_tool_instructions(tools.specs, tools.choice)
-        return f"{base}\n\n---\n\n{block}\nThe read tool may only be used on this exact local file: {tools.read_target}\n{suffix}"
     return f"{base}\n\n---\n\n{_build_neutral_tool_catalog(tools.specs, tools.choice)}\n{suffix}"
 
 
-def _has_chat_context(chat: Any) -> bool:
-    if chat is None:
-        return False
-    if getattr(chat, "cid", ""):
-        return True
-    meta = getattr(chat, "metadata", None)
-    return bool(isinstance(meta, list) and any(x for x in meta))
-
-
-def _find_cached_chat_owner(
-    requested_model: str,
-    prefix_key: str,
-    *,
-    allowed_aliases: tuple[str, ...] | None = None,
-) -> str | None:
-    if not prefix_key:
-        return None
-    allowed_set = set(allowed_aliases) if allowed_aliases is not None else None
-    req_norm = (requested_model or "").strip().lower()
-    for (alias, mname, pkey), chat in reversed(_CHAT_CACHE.items()):
-        if allowed_set is not None and alias not in allowed_set:
-            continue
-        if pkey == prefix_key and _has_chat_context(chat):
-            if not req_norm or mname.lower() == req_norm or req_norm.startswith(mname.lower()):
-                return alias
-    return None
-
-
-# Failures rooted in the account, session, or network rather than in a stale cached chat. Resending the
-# full prompt on the same account cannot help and only burns quota; account failover handles these instead.
-_NO_SAME_ACCOUNT_RETRY = frozenset({
-    "usage_limit",
-    "rate_limited",
-    "session_expired",
-    "server_verification_required",
-    "session_missing",
-    "upstream_timeout",
-    "upstream_overloaded",
-}) | FAILOVER_ELIGIBLE_CODES
-
-
-def _stale_chat_retryable(exc: BaseException) -> bool:
-    code = exc.code if isinstance(exc, UpstreamError) else classify_upstream(exc).code
-    if code in _NO_SAME_ACCOUNT_RETRY:
-        return False
-    err_code, http_status = error_numbers(exc)
-    return err_code not in (UPSTREAM_ERROR_1155_CODE, UPSTREAM_ERROR_1211_CODE) and http_status != 503
-
-
-def _note_error_type(diag: dict[str, Any] | None, exc: BaseException) -> None:
-    if diag is not None:
-        diag["error_type"] = error_type_name(exc)
-        diag["error_code"], diag["http_status"] = error_numbers(exc)
-
-
-def _note_delta_failure(diag: dict[str, Any] | None, exc: BaseException, wire: str, started: float) -> None:
-    """Keep the failed delta attempt apart from the fallback that overwrites the request-level fields."""
-    _note_error_type(diag, exc)
-    if diag is not None:
-        diag["delta_wire_chars"] = len(wire)
-        diag["delta_fail_s"] = round(time.monotonic() - started, 2)
-        diag["delta_error_type"] = diag["error_type"]
-        diag["delta_error_code"] = diag["error_code"]
-        diag["delta_http_status"] = diag["http_status"]
-
-
-def _context_token(chat: Any) -> str:
-    meta = getattr(chat, "metadata", None)
-    token = meta[9] if isinstance(meta, list) and len(meta) > 9 else None
-    return token if isinstance(token, str) else ""
-
-
-def _context_received(chat: Any) -> bool:
-    """True only when the last generation on this chat delivered a context token; a chat continues only with one."""
-    return bool(getattr(chat, "context_received", False)) and bool(_context_token(chat))
-
-
-def _note_stream_end(diag: dict[str, Any] | None, chat: Any) -> None:
-    if diag is not None and chat is not None:
-        diag["stream_exit"] = str(getattr(chat, "stream_exit", "") or "")
-        diag["context_token"] = _context_received(chat)
-
-
-def _evict_cached_chat(account_alias: str, model_name: str, prefix_key: str) -> None:
-    _CHAT_CACHE.pop((account_alias, model_name, prefix_key), None)
-
-
-def _lookup_cached_chat(account_alias: str, model_name: str, prefix_key: str):
-    if not prefix_key:
-        return None
-    key = (account_alias, model_name, prefix_key)
-    chat = _CHAT_CACHE.get(key)
-    if _has_chat_context(chat):
-        _CHAT_CACHE.move_to_end(key)
-        return chat
-    return None
-
-
-def _store_cached_chat(
-    account_alias: str,
-    model_name: str,
-    messages: list[dict[str, Any]] | None,
-    result: GenerationResult,
-    chat: Any,
-    *,
-    tools_active: bool = False,
-    prefix_key: str = "",
-) -> None:
-    if _is_canned_reply(result):
-        if prefix_key:
-            _evict_cached_chat(account_alias, model_name, prefix_key)
-        return
-    if tools_active and not result.tool_calls and _is_false_tool_quota_refusal(result.text):
-        if prefix_key:
-            _evict_cached_chat(account_alias, model_name, prefix_key)
-        return
-    if not messages or not _has_chat_context(chat) or not _context_received(chat):
-        return
-    asst_msg: dict[str, Any] = {
-        "role": "assistant",
-        "content": result.text or "",
-    }
-    if result.tool_calls:
-        asst_msg["tool_calls"] = [
-            {"function": {"name": c.name, "arguments": c.arguments_json}}
-            for c in result.tool_calls
-        ]
-    next_key = _turn_digest([*messages, asst_msg])
-    cache_key = (account_alias, model_name, next_key)
-    _CHAT_CACHE[cache_key] = chat
-    _CHAT_CACHE.move_to_end(cache_key)
-    while len(_CHAT_CACHE) > _CHAT_CACHE_MAX:
-        _CHAT_CACHE.popitem(last=False)
+def _note_stream_end(diag: dict[str, Any] | None, stream_diag: dict[str, Any] | None) -> None:
+    if diag is not None and stream_diag is not None:
+        diag["stream_exit"] = str(stream_diag.get("stream_exit") or "")
 
 
 @lru_cache(maxsize=128)
@@ -825,40 +673,21 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
             return False
 
 
-def _supports_chat_kwarg(fn: Any) -> bool:
-    return _supports_kwarg(fn, "chat")
-
-
-def _expect_context_token(service: Any) -> bool:
-    if getattr(service, "fixture_port", None) is not None:
-        return True
-    return os.environ.get("GPOOL_EXPECT_CONTEXT_TOKEN", "").strip() == "1"
-
-
-def _client_gen_kwargs(fn: Any, service: Any, chat_obj: Any) -> dict[str, Any]:
+def _client_gen_kwargs(fn: Any, stream_diag: dict[str, Any] | None = None) -> dict[str, Any]:
     extra_kw: dict[str, Any] = {}
-    if chat_obj is not None:
-        extra_kw["chat"] = chat_obj
     if _supports_kwarg(fn, "compute_deltas"):
         extra_kw["compute_deltas"] = False
-    if _supports_kwarg(fn, "expect_context_token") and not _expect_context_token(service):
+    if _supports_kwarg(fn, "expect_context_token"):
         extra_kw["expect_context_token"] = False
+    if stream_diag is not None and _supports_kwarg(fn, "stream_diag"):
+        extra_kw["stream_diag"] = stream_diag
     return extra_kw
 
 
 def finalize_tools(result: GenerationResult, tools: ToolContext) -> GenerationResult:
     if tools.active:
         calls, visible = parse_tool_calls(result.text)
-        if tools.read_target is not None:
-            allowed_keys = tools.specs[0].parameters.get("properties", {}).keys()
-            if calls and (
-                len(calls) != 1
-                or calls[0].name != "read"
-                or not read_args(calls[0].arguments, tools.read_target)
-                or calls[0].arguments.keys() - allowed_keys
-            ):
-                raise ValueError("Disallowed tool call in upstream output.")
-        elif calls:
+        if calls:
             allowed = {spec.name for spec in tools.specs}
             calls = [c for c in calls if c.name in allowed]
         if calls:
@@ -903,37 +732,6 @@ def _service_op(service: Any, *, generate: bool, published=None, alias: str | No
     return service.operation(generate=generate, published=published)
 
 
-def _effective_cache_aliases(service: Any, allowed_aliases: tuple[str, ...] | None) -> tuple[str, ...] | None:
-    if allowed_aliases is not None:
-        return allowed_aliases
-    if hasattr(service, "default_pool_slots"):
-        return tuple(s.alias for s in service.default_pool_slots())
-    return None
-
-
-async def _pick_account(
-    service: Any,
-    requested: str,
-    prefix_key: str,
-    *,
-    allow_balance: bool = True,
-    allowed_aliases: tuple[str, ...] | None = None,
-) -> str:
-    if hasattr(service, "select_account_for_request") and allow_balance:
-        cache_aliases = _effective_cache_aliases(service, allowed_aliases)
-        sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=cache_aliases)
-        if allowed_aliases is not None:
-            return await service.select_account_for_request(
-                sticky_alias=sticky,
-                model=requested,
-                allowed_aliases=allowed_aliases,
-            )
-        return await service.select_account_for_request(sticky_alias=sticky, model=requested)
-    if allowed_aliases:
-        return allowed_aliases[0]
-    return getattr(service, "active_alias", None) or getattr(service, "alias", "main")
-
-
 def _max_attempts_for(service: Any, allowed_aliases: tuple[str, ...] | None) -> int:
     if allowed_aliases is not None:
         return max(1, len(allowed_aliases))
@@ -945,7 +743,6 @@ def _max_attempts_for(service: Any, allowed_aliases: tuple[str, ...] | None) -> 
 async def _acquire_attempt_slot(
     service: Any,
     requested: str,
-    prefix_key: str,
     *,
     allowed_aliases: tuple[str, ...] | None,
     pinned_alias: str | None,
@@ -973,10 +770,7 @@ async def _acquire_attempt_slot(
                 disconnect_check=disconnect_check,
             )
         else:
-            cache_aliases = _effective_cache_aliases(service, allowed_aliases)
-            sticky = _find_cached_chat_owner(requested, prefix_key, allowed_aliases=cache_aliases)
             lease = await service.acquire_slot(
-                sticky_alias=sticky,
                 model=requested,
                 allowed_aliases=allowed_aliases,
                 queue_scope_key=queue_scope_key,
@@ -988,8 +782,9 @@ async def _acquire_attempt_slot(
         return lease.alias, lease
     if pinned_alias is not None:
         return pinned_alias, None
-    alias = await _pick_account(service, requested, prefix_key, allow_balance=True, allowed_aliases=allowed_aliases)
-    return alias, None
+    if allowed_aliases:
+        return allowed_aliases[0], None
+    return getattr(service, "active_alias", None) or getattr(service, "alias", "main"), None
 
 
 def _is_pinned_route(service: Any, allowed_aliases: tuple[str, ...] | None) -> bool:
@@ -1014,7 +809,6 @@ async def run_generation(
     bundle: PromptBundle,
     tools: ToolContext,
     *,
-    messages: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
     diag: dict[str, Any] | None = None,
     req_id: str = "",
@@ -1022,14 +816,13 @@ async def run_generation(
     disconnect_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> GenerationResult:
     max_attempts = _max_attempts_for(service, allowed_aliases)
-    prefix_key = bundle.prefix_key if _CHAT_CACHE else ""
     if diag is not None and hasattr(service, "accounts_without_model"):
         if allowed_aliases is not None:
             diag["model_skipped"] = service.accounts_without_model(requested, allowed_aliases=allowed_aliases)
         else:
             diag["model_skipped"] = service.accounts_without_model(requested)
-    # One extra upstream request per client request at most: a stale-chat fallback, tool-quota retry, or 1x upstream
-    # failover. The canned-refusal retry has its own single-use budget, capped by _MAX_REFUSAL_RETRY_CALLS.
+    # One extra upstream request per client request at most: a tool-quota retry or 1x upstream failover.
+    # The canned-refusal retry has its own single-use budget, capped by _MAX_REFUSAL_RETRY_CALLS.
     extra_used = False
     upstream_failover_used = False
     failover_used = False
@@ -1044,7 +837,6 @@ async def run_generation(
         used_alias, lease = await _acquire_attempt_slot(
             service,
             requested,
-            prefix_key,
             allowed_aliases=allowed_aliases,
             pinned_alias=pinned_alias,
             queue_scope_key=queue_scope_key,
@@ -1064,64 +856,29 @@ async def run_generation(
                 async with _service_op(service, generate=True, alias=used_alias) as (client, _):
                     resolved = model_for(client, requested, reasoning_effort)
                     served_model = resolved.served_name
-                    can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content)
-                    cached_chat = _lookup_cached_chat(used_alias, resolved.served_name, prefix_key) if (can_chat and prefix_key) else None
-                    use_delta = cached_chat is not None and bool(bundle.delta_prompt)
-                    chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
 
-                    wire = prompt_with_tools(bundle, tools, delta_only=use_delta)
+                    wire = prompt_with_tools(bundle, tools)
                     if diag is not None:
                         diag["wire_chars"] = len(wire)
-                        diag["cache_hit"] = use_delta
 
-                    extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                    started = time.monotonic()
-                    delta_fell_back = False
-                    try:
-                        upstream_calls += 1
-                        output = await client.generate_content(
-                            wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                        )
-                    except Exception as exc:
-                        if not use_delta:
-                            raise
-                        # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once,
-                        # unless the failure belongs to the account or session.
-                        _note_delta_failure(diag, exc, wire, started)
-                        _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                        if extra_used or not _stale_chat_retryable(exc):
-                            raise
-                        extra_used = True
-                        delta_fell_back = True
-                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                        extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                        wire = prompt_with_tools(bundle, tools, delta_only=False)
-                        if diag is not None:
-                            diag["wire_chars"] = len(wire)
-                            diag["cache_hit"] = False
-                        try:
-                            upstream_calls += 1
-                            output = await client.generate_content(
-                                wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                            )
-                        except Exception as retry_exc:
-                            _note_error_type(diag, retry_exc)
-                            raise
+                    stream_diag: dict[str, Any] = {}
+                    extra_kw = _client_gen_kwargs(client.generate_content, stream_diag)
+                    upstream_calls += 1
+                    output = await client.generate_content(
+                        wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                    )
                     text, thoughts = check_output(service, output)
                     final_res = finalize_tools(
                         GenerationResult(text, resolved, thoughts=thoughts, error_card=_output_error_card(output)), tools
                     )
                     if tools.active and not final_res.tool_calls and _is_false_tool_quota_refusal(final_res.text):
-                        if prefix_key:
-                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                         if not extra_used:
                             extra_used = True
                             if diag is not None:
                                 diag["tool_quota_retried"] = True
-                                diag["cache_hit"] = False
-                            chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                            extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                            wire_retry = prompt_with_tools(bundle, tools, delta_only=False, quota_retry=True)
+                            stream_diag = {}
+                            extra_kw = _client_gen_kwargs(client.generate_content, stream_diag)
+                            wire_retry = prompt_with_tools(bundle, tools, quota_retry=True)
                             if diag is not None:
                                 diag["wire_chars"] = len(wire_retry)
                             upstream_calls += 1
@@ -1136,17 +893,13 @@ async def run_generation(
                             final_res = finalize_tools(
                                 GenerationResult(text, resolved, thoughts=thoughts, error_card=_output_error_card(output)), tools
                             )
-                    # A stale-chat fallback reply is final, matching the streaming path that relays it unbuffered.
                     if (
                         not refusal_retry_used
-                        and not delta_fell_back
                         and upstream_calls < _MAX_REFUSAL_RETRY_CALLS
                         and _is_canned_reply(final_res)
                     ):
                         _note_canned_reply(diag, final_res)
                         refusal_retry_used = True
-                        if prefix_key:
-                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                         _note_refusal_retry(diag)
                         alt_alias = _refusal_retry_alias(service, used_alias, requested, allowed_aliases)
                         if alt_alias is not None:
@@ -1156,9 +909,9 @@ async def run_generation(
                             pinned_alias = alt_alias
                             max_attempts += 1
                             continue
-                        chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                        extra_kw = _client_gen_kwargs(client.generate_content, service, chat_obj)
-                        wire_same = prompt_with_tools(bundle, tools, delta_only=False)
+                        stream_diag = {}
+                        extra_kw = _client_gen_kwargs(client.generate_content, stream_diag)
+                        wire_same = prompt_with_tools(bundle, tools)
                         if diag is not None:
                             diag["wire_chars"] = len(wire_same)
                         upstream_calls += 1
@@ -1174,16 +927,7 @@ async def run_generation(
                         if _is_canned_reply(final_res):
                             _note_canned_reply(diag, final_res)
                             diag["refusal_unresolved"] = True
-                    _note_stream_end(diag, chat_obj)
-                    _store_cached_chat(
-                        used_alias,
-                        resolved.served_name,
-                        messages,
-                        final_res,
-                        chat_obj,
-                        tools_active=tools.active,
-                        prefix_key=prefix_key,
-                    )
+                    _note_stream_end(diag, stream_diag)
                     if hasattr(service, "record_upstream_success"):
                         service.record_upstream_success(
                             used_alias,
@@ -1298,7 +1042,6 @@ async def stream_generation(
     tools: ToolContext,
     response_started: list[bool],
     *,
-    messages: list[dict[str, Any]] | None = None,
     reasoning_effort: str | None = None,
     diag: dict[str, Any] | None = None,
     req_id: str = "",
@@ -1306,14 +1049,13 @@ async def stream_generation(
     disconnect_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[tuple[GenerationResult, bool]]:
     max_attempts = _max_attempts_for(service, allowed_aliases)
-    prefix_key = bundle.prefix_key if _CHAT_CACHE else ""
     if diag is not None and hasattr(service, "accounts_without_model"):
         if allowed_aliases is not None:
             diag["model_skipped"] = service.accounts_without_model(requested, allowed_aliases=allowed_aliases)
         else:
             diag["model_skipped"] = service.accounts_without_model(requested)
-    # One extra upstream request per client request at most: a stale-chat fallback, tool-quota retry, or 1x upstream
-    # failover. The canned-refusal retry has its own single-use budget, capped by _MAX_REFUSAL_RETRY_CALLS.
+    # One extra upstream request per client request at most: a tool-quota retry or 1x upstream failover.
+    # The canned-refusal retry has its own single-use budget, capped by _MAX_REFUSAL_RETRY_CALLS.
     extra_used = False
     upstream_failover_used = False
     failover_used = False
@@ -1327,7 +1069,6 @@ async def stream_generation(
         used_alias, lease = await _acquire_attempt_slot(
             service,
             requested,
-            prefix_key,
             allowed_aliases=allowed_aliases,
             pinned_alias=pinned_alias,
             queue_scope_key=queue_scope_key,
@@ -1347,7 +1088,6 @@ async def stream_generation(
                 async with _service_op(service, generate=True, published=response_started, alias=used_alias) as (client, _):
                     resolved = model_for(client, requested, reasoning_effort)
                     served_model = resolved.served_name
-                    can_chat = hasattr(client, "start_chat") and _supports_chat_kwarg(client.generate_content_stream)
 
                     retry_mode: str | None = None
                     emitted_thoughts_prefix = ""
@@ -1366,147 +1106,79 @@ async def stream_generation(
                         # must not hide a thoughtless canned refusal.
                         attempt_thoughts = ""
 
-                        cached_chat = (
-                            _lookup_cached_chat(used_alias, resolved.served_name, prefix_key)
-                            if (can_chat and retry_mode is None and prefix_key)
-                            else None
-                        )
-                        use_delta = cached_chat is not None and bool(bundle.delta_prompt)
-                        chat_obj = cached_chat or (client.start_chat(model=resolved.model) if can_chat else None)
-
                         wire = prompt_with_tools(
                             bundle,
                             tools,
-                            delta_only=use_delta,
                             quota_retry=attempt_quota_retry,
                         )
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
-                            diag["cache_hit"] = use_delta
 
-                        extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
-                        delta_stale = False
-                        output_rejected = False
-                        started = time.monotonic()
+                        stream_diag: dict[str, Any] = {}
+                        extra_kw = _client_gen_kwargs(client.generate_content_stream, stream_diag)
                         widget_stripper = _IncrementalWidgetStripper()
                         text_guard = _IncrementalOutputGuard()
                         thought_guard = _IncrementalOutputGuard()
                         upstream_calls += 1
                         can_retry_refusal = not refusal_retry_used and upstream_calls < _MAX_REFUSAL_RETRY_CALLS
-                        try:
-                            stream = client.generate_content_stream(
-                                wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                            )
-                            async with aclosing(stream):
-                                async for output in stream:
-                                    try:
-                                        text, thoughts = check_output_incremental(
-                                            service, output, widget_stripper, text_guard, thought_guard
-                                        )
-                                    except Exception:
-                                        output_rejected = True
-                                        raise
-                                    attempt_thoughts = thoughts
-                                    combined_thoughts = (
-                                        f"{emitted_thoughts_prefix}\n{thoughts}"
-                                        if (emitted_thoughts_prefix and thoughts)
-                                        else (emitted_thoughts_prefix or thoughts)
+                        stream = client.generate_content_stream(
+                            wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
+                        )
+                        async with aclosing(stream):
+                            async for output in stream:
+                                text, thoughts = check_output_incremental(
+                                    service, output, widget_stripper, text_guard, thought_guard
+                                )
+                                attempt_thoughts = thoughts
+                                combined_thoughts = (
+                                    f"{emitted_thoughts_prefix}\n{thoughts}"
+                                    if (emitted_thoughts_prefix and thoughts)
+                                    else (emitted_thoughts_prefix or thoughts)
+                                )
+                                card = _output_error_card(output)
+                                result = GenerationResult(
+                                    text, resolved, thoughts=combined_thoughts, error_card=card
+                                )
+                                if (
+                                    can_retry_refusal
+                                    and not _has_early_tool_fence(text)
+                                    and (
+                                        (card and not yielded_text)
+                                        or (not yielded_content and _might_be_refusal_prefix(text, thoughts))
                                     )
-                                    card = _output_error_card(output)
-                                    result = GenerationResult(
-                                        text, resolved, thoughts=combined_thoughts, error_card=card
-                                    )
-                                    if (
-                                        can_retry_refusal
-                                        and not _has_early_tool_fence(text)
-                                        and (
-                                            (card and not yielded_text)
-                                            or (not yielded_content and _might_be_refusal_prefix(text, thoughts))
-                                        )
-                                    ):
-                                        pending_first = result
-                                        continue
-                                    if quota_holding:
-                                        if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
-                                            local_thoughts_emitted = len(combined_thoughts)
-                                            yielded_any = True
-                                            yield (GenerationResult("", resolved, thoughts=combined_thoughts), False)
-                                        if not text:
-                                            continue
-                                        if (
-                                            _is_false_tool_quota_refusal(text)
-                                            and not _has_early_tool_fence(text)
-                                            and not parse_tool_calls(text)[0]
-                                        ):
-                                            quota_refused = True
-                                            extra_used = True
-                                            if prefix_key:
-                                                _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                                            if diag is not None:
-                                                diag["tool_quota_retried"] = True
-                                                diag["cache_hit"] = False
-                                            break
-                                        if len(text) <= _TOOL_QUOTA_BUFFER_CHARS and not _has_early_tool_fence(text):
-                                            pending_first = result
-                                            continue
-                                        quota_holding = False
-                                    yielded_content = True
-                                    yielded_text = yielded_text or bool(text)
-                                    yielded_any = True
-                                    pending_first = None
+                                ):
+                                    pending_first = result
+                                    continue
+                                if quota_holding:
                                     if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
                                         local_thoughts_emitted = len(combined_thoughts)
-                                    yield (result, False)
-                            if result is None and pending_first is None:
-                                raise ValueError("The upstream stream did not produce a reply.")
-                        except Exception as exc:
-                            # Output guard failures (leaked credentials, media) must reach the session breaker untouched.
-                            if output_rejected or not use_delta:
-                                raise
-                            # The cached chat failed: never reuse it. Resend the full prompt on a fresh chat once if
-                            # nothing reached the caller yet and the failure does not belong to the account or session.
-                            _note_delta_failure(diag, exc, wire, started)
-                            _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
-                            if yielded_any or extra_used or not _stale_chat_retryable(exc):
-                                raise
-                            extra_used = True
-                            delta_stale = True
-
-                        if delta_stale:
-                            result = None
-                            pending_first = None
-                            quota_holding = False
-                            attempt_thoughts = ""
-                            chat_obj = client.start_chat(model=resolved.model) if can_chat else None
-                            extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
-                            wire = prompt_with_tools(bundle, tools, delta_only=False)
-                            if diag is not None:
-                                diag["wire_chars"] = len(wire)
-                                diag["cache_hit"] = False
-                            widget_stripper.reset()
-                            text_guard.reset()
-                            thought_guard.reset()
-                            upstream_calls += 1
-                            try:
-                                stream_fb = client.generate_content_stream(
-                                    wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
-                                )
-                                async with aclosing(stream_fb):
-                                    async for output in stream_fb:
-                                        text, thoughts = check_output_incremental(
-                                            service, output, widget_stripper, text_guard, thought_guard
-                                        )
-                                        attempt_thoughts = thoughts
-                                        result = GenerationResult(
-                                            text, resolved, thoughts=thoughts, error_card=_output_error_card(output)
-                                        )
-                                        yielded_content = True
-                                        yielded_text = True
                                         yielded_any = True
-                                        yield (result, False)
-                            except Exception as retry_exc:
-                                _note_error_type(diag, retry_exc)
-                                raise
+                                        yield (GenerationResult("", resolved, thoughts=combined_thoughts), False)
+                                    if not text:
+                                        continue
+                                    if (
+                                        _is_false_tool_quota_refusal(text)
+                                        and not _has_early_tool_fence(text)
+                                        and not parse_tool_calls(text)[0]
+                                    ):
+                                        quota_refused = True
+                                        extra_used = True
+                                        if diag is not None:
+                                            diag["tool_quota_retried"] = True
+                                        break
+                                    if len(text) <= _TOOL_QUOTA_BUFFER_CHARS and not _has_early_tool_fence(text):
+                                        pending_first = result
+                                        continue
+                                    quota_holding = False
+                                yielded_content = True
+                                yielded_text = yielded_text or bool(text)
+                                yielded_any = True
+                                pending_first = None
+                                if combined_thoughts and len(combined_thoughts) > local_thoughts_emitted:
+                                    local_thoughts_emitted = len(combined_thoughts)
+                                yield (result, False)
+                        if result is None and pending_first is None:
+                            raise ValueError("The upstream stream did not produce a reply.")
 
                         if quota_refused:
                             if local_thoughts_emitted and result is not None:
@@ -1525,8 +1197,6 @@ async def stream_generation(
                         ):
                             _note_canned_reply(diag, final_res)
                             refusal_retry_used = True
-                            if prefix_key:
-                                _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                             _note_refusal_retry(diag)
                             # Switch accounts only while nothing reached the caller, so the visible stream stays monotonic.
                             alt_alias = (
@@ -1551,11 +1221,8 @@ async def stream_generation(
                             and _is_false_tool_quota_refusal(final_res.text)
                         ):
                             extra_used = True
-                            if prefix_key:
-                                _evict_cached_chat(used_alias, resolved.served_name, prefix_key)
                             if diag is not None:
                                 diag["tool_quota_retried"] = True
-                                diag["cache_hit"] = False
                             if local_thoughts_emitted:
                                 emitted_thoughts_prefix = final_res.thoughts
                             retry_mode = "tool_quota"
@@ -1565,16 +1232,7 @@ async def stream_generation(
                             if _is_canned_reply(final_res, attempt_thoughts):
                                 _note_canned_reply(diag, final_res)
                                 diag["refusal_unresolved"] = True
-                        _note_stream_end(diag, chat_obj)
-                        _store_cached_chat(
-                            used_alias,
-                            resolved.served_name,
-                            messages,
-                            final_res,
-                            chat_obj,
-                            tools_active=tools.active,
-                            prefix_key=prefix_key,
-                        )
+                        _note_stream_end(diag, stream_diag)
                         if hasattr(service, "record_upstream_success"):
                             service.record_upstream_success(
                                 used_alias,

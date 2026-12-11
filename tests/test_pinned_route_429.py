@@ -15,7 +15,6 @@ from gemini_webapi.exceptions import APIError
 import httpx
 import pytest
 
-from app import generation
 from app.errors import UpstreamError
 from app.gemini_service import SessionState
 from app.generation import ToolContext, run_generation
@@ -36,12 +35,6 @@ TOKEN = "f" * 64
 
 def _output(text: str) -> SimpleNamespace:
     return SimpleNamespace(text=text, thoughts="", images=[], videos=[], media=[])
-
-
-class _FakeChat:
-    def __init__(self, cid: str) -> None:
-        self.cid = cid
-        self.metadata = [cid]
 
 
 class _UpstreamMock:
@@ -72,13 +65,10 @@ class _UpstreamMock:
                 return m
         raise ValueError(f"unknown model {name}")
 
-    def start_chat(self, *, model):
-        return _FakeChat(f"{self.alias}-chat")
-
     async def close(self) -> None:
         return None
 
-    async def generate_content(self, prompt, *, model, temporary, extended_thinking, chat=None):
+    async def generate_content(self, prompt, *, model, temporary, extended_thinking):
         self.calls += 1
         self.in_flight += 1
         try:
@@ -143,18 +133,11 @@ def _assert_200_or_429(responses: list[httpx.Response]) -> None:
 
 
 def _bundle() -> PromptBundle:
-    return PromptBundle(prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT")
+    return PromptBundle(prompt="FULL PROMPT")
 
 
 def _tools() -> ToolContext:
-    return ToolContext(specs=[], choice=ToolChoice(), read_target=None)
-
-
-@pytest.fixture(autouse=True)
-def _clean_chat_cache():
-    generation._CHAT_CACHE.clear()
-    yield
-    generation._CHAT_CACHE.clear()
+    return ToolContext(specs=[], choice=ToolChoice())
 
 
 # ---- 1. Five concurrent pinned requests against an upstream that only holds two ----

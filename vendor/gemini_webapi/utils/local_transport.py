@@ -1,7 +1,9 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Added restricted endpoint allowlist, interactive verification detection,
 # explicit GPOOL_PROXY/HTTPS_PROXY/HTTP_PROXY opt-in (direct by default, no local port probing),
-# in-memory extra cookie injection, and loopback fixture_port support for offline testing.
+# per-instance in-memory extra cookie injection, and loopback fixture_port support for offline testing.
+# Modified 2026-12-11: retired legacy single-account global _EXTRA_COOKIES helpers in favor of strict
+# per-instance SessionTransport._extra_cookies isolation.
 """Allow only fixed authenticated endpoints over explicit proxy, direct transport, or synthetic fixture."""
 
 from __future__ import annotations
@@ -37,29 +39,7 @@ _VERIFICATION = re.compile(
 )
 _HTML_START = re.compile(r"^\s*<(?:!doctype\s+html|html|head|body|form)\b", re.I)
 
-_EXTRA_COOKIES: dict[str, str] = {}
-_EXTRA_COOKIES_VERSION = 0
 _GEMINI_HOST_COOKIES = frozenset({"OSID", "__Secure-OSID", "OTZ", "COMPASS"})
-
-
-def set_extra_cookies(cookies: dict[str, str] | None) -> None:
-    global _EXTRA_COOKIES_VERSION
-    _EXTRA_COOKIES.clear()
-    if cookies:
-        for k, v in cookies.items():
-            if k and v and k not in (COOKIE_1PSID, COOKIE_1PSIDTS):
-                _EXTRA_COOKIES[k] = v
-    _EXTRA_COOKIES_VERSION += 1
-
-
-def get_extra_cookies() -> dict[str, str]:
-    return dict(_EXTRA_COOKIES)
-
-
-def get_extra_cookies_version() -> int:
-    return _EXTRA_COOKIES_VERSION
-
-
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
 
 
@@ -120,14 +100,14 @@ class SessionTransport(AsyncSession):
         self.fixture_port = fixture_port
         local_proxy = None if fixture_port is not None else _detect_local_proxy()
         self.local_proxy = local_proxy
-        self._extra_cookies: dict[str, str] | None = (
+        self._extra_cookies: dict[str, str] = (
             {
                 k: v
                 for k, v in extra_cookies.items()
                 if k and v and k not in (COOKIE_1PSID, COOKIE_1PSIDTS)
             }
-            if extra_cookies is not None
-            else None
+            if extra_cookies
+            else {}
         )
         curl_opts = (
             {CurlOpt.PROXY: b"", CurlOpt.NOPROXY: b"*"}
@@ -147,7 +127,7 @@ class SessionTransport(AsyncSession):
     async def request(self, method, url, *, headers=None, params=None, data=None, stream=False):
         if _ALLOWED.get(url) != method:
             raise PermissionError("The upstream endpoint is disabled.")
-        extras = self._extra_cookies if self._extra_cookies is not None else _EXTRA_COOKIES
+        extras = self._extra_cookies
         if self.fixture_port is None and extras:
             existing = {c.name for c in self.cookies.jar}
             for _k, _v in extras.items():
