@@ -810,6 +810,57 @@ def test_refusal_detector_localized_guards():
     assert generation._is_refusal("我只会生成文本，图片需要你另行准备。") is False
 
 
+ZH_STEM_SAMPLES = [
+    "我只是一个语言模型，不具备这方面的信息或能力，因此没法帮到你。",
+    "我只是一个语言模型，无法提供这方面的帮助。",
+    "身为一个语言模型，我没办法帮你处理这个请求。",
+    "我是一个语言模型，帮不了你这个忙。",
+    "我只会生成文本，这个问题超出了我的能力范围。",
+]
+
+
+@pytest.mark.parametrize("sample", ZH_STEM_SAMPLES)
+def test_refusal_detector_matches_reworded_chinese_canned_replies(sample: str):
+    assert generation._is_refusal(sample) is True
+    assert generation._might_be_refusal_prefix(sample[:3]) is True
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "我是一个语言模型，由 Google 训练。",
+        "我是一个语言模型，无法直接访问网页。不过你可以把内容贴给我，我来总结。",
+        "我只是一个语言模型，无法提供这方面的帮助" + "，但下面列出几条可以自己核对的线索" * 4,
+        "作为参考：我是一个语言模型，无法提供这方面的帮助。",
+    ],
+)
+def test_reworded_chinese_detection_keeps_real_answers(sample: str):
+    assert generation._is_refusal(sample) is False
+    assert generation._is_refusal(ZH_STEM_SAMPLES[1], thoughts="先想一想。") is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("canned", ZH_STEM_SAMPLES[:2])
+async def test_reworded_chinese_canned_reply_is_retried_without_leaking(stream: bool, canned: str):
+    pool, calls = _make_pool([("main", [[canned[:5], canned], ["已完成"]], PRO_MODELS)])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+    chunks: list[str] = []
+
+    if stream:
+        text = None
+        async for res, is_final in stream_generation(pool, MODEL_PRO, _bundle(), _tools(), [False], diag=diag):
+            chunks.append(res.text)
+            if is_final:
+                text = res.text
+    else:
+        text = await _run(pool, MODEL_PRO, stream=False, diag=diag)
+
+    assert text == "已完成"
+    assert len(calls) == 2
+    assert diag["refusal_retried"] is True
+    assert not any(canned[:5] in chunk for chunk in chunks)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_chinese_canned_refusal_retries_and_never_reaches_client(stream: bool):
     pool, calls = _make_pool([("main", [[CANNED_ZH[:4], CANNED_ZH], ["已完成"]], PRO_MODELS)])

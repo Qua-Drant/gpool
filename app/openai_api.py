@@ -61,6 +61,7 @@ _REFUSAL_SAMPLE_KEYS = (
     "tool_quota_retried",
     "refusal_retried",
     "refusal_unresolved",
+    "error_card",
     "status_code",
     "status",
     "total_s",
@@ -135,8 +136,10 @@ def _format_log_note(route_scope: str, *parts: str) -> str:
 
 
 def _retry_flags(diag: dict) -> list[str]:
-    """History-row markers for same-request retries: the canned-refusal retry and the tool-quota retry."""
+    """History-row markers for same-request retries (canned refusal or error card, tool quota) and error cards."""
     flags = []
+    if diag.get("error_card"):
+        flags.append("错误卡片")
     if diag.get("refusal_retried"):
         source = diag.get("refusal_retry_from")
         flags.append(f"拒答重试<-{source}" if source else "拒答重试")
@@ -675,6 +678,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             "tools": [],
             "refusal_retried": False,
             "refusal_unresolved": False,
+            "error_card": False,
             "tool_quota_retried": False,
             "ttft_s": 0.0,
             "total_s": 0.0,
@@ -736,6 +740,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "tools": [s.name for s in tools.specs[:32]],
         "refusal_retried": False,
         "refusal_unresolved": False,
+        "error_card": False,
         "tool_quota_retried": False,
         "ttft_s": None,
         "total_s": None,

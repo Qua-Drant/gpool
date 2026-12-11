@@ -133,7 +133,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GET /a/<scope>/v1/models` | 返回指定单号（`/a/work/v1/models`）或逗号分隔子池（`/a/work,backup/v1/models`）的可用模型并集。 |
 | `POST /a/<scope>/v1/chat/completions` | 按单号或子池隔离的对话补全（标准 OpenAI `base_url` 零改动兼容；绝不改写全局活跃槽位，也绝不跨出 `<scope>` 切号）。 |
 | `GET /v1/status` | 实时内存态网关快照（活跃槽位、双窗口额度、P95 延迟、健康率、排队数、近期日志）。 |
-| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录（含 `route_scope`、`queue_wait_ms`、`paced_ms`、`retry_after_s`），以及最近 50 条固定兜底拒答样本（`recent_refusals`：只记账号、模型、字数和重试标记，不记提示词正文）。 |
+| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录（含 `route_scope`、`queue_wait_ms`、`paced_ms`、`retry_after_s`），以及最近 50 条固定兜底拒答和错误卡片样本（`recent_refusals`：只记账号、模型、字数、`error_card` 和重试标记，不记提示词正文）。 |
 
 - **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-4-hydrogen`、`gemini-neon`、`gemini-carbon`，支持 `auto` / `default` 回落至 `gemini-auto`）。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-4-hydrogen-deep`）才开启 Deep Think 扩展思考。
 - **绑定账号 / 子池隔离路由**：仅支持配置 `base_url` + `api_key` + `model` 的标准 OpenAI 客户端，直接把 `base_url` 设为 `http://127.0.0.1:48963/a/work/v1`（单号绑定）或 `http://127.0.0.1:48963/a/work,backup/v1`（子池内均衡与切号）即可；支持自定义请求头的客户端也可用 `X-GPool-Account: work` 或 `work,backup` 访问 `/v1/...`（路径与请求头同时给出且不一致时返回 `400`）。如需让默认 `/v1/...` 也避开专职槽位实现双向隔离，可设置 `GPOOL_RESERVED_ACCOUNTS`（例如 `GPOOL_RESERVED_ACCOUNTS=backup`）。
