@@ -13,14 +13,17 @@ import time
 from typing import Any, Awaitable, Callable
 
 from .errors import (
+    ACCOUNT_BUSY,
     ClientDisconnectedError,
     MISSING,
     OVERLOADED,
+    PINNED_RETRY_AFTER_MAX_S,
     QUEUE_FULL,
     QUEUE_TIMEOUT,
     UpstreamError,
     detached,
     overload_error,
+    pinned_busy_error,
 )
 from .gemini_service import GeminiService, SessionState
 from .model_selection import resolve as resolve_model_spec, split_reasoning_suffix
@@ -33,6 +36,7 @@ FAILOVER_ELIGIBLE_CODES = frozenset({
     "session_circuit_open",
 })
 
+UPSTREAM_ERROR_1095_CODE = 1095
 UPSTREAM_ERROR_1155_CODE = 1155
 UPSTREAM_ERROR_1211_CODE = 1211
 UPSTREAM_1155_COOLDOWN_THRESHOLD = 2
@@ -45,11 +49,17 @@ UPSTREAM_GENERIC_COOLDOWN_S = 90.0
 UPSTREAM_503_BACKOFF_BASE_S = 8.0
 UPSTREAM_503_BACKOFF_MAX_S = 60.0
 UPSTREAM_503_COOLDOWN_REASON = "503 过载"
+# Single-account (pinned) routes cannot fail over: they shrink concurrency instead of cooling for long.
+PINNED_MAX_WAIT_S = float(PINNED_RETRY_AFTER_MAX_S)
+PINNED_RECOVER_SUCCESSES = 3
+PINNED_RETRY_AFTER_S = 5.0
+PINNED_PAUSE_REASON = "降并发"
 RENEW_TRIGGER_CODES = frozenset({"session_expired", "auth_error"})
 UPSTREAM_COOLDOWN_REASONS = frozenset({
     "连续1155·需续期",
     "连续上游报错",
     UPSTREAM_503_COOLDOWN_REASON,
+    PINNED_PAUSE_REASON,
 })
 _DISCONNECT_POLL_S = 0.2
 
@@ -68,6 +78,7 @@ class SlotLease:
     alias: str
     queue_wait_ms: float = 0.0
     paced_ms: float = 0.0
+    pinned_epoch: int = 0
     _released: bool = False
 
 
@@ -90,6 +101,17 @@ class AccountSlot:
     model_cooldowns: dict[str, float] = field(default_factory=dict)
     consecutive_model_1211: dict[str, int] = field(default_factory=dict)
     reserved_generations: int = 0
+    # Adaptive concurrency for pinned routes: the limit halves on upstream pressure and grows back
+    # one step per PINNED_RECOVER_SUCCESSES consecutive successes. The epoch makes one burst of
+    # concurrent failures count as a single reduction.
+    pinned_limit: int = 0
+    pinned_epoch: int = 0
+    pinned_successes: int = 0
+    pinned_pauses: int = 0
+
+    def pinned_capacity(self) -> int:
+        cap = self.service.max_concurrency
+        return min(cap, self.pinned_limit) if self.pinned_limit > 0 else cap
 
     def in_flight_load(self) -> int:
         return max(self.reserved_generations, self.service.active_generations)
@@ -259,6 +281,7 @@ class AccountPool:
             max_concurrency=self.per_account_concurrency,
         )
         slot = AccountSlot(alias=clean_alias, psid=psid, psidts=psidts, jar=dict(jar or {}), service=svc)
+        slot.pinned_limit = svc.max_concurrency
         if clean_alias in self._by_alias:
             old = self._by_alias[clean_alias]
             idx = self.slots.index(old)
@@ -679,6 +702,12 @@ class AccountPool:
             self.active_alias = chosen.alias
         return chosen.alias
 
+    def pinned_queue_budget_s(self) -> float:
+        """Longest a pinned-route request waits in the local queue: the queue timeout, capped at 60s."""
+        if self.queue_timeout_s > 0.0:
+            return min(PINNED_MAX_WAIT_S, self.queue_timeout_s)
+        return PINNED_MAX_WAIT_S
+
     def _can_enqueue(self, scope_key: str) -> bool:
         """Per-scope queue admission with dedicated headroom reserved for the unscoped default pool."""
         if self.max_queue_depth <= 0:
@@ -715,15 +744,24 @@ class AccountPool:
         allowed_aliases: tuple[str, ...] | None = None,
         queue_scope_key: str | None = None,
         disconnect_check: Callable[[], Awaitable[bool]] | None = None,
+        pinned: bool = False,
     ) -> SlotLease:
-        """Centralized pool scheduler: atomically select, reserve, pace, queue, or fast-fail within scope."""
+        """Centralized pool scheduler: atomically select, reserve, pace, queue, or fast-fail within scope.
+
+        ``pinned`` marks a single-account route: it honors the account's adaptive concurrency limit,
+        always queues through cooldowns that end within its budget (at most PINNED_MAX_WAIT_S), and
+        reports busy, cooling and queue limits as 429 instead of 503.
+        """
         is_scoped = allowed_aliases is not None
         if queue_scope_key is not None:
             scope_key = queue_scope_key
         else:
             scope_key = "" if not is_scoped else ",".join(sorted(allowed_aliases))
         start_mono = time.monotonic()
-        deadline = (start_mono + self.queue_timeout_s) if self.queue_timeout_s > 0.0 else None
+        if pinned:
+            deadline = start_mono + self.pinned_queue_budget_s()
+        else:
+            deadline = (start_mono + self.queue_timeout_s) if self.queue_timeout_s > 0.0 else None
         enqueued = False
         pacing_wait_s = 0.0
         woken_attempted: set[str] = set()
@@ -733,6 +771,20 @@ class AccountPool:
 
         def is_active(slot: AccountSlot) -> bool:
             return slot.service.state is SessionState.ACTIVE
+
+        def capacity(slot: AccountSlot) -> int:
+            return slot.pinned_capacity() if pinned else slot.service.max_concurrency
+
+        def busy(base: UpstreamError, retry_after: float) -> UpstreamError:
+            if pinned:
+                return pinned_busy_error(ACCOUNT_BUSY, retry_after=retry_after)
+            return overload_error(base, retry_after=retry_after)
+
+        def pinned_hint(slots: list[AccountSlot], now_ts: float) -> float:
+            waits = [s.effective_cooldown_until(model) - now_ts for s in slots]
+            waits += [s.service.next_dispatch_at - now_ts for s in slots]
+            waits = [w for w in waits if w > 0.0]
+            return min(waits) if waits else PINNED_RETRY_AFTER_S
 
         def claim(slot: AccountSlot, now_ts: float, *, update_global_active: bool) -> SlotLease:
             slot.reserved_generations += 1
@@ -746,6 +798,7 @@ class AccountPool:
                 alias=slot.alias,
                 queue_wait_ms=round(total_wait_ms, 1),
                 paced_ms=round(pacing_wait_s * 1000.0, 1),
+                pinned_epoch=slot.pinned_epoch,
             )
 
         try:
@@ -857,7 +910,7 @@ class AccountPool:
                 ready = [
                     s
                     for s in uncooled_serving
-                    if s.in_flight_load() < s.service.max_concurrency and now >= s.service.next_dispatch_at
+                    if s.in_flight_load() < capacity(s) and now >= s.service.next_dispatch_at
                 ]
                 if ready:
                     sticky_match = (
@@ -876,7 +929,8 @@ class AccountPool:
                 if not uncooled_serving:
                     min_cool_s = min(max(0.0, s.effective_cooldown_until(model) - now) for s in active_serving)
                     enforce_cooldown = (
-                        self.queue_timeout_s > 0.0
+                        pinned
+                        or self.queue_timeout_s > 0.0
                         or self.min_interval_s > 0.0
                         or self.max_queue_depth > 0
                         or any(
@@ -894,11 +948,14 @@ class AccountPool:
                         return claim(chosen, now, update_global_active=update_active)
                     remaining_budget = (deadline - now) if deadline is not None else 0.0
                     if deadline is None or min_cool_s > remaining_budget:
-                        raise overload_error(OVERLOADED, retry_after=min_cool_s)
+                        raise busy(OVERLOADED, min_cool_s)
                     wait_s = min_cool_s
                 else:
                     if deadline is not None and now >= deadline:
-                        raise overload_error(QUEUE_TIMEOUT, retry_after=max(1.0, self.min_interval_s or 2.0))
+                        raise busy(
+                            QUEUE_TIMEOUT,
+                            pinned_hint(active_serving, now) if pinned else max(1.0, self.min_interval_s or 2.0),
+                        )
                     cooling_waits = [
                         s.effective_cooldown_until(model) - now
                         for s in active_serving
@@ -907,7 +964,7 @@ class AccountPool:
                     paced_waits = [
                         s.service.next_dispatch_at - now
                         for s in uncooled_serving
-                        if s.in_flight_load() < s.service.max_concurrency and s.service.next_dispatch_at > now
+                        if s.in_flight_load() < capacity(s) and s.service.next_dispatch_at > now
                     ]
                     if paced_waits:
                         min_paced = min(paced_waits)
@@ -925,7 +982,10 @@ class AccountPool:
 
                 if not enqueued:
                     if not self._can_enqueue(scope_key):
-                        raise overload_error(QUEUE_FULL, retry_after=max(1.0, self.min_interval_s or 2.0))
+                        raise busy(
+                            QUEUE_FULL,
+                            pinned_hint(active_serving, now) if pinned else max(1.0, self.min_interval_s or 2.0),
+                        )
                     self._queued_total += 1
                     self._queued_by_scope[scope_key] = self._queued_by_scope.get(scope_key, 0) + 1
                     enqueued = True
@@ -934,7 +994,10 @@ class AccountPool:
                 if deadline is not None:
                     rem = deadline - now
                     if rem <= 0.0:
-                        raise overload_error(QUEUE_TIMEOUT, retry_after=max(1.0, self.min_interval_s or 2.0))
+                        raise busy(
+                            QUEUE_TIMEOUT,
+                            pinned_hint(active_serving, now) if pinned else max(1.0, self.min_interval_s or 2.0),
+                        )
                     slice_s = min(slice_s, rem)
                 if disconnect_check is not None:
                     slice_s = min(slice_s, _DISCONNECT_POLL_S)
@@ -1065,6 +1128,69 @@ class AccountPool:
             self.last_notice = f"{slot.alias} 上游 503 过载，退避 {max(1, int(round(backoff)))}s"
         self._notify_scheduler()
         return backoff
+
+    def record_pinned_fault(
+        self,
+        alias: str,
+        *,
+        lease_epoch: int,
+        error_code: int | None = None,
+        http_status: int | None = None,
+    ) -> int:
+        """Record upstream pressure (1095 / overload) seen on a pinned route; return a Retry-After in 1..60s.
+
+        The first fault of a lease generation halves the account's pinned concurrency (4 -> 2 -> 1); at 1 it
+        pauses the account with the 503 backoff, capped at 60s. Faults from leases granted before the last
+        reduction only refresh the error summary, so one burst of concurrent failures counts once.
+        """
+        slot = self.get_slot(alias)
+        if slot is None or slot.service.state is not SessionState.ACTIVE:
+            return int(PINNED_RETRY_AFTER_S)
+        err_code = error_code if type(error_code) is int else None
+        http_code = http_status if type(http_status) is int else None
+        slot.error_epoch += 1
+        slot.last_error_code = err_code
+        slot.last_error = format_safe_upstream_error(err_code, http_code)
+        slot.pinned_successes = 0
+        now = time.monotonic()
+        if lease_epoch == slot.pinned_epoch:
+            slot.pinned_epoch += 1
+            if slot.pinned_capacity() > 1:
+                slot.pinned_limit = max(1, slot.pinned_capacity() // 2)
+                if not slot.needs_renew:
+                    self.last_notice = f"{slot.alias} 上游吃紧，并发降至 {slot.pinned_limit}"
+            else:
+                slot.pinned_pauses += 1
+                step = self.backoff_503_base_s * (2 ** (slot.pinned_pauses - 1))
+                pause = min(PINNED_MAX_WAIT_S, self.backoff_503_max_s, step)
+                target_until = now + pause
+                prev_until = slot.service.cooldown_until
+                slot.service.cooldown_until = max(prev_until, target_until)
+                if slot.needs_renew:
+                    if not slot.service.cooldown_reason:
+                        slot.service.cooldown_reason = "连续1155·需续期"
+                elif not (prev_until > target_until and slot.service.cooldown_reason):
+                    slot.service.cooldown_reason = PINNED_PAUSE_REASON
+                    self.last_notice = f"{slot.alias} 上游吃紧，并发 1 仍报错，暂停 {max(1, int(round(pause)))}s"
+        self._notify_scheduler()
+        remaining = slot.service.cooldown_until - now
+        hint = remaining if remaining > 0.0 else PINNED_RETRY_AFTER_S
+        return min(int(PINNED_MAX_WAIT_S), max(1, math.ceil(hint)))
+
+    def record_pinned_success(self, alias: str, *, lease_epoch: int) -> None:
+        """Count a pinned-route success; every PINNED_RECOVER_SUCCESSES in a row add one step of concurrency."""
+        slot = self.get_slot(alias)
+        if slot is None:
+            return
+        slot.pinned_pauses = 0
+        cap = slot.service.max_concurrency
+        if slot.pinned_limit >= cap or lease_epoch != slot.pinned_epoch:
+            return
+        slot.pinned_successes += 1
+        if slot.pinned_successes >= PINNED_RECOVER_SUCCESSES:
+            slot.pinned_successes = 0
+            slot.pinned_limit = min(cap, slot.pinned_limit + 1)
+            self._notify_scheduler()
 
     def record_upstream_error(
         self,

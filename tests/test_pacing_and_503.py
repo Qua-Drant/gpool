@@ -183,7 +183,7 @@ async def test_single_account_concurrency_1_and_min_interval_pacing():
 
 # ---- 2. Queue full & per-scope quota anti-starvation ----
 
-async def test_queue_full_returns_503_and_scoped_queue_cannot_starve_default_pool():
+async def test_pinned_queue_full_returns_429_and_scoped_queue_cannot_starve_default_pool():
     release_batch = asyncio.Event()
     pool, events, _ = _make_pool(
         [
@@ -210,11 +210,11 @@ async def test_queue_full_returns_503_and_scoped_queue_cannot_starve_default_poo
         t_q2 = asyncio.create_task(http.post("/a/alt2/v1/chat/completions", headers=headers, json=payload))
         await asyncio.sleep(0.03)
 
-        # 4th request to /a/alt2/v1 hits scoped queue_full -> 503 with Retry-After and x-should-retry: false.
+        # 4th request to single-account /a/alt2/v1 hits scoped queue_full -> 429 with Retry-After <= 60.
         r_full = await http.post("/a/alt2/v1/chat/completions", headers=headers, json=payload)
-        assert r_full.status_code == 503
-        assert r_full.json()["error"]["code"] == "gateway_queue_full"
-        assert int(r_full.headers["retry-after"]) >= 1
+        assert r_full.status_code == 429
+        assert r_full.json()["error"]["code"] == "account_busy"
+        assert 1 <= int(r_full.headers["retry-after"]) <= 60
         assert r_full.headers["x-should-retry"] == "false"
 
         # Default /v1 still succeeds immediately via main and is NOT starved by full scoped queue!
@@ -254,8 +254,8 @@ async def test_default_pool_keeps_dedicated_queue_headroom_even_when_main_busy()
     # Scoped queue is full (2/2), so a 3rd queued alt2 request is rejected immediately.
     with pytest.raises(UpstreamError) as exc_full:
         await run_generation(pool, MODEL_COMMON, _bundle(), _tools(), allowed_aliases=("alt2",))
-    assert exc_full.value.status_code == 503
-    assert exc_full.value.code == "gateway_queue_full"
+    assert exc_full.value.status_code == 429
+    assert exc_full.value.code == "account_busy"
 
     # Default /v1 request MUST still be allowed to enqueue behind main!
     t_m2 = asyncio.create_task(run_generation(pool, MODEL_COMMON, _bundle(), _tools()))
@@ -543,7 +543,8 @@ async def test_http_503_headers_and_429_contract(monkeypatch, env_val: str, expe
     body = {"model": MODEL_COMMON, "stream": False, "messages": [{"role": "user", "content": "hi"}]}
 
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
-        r503 = await http.post("/a/alt1/v1/chat/completions", headers=headers, json=body)
+        # Unscoped default pool (alt1 is the active account); single-account routes answer 429 instead.
+        r503 = await http.post("/v1/chat/completions", headers=headers, json=body)
         assert r503.status_code == 503
         assert r503.headers["x-should-retry"] == expected_503_retry
         assert int(r503.headers["retry-after"]) >= 9
