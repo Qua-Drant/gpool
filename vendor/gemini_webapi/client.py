@@ -4,9 +4,8 @@
 # Modified 2026-12-10: incremental HTML unescaping, model_construct fast path, _parse_candidate short-circuits.
 # Modified 2026-12-11: error_card detection; field 49=40 tool flag for 4 Neon/4 Carbon; temporary-chat memory
 # isolation (inner[68]=2, model header [7]=1) and bounded async GzXR5e (DELETE_CONVERSATION) cleanup on exit;
-# stream_diag exit reporting; Stage 2B thorough slimming removing unused mixins, ChatSession, deprecated Model
-# resolution, auto_close/auto_refresh/watchdog/_recent_chats/_quota_reset_hint, dead _generate branches, and
-# legacy delta computation.
+# stream_diag exit reporting; Stage 2B thorough slimming; optional zero-disk pure-bytes images upload via
+# upload_file_bytes into StreamGenerate req_file_data while keeping path-based files fail-closed.
 # Modified 2026-12-12: Scoped inner[68]=2 and model_header[7]=1 strictly to field 49=40 (needs_temp_cleanup) temporary chats.
 import asyncio
 import builtins
@@ -16,7 +15,7 @@ import random
 import time
 import uuid
 from asyncio import Task
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Iterator, Sequence
 from datetime import UTC, datetime
 from textwrap import shorten
 from typing import Any
@@ -87,6 +86,7 @@ from .utils import (
     get_nested_value,
     logger,
     rotate_1psidts,
+    upload_file_bytes,
 )
 from .utils.local_transport import check_response, check_stream_fragment
 
@@ -99,6 +99,20 @@ POST_COMPLETE_IDLE_S = 0.15
 # Best-effort cleanup bounds for temporary chats whose field 49=40 overrides field 45 on the server.
 TEMP_CLEANUP_TIMEOUT_S = 10.0
 TEMP_CLEANUP_MAX_TASKS = 32
+
+_IMAGE_MIME_EXTENSIONS: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _default_image_filename(index: int, mime_type: str) -> str:
+    ext = _IMAGE_MIME_EXTENSIONS.get(mime_type)
+    if ext is None:
+        raise ValueError(f"Unsupported upload MIME type: {mime_type!r}.")
+    return f"image_{index}{ext}"
 
 
 def is_error_card(candidate_data: Any) -> bool:
@@ -700,8 +714,9 @@ class GeminiClient:
         deep_research: bool = False,
         extended_thinking: bool = False,
         stream_diag: dict[str, Any] | None = None,
+        images: Sequence[tuple[bytes, str] | tuple[bytes, str, str]] | None = None,
     ) -> ModelOutput:
-        """Generate plain-text content for a single stateless prompt."""
+        """Generate content for a single stateless prompt with optional in-memory images."""
         if files or gem or deep_research:
             raise PermissionError("This build only accepts plain-text generation.")
 
@@ -713,6 +728,7 @@ class GeminiClient:
                 temporary=temporary,
                 extended_thinking=extended_thinking,
                 stream_diag=stream_diag,
+                images=images,
             )
         ) as gen:
             async for chunk in gen:
@@ -733,8 +749,9 @@ class GeminiClient:
         deep_research: bool = False,
         extended_thinking: bool = False,
         stream_diag: dict[str, Any] | None = None,
+        images: Sequence[tuple[bytes, str] | tuple[bytes, str, str]] | None = None,
     ) -> AsyncGenerator[ModelOutput, None]:
-        """Generate plain-text content in streaming mode, yielding cumulative ModelOutput frames."""
+        """Generate content in streaming mode, yielding cumulative ModelOutput frames."""
         if files or gem or deep_research:
             raise PermissionError("This build only accepts plain-text generation.")
 
@@ -745,6 +762,7 @@ class GeminiClient:
                 temporary=temporary,
                 extended_thinking=extended_thinking,
                 stream_diag=stream_diag,
+                images=images,
             )
         ) as gen:
             async for output in gen:
@@ -757,6 +775,7 @@ class GeminiClient:
         temporary: bool = False,
         extended_thinking: bool = False,
         stream_diag: dict[str, Any] | None = None,
+        images: Sequence[tuple[bytes, str] | tuple[bytes, str, str]] | None = None,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Send a StreamGenerate request and yield incrementally parsed ModelOutput frames."""
         if not self.access_token or not self._check_account_status():
@@ -783,13 +802,43 @@ class GeminiClient:
                 f"{model_label} is not available for use. Account status: {self.account_status.name} - {self.account_status.description}"
             )
 
+        req_file_data: list[list[Any]] | None = None
+        if images:
+            if isinstance(images, (str, bytes, bytearray)):
+                raise TypeError("'images' must be a sequence of (bytes, mime_type) tuples.")
+            transport = self._live_client
+            upload_proxy = self.proxy if self.proxy is not None else getattr(transport, "local_proxy", None)
+            upload_push_id = self.push_id or DEFAULT_PUSH_ID
+            uploaded: list[list[Any]] = []
+            for idx, item in enumerate(images, start=1):
+                if not isinstance(item, tuple) or len(item) not in (2, 3):
+                    raise TypeError(
+                        "Each image entry must be (data, mime_type) or (data, mime_type, filename)."
+                    )
+                if len(item) == 2:
+                    img_bytes, img_mime = item
+                    img_name = _default_image_filename(idx, img_mime)
+                else:
+                    img_bytes, img_mime, img_name = item
+                uri = await upload_file_bytes(
+                    img_bytes,
+                    img_mime,
+                    img_name,
+                    transport=transport,
+                    push_id=upload_push_id,
+                    proxy=upload_proxy,
+                )
+                uploaded.append([[uri], img_name])
+            if uploaded:
+                req_file_data = uploaded
+
         _reqid = self._reqid
         self._reqid += 100000
 
         if stream_diag is not None:
             stream_diag["stream_exit"] = ""
 
-        message_content = [prompt, 0, None, None, None, None, 0]
+        message_content = [prompt, 0, None, req_file_data, None, None, 0]
 
         params: dict[str, Any] = {"hl": self.language, "_reqid": _reqid, "rt": "c"}
         if self.build_label:

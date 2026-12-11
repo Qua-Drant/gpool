@@ -30,7 +30,7 @@ from .gemini_service import GeminiService, SessionState
 from .model_selection import ModelNotAvailable, ResolvedModel, resolve
 from .pool import FAILOVER_ELIGIBLE_CODES, UPSTREAM_ERROR_1095_CODE
 from .tools import ParsedToolCall, ToolChoice, ToolSpec, parse_tool_calls
-from .translation import PromptBundle, _mask_sys_paths
+from .translation import InboundImage, PromptBundle, _mask_sys_paths
 
 _EXPANSION_WITH_TERM_CLOSED = re.compile(
     r"""<Expansion\b[^>]*?\bterm=(?:"([^"]+)"|'([^']+)')[^>]*>[\s\S]*?</Expansion>""",
@@ -673,7 +673,11 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
             return False
 
 
-def _client_gen_kwargs(fn: Any, stream_diag: dict[str, Any] | None = None) -> dict[str, Any]:
+def _client_gen_kwargs(
+    fn: Any,
+    stream_diag: dict[str, Any] | None = None,
+    images: tuple[InboundImage, ...] = (),
+) -> dict[str, Any]:
     extra_kw: dict[str, Any] = {}
     if _supports_kwarg(fn, "compute_deltas"):
         extra_kw["compute_deltas"] = False
@@ -681,6 +685,11 @@ def _client_gen_kwargs(fn: Any, stream_diag: dict[str, Any] | None = None) -> di
         extra_kw["expect_context_token"] = False
     if stream_diag is not None and _supports_kwarg(fn, "stream_diag"):
         extra_kw["stream_diag"] = stream_diag
+    if images:
+        if _supports_kwarg(fn, "images"):
+            extra_kw["images"] = tuple((img.data, img.mime_type) for img in images)
+        else:
+            raise ModelInvalidError("The active upstream client does not support image inputs.")
     return extra_kw
 
 
@@ -861,8 +870,9 @@ async def run_generation(
                     if diag is not None:
                         diag["wire_chars"] = len(wire)
 
+                    bundle_images = getattr(bundle, "images", ()) or ()
                     stream_diag: dict[str, Any] = {}
-                    extra_kw = _client_gen_kwargs(client.generate_content, stream_diag)
+                    extra_kw = _client_gen_kwargs(client.generate_content, stream_diag, bundle_images)
                     upstream_calls += 1
                     output = await client.generate_content(
                         wire, model=resolved.model, temporary=True, extended_thinking=resolved.extended_thinking, **extra_kw
@@ -877,7 +887,7 @@ async def run_generation(
                             if diag is not None:
                                 diag["tool_quota_retried"] = True
                             stream_diag = {}
-                            extra_kw = _client_gen_kwargs(client.generate_content, stream_diag)
+                            extra_kw = _client_gen_kwargs(client.generate_content, stream_diag, bundle_images)
                             wire_retry = prompt_with_tools(bundle, tools, quota_retry=True)
                             if diag is not None:
                                 diag["wire_chars"] = len(wire_retry)
@@ -910,7 +920,7 @@ async def run_generation(
                             max_attempts += 1
                             continue
                         stream_diag = {}
-                        extra_kw = _client_gen_kwargs(client.generate_content, stream_diag)
+                        extra_kw = _client_gen_kwargs(client.generate_content, stream_diag, bundle_images)
                         wire_same = prompt_with_tools(bundle, tools)
                         if diag is not None:
                             diag["wire_chars"] = len(wire_same)
@@ -1114,8 +1124,9 @@ async def stream_generation(
                         if diag is not None:
                             diag["wire_chars"] = len(wire)
 
+                        bundle_images = getattr(bundle, "images", ()) or ()
                         stream_diag: dict[str, Any] = {}
-                        extra_kw = _client_gen_kwargs(client.generate_content_stream, stream_diag)
+                        extra_kw = _client_gen_kwargs(client.generate_content_stream, stream_diag, bundle_images)
                         widget_stripper = _IncrementalWidgetStripper()
                         text_guard = _IncrementalOutputGuard()
                         thought_guard = _IncrementalOutputGuard()

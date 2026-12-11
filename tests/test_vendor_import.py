@@ -193,6 +193,7 @@ async def test_stage2b_vendor_slimming_permission_stubs_and_agpl_compliance():
         rotate_1psidts,
         save_cookies,
         upload_file,
+        upload_file_bytes,
     )
 
     # 1. Retired modules/directories remain absent
@@ -229,7 +230,7 @@ async def test_stage2b_vendor_slimming_permission_stubs_and_agpl_compliance():
         assert not hasattr(gw_utils, sym), f"utils.{sym} should be retired"
     assert not hasattr(gw_parsing, "get_delta_by_fp_len")
 
-    # 3. All 18 fail-closed PermissionError stubs remain intact in AST and at runtime
+    # 3. All 18 original fail-closed PermissionError stubs + 2 upload_file_bytes transport/proxy guards remain intact
     perm_raise_count = 0
     for py_file in sorted(VENDOR_PKG_DIR.rglob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
@@ -238,7 +239,7 @@ async def test_stage2b_vendor_slimming_permission_stubs_and_agpl_compliance():
                 fn = node.exc.func
                 if isinstance(fn, ast.Name) and fn.id == "PermissionError":
                     perm_raise_count += 1
-    assert perm_raise_count == 18, f"Expected all 18 PermissionError stubs, found {perm_raise_count}"
+    assert perm_raise_count == 20, f"Expected all 20 PermissionError guards (18 stubs + 2 upload_file_bytes), found {perm_raise_count}"
 
     client = GeminiClient("psid", "ts")
     with pytest.raises(PermissionError):
@@ -251,7 +252,20 @@ async def test_stage2b_vendor_slimming_permission_stubs_and_agpl_compliance():
         async for _ in client.generate_content_stream("hi", files=["a.txt"]):
             pass
     with pytest.raises(PermissionError):
+        await upload_file("foo.png", None, "push")  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
         await upload_file(b"data", None, "push")  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        await upload_file_bytes(b"\x89PNG\r\n\x1a\n", "image/png", "a.png", transport=object(), push_id="p")  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        await upload_file_bytes(
+            b"\x89PNG\r\n\x1a\n",
+            "image/png",
+            "a.png",
+            transport=local_transport.SessionTransport(),
+            push_id="p",
+            proxy="http://127.0.0.1:18888",
+        )
     with pytest.raises(PermissionError):
         load_browser_cookies()
     with pytest.raises(PermissionError):
