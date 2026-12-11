@@ -135,10 +135,11 @@ def _format_log_note(route_scope: str, *parts: str) -> str:
 
 
 def _retry_flags(diag: dict) -> list[str]:
-    """History-row markers for the one extra upstream attempt a request may spend."""
+    """History-row markers for same-request retries: the canned-refusal retry and the tool-quota retry."""
     flags = []
     if diag.get("refusal_retried"):
-        flags.append("拒答重试")
+        source = diag.get("refusal_retry_from")
+        flags.append(f"拒答重试<-{source}" if source else "拒答重试")
     if diag.get("tool_quota_retried"):
         flags.append("工具额度重试")
     return flags

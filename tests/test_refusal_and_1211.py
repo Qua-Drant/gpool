@@ -984,3 +984,11 @@ def test_refusal_sample_ring_is_bounded_to_50():
     from app import openai_api
 
     assert openai_api._REFUSAL_LOG.maxlen == 50
+
+
+def test_history_flag_names_the_refusing_account_after_a_switch():
+    from app.openai_api import _retry_flags
+
+    assert _retry_flags({"refusal_retried": True, "refusal_retry_from": "main"}) == ["拒答重试<-main"]
+    assert _retry_flags({"refusal_retried": True, "refusal_retry_from": ""}) == ["拒答重试"]
+    assert _retry_flags({"refusal_retried": False, "refusal_retry_from": "main"}) == []
