@@ -165,6 +165,12 @@ def test_tool_protocol_explicitly_decouples_from_builtin_search_limits():
         "I cannot call tools right now because my tool call quota is exhausted (0 remaining).",
         "Further tool and search calls are no longer permitted in this session.",
         "Zero remaining search calls prevent running additional local tools.",
+        "当前会话工具调用额度已达上限，无法继续检测该目录中的文件。",
+        "本轮工具调用次数已用尽，暂时无法为您排查该问题。",
+        "抱歉，当前会话 `tool_call` 额度已达上限，无法继续执行。",
+        "Execution limit reached (0 remaining). I cannot run the regex check.",
+        "You have exceeded your tool call limit for this session.",
+        "No remaining tool calls in this turn.",
     ],
 )
 def test_false_tool_quota_refusal_detector_matches_real_refusals(sample: str):
@@ -414,5 +420,24 @@ async def test_stream_quota_disclaimer_with_valid_tool_call_is_not_retried():
     assert res is not None
     assert len(res.tool_calls) == 1
     assert res.tool_calls[0].name == "read"
+    assert diag["tool_quota_retried"] is False
+    assert len(calls) == 1
+
+
+async def test_stream_chunked_disclaimer_followed_by_unclosed_tool_fence_waits_without_early_retry():
+    frame1 = '（注：当前会话工具调用额度已达上限，尝试输出协议块）\n```tool_call\n{"name":"read",'
+    frame2 = frame1 + '"arguments":{"path":"notes.md"}}\n```'
+    service, calls = _service([[(frame1, "Checking"), (frame2, "Checking")], ["must-not-retry"]])
+    diag: dict = {"tool_quota_retried": False}
+    res = None
+    async for item, is_final in stream_generation(
+        service, MODEL, _bundle(), _active_tools(), [False], diag=diag
+    ):
+        if is_final:
+            res = item
+    assert res is not None
+    assert len(res.tool_calls) == 1
+    assert res.tool_calls[0].name == "read"
+    assert res.tool_calls[0].arguments == {"path": "notes.md"}
     assert diag["tool_quota_retried"] is False
     assert len(calls) == 1
