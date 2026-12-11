@@ -784,6 +784,9 @@ CANNED_ZH = "由于程序代码的局限，我没法办到。"
         CANNED_ZH,
         "  由于程序代码的局限,我没法办到。  ",
         "由于程序代码的局限， 我没法办到",
+        "身为一个语言模型，我没办法提供这方面的帮助。",
+        "我是一个语言模型，这超出了我的设计用途。",
+        "我只会生成文本，你提出的问题超出了我的程序逻辑范畴。",
         "I’m a text-based AI and can’t help with that.",
         "I'm a language model and don't have the capacity to help with that.",
         "I’m having a hard time fulfilling your request. Can I help you with something else instead?",
@@ -803,6 +806,8 @@ def test_refusal_detector_localized_guards():
     assert len(long_zh) > 240
     assert generation._is_refusal(long_zh) is False
     assert generation._might_be_refusal_prefix("由于网络原因，下载失败了。") is False
+    assert generation._is_refusal("我是一个语言模型，可以帮你整理这份清单：") is False
+    assert generation._is_refusal("我只会生成文本，图片需要你另行准备。") is False
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -911,6 +916,62 @@ async def test_tool_quota_retry_then_refusal_is_capped_at_three_upstream_calls(s
 
 
 @pytest.mark.parametrize("stream", [False, True])
+async def test_tool_quota_retry_with_thoughts_then_thoughtless_refusal_still_retries(stream: bool):
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    script = [[("", "Checking tool quota..."), (quota_claim, "Checking tool quota...")], [("", ""), (CANNED_ZH, "")], ["recovered"]]
+    pool, calls = _make_pool([("main", script, PRO_MODELS)])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False, "tool_quota_retried": False}
+    streamed: list[str] = []
+
+    if stream:
+        final = None
+        async for res, is_final in stream_generation(pool, MODEL_PRO, _bundle(), _tools(active=True), [False], diag=diag):
+            streamed.append(res.text)
+            if is_final:
+                final = res.text
+    else:
+        final = (await run_generation(pool, MODEL_PRO, _bundle(), _tools(active=True), diag=diag)).text
+
+    assert final == "recovered"
+    assert len(calls) == 3
+    assert diag["tool_quota_retried"] is True
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is False
+    assert not any(CANNED_ZH in chunk for chunk in streamed)
+
+
+async def test_stream_refusal_after_emitted_thoughts_retries_on_same_account():
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    pool, calls = _make_pool([
+        ("main", [[("", "Checking tool quota..."), (quota_claim, "Checking tool quota...")], [CANNED_ZH], ["same-account-ok"]], PRO_MODELS),
+        ("alt1", [["never"]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=True, tools=_tools(active=True), diag=diag)
+
+    assert text == "same-account-ok"
+    assert [c[0] for c in calls] == ["main", "main", "main"]
+    assert diag["refusal_retried"] is True
+    assert diag.get("refusal_retry_from", "") == ""
+
+
+async def test_stream_thoughtless_refusal_after_emitted_thoughts_is_marked_unresolved():
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    pool, calls = _make_pool([
+        ("main", [[("", "Checking tool quota..."), (quota_claim, "Checking tool quota...")], [CANNED_ZH], [CANNED_SEEM]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=True, tools=_tools(active=True), diag=diag)
+
+    assert text == CANNED_SEEM
+    assert len(calls) == 3
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
 async def test_refusal_retry_stays_on_same_account_when_other_is_busy_or_failover_off(stream: bool):
     pool, calls = _make_pool([
         ("main", [[CANNED_SEEM], ["same-account-ok"]], PRO_MODELS),
@@ -980,10 +1041,21 @@ async def test_diag_keeps_refusal_samples_without_prompt_text(stream: bool):
     assert CANNED_SEEM not in json.dumps(payload["recent_refusals"], ensure_ascii=False)
 
 
-def test_refusal_sample_ring_is_bounded_to_50():
+def test_refusal_sample_ring_keeps_the_newest_50_first_in_first_out(monkeypatch):
+    from collections import deque
+
     from app import openai_api
 
     assert openai_api._REFUSAL_LOG.maxlen == 50
+    monkeypatch.setattr(openai_api, "_REFUSAL_LOG", deque(maxlen=50))
+    monkeypatch.setattr(openai_api, "_DIAG_LOG", deque(maxlen=openai_api._DIAG_LOG.maxlen))
+    for i in range(55):
+        openai_api._record_diag({"time": f"t{i}", "refusal_retried": True, "refusal_unresolved": False})
+    for i in range(20):
+        openai_api._record_diag({"time": f"ok{i}", "refusal_retried": False, "refusal_unresolved": False})
+
+    kept = [sample["time"] for sample in openai_api._REFUSAL_LOG]
+    assert kept == [f"t{i}" for i in range(5, 55)]
 
 
 def test_history_flag_names_the_refusing_account_after_a_switch():

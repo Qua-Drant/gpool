@@ -65,6 +65,9 @@ _REFUSAL_PREFIXES = (
     "i'm a language model and don't have the capacity to help with that",
     "i'm a text-based ai and can't help with that",
     "由于程序代码的局限,我没法办到",
+    "身为一个语言模型,我没办法提供这方面的帮助",
+    "我是一个语言模型,这超出了我的设计用途",
+    "我只会生成文本,你提出的问题超出了我的程序逻辑范畴",
 )
 _REFUSAL_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
 _REFUSAL_SPACE_RE = re.compile(r"\s+")
@@ -1228,6 +1231,9 @@ async def stream_generation(
                         can_retry_quota = retry_mode is None and tools.active and not extra_used
                         quota_holding = can_retry_quota
                         local_thoughts_emitted = 0
+                        # Refusal checks use this call's own thoughts: thoughts carried over from an earlier call
+                        # must not hide a thoughtless canned refusal.
+                        attempt_thoughts = ""
 
                         cached_chat = (
                             _lookup_cached_chat(used_alias, resolved.served_name, prefix_key)
@@ -1269,6 +1275,7 @@ async def stream_generation(
                                     except Exception:
                                         output_rejected = True
                                         raise
+                                    attempt_thoughts = thoughts
                                     combined_thoughts = (
                                         f"{emitted_thoughts_prefix}\n{thoughts}"
                                         if (emitted_thoughts_prefix and thoughts)
@@ -1279,7 +1286,7 @@ async def stream_generation(
                                         can_retry_refusal
                                         and not yielded_content
                                         and not _has_early_tool_fence(text)
-                                        and _might_be_refusal_prefix(text, combined_thoughts)
+                                        and _might_be_refusal_prefix(text, thoughts)
                                     ):
                                         pending_first = result
                                         continue
@@ -1332,6 +1339,7 @@ async def stream_generation(
                             result = None
                             pending_first = None
                             quota_holding = False
+                            attempt_thoughts = ""
                             chat_obj = client.start_chat(model=resolved.model) if can_chat else None
                             extra_kw = _client_gen_kwargs(client.generate_content_stream, service, chat_obj)
                             wire = prompt_with_tools(bundle, tools, delta_only=False)
@@ -1351,6 +1359,7 @@ async def stream_generation(
                                         text, thoughts = check_output_incremental(
                                             service, output, widget_stripper, text_guard, thought_guard
                                         )
+                                        attempt_thoughts = thoughts
                                         result = GenerationResult(text, resolved, thoughts=thoughts)
                                         yielded_content = True
                                         yielded_any = True
@@ -1373,7 +1382,7 @@ async def stream_generation(
                             can_retry_refusal
                             and not yielded_content
                             and not final_res.tool_calls
-                            and _is_refusal(final_res.text, final_res.thoughts)
+                            and _is_refusal(final_res.text, attempt_thoughts)
                         ):
                             refusal_retry_used = True
                             if prefix_key:
@@ -1413,7 +1422,7 @@ async def stream_generation(
                             continue
                         if diag is not None:
                             diag["thought_chars"] = len(final_res.thoughts)
-                            if not final_res.tool_calls and _is_refusal(final_res.text, final_res.thoughts):
+                            if not final_res.tool_calls and _is_refusal(final_res.text, attempt_thoughts):
                                 diag["refusal_unresolved"] = True
                         _note_stream_end(diag, chat_obj)
                         _store_cached_chat(
