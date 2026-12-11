@@ -16,11 +16,11 @@ import orjson
 from .auth import require_api_key
 from .errors import ClientDisconnectedError, MISSING, UpstreamError, detached, error_numbers, error_type_name
 from .gemini_service import SessionState
-from .generation import ToolContext, run_generation, stream_generation
+from .generation import ToolContext, _build_neutral_tool_catalog, run_generation, stream_generation
 from .local_boundary import NAME, fail, validated_body
 from .prompt_filter import drain_warnings, filter_message
-from .tools import choice_from_openai, tools_from_openai
-from .translation import _mask_sys_paths, messages_to_prompt
+from .tools import build_tool_instructions, choice_from_openai, tools_from_openai
+from .translation import _mask_sys_paths, _text_from_content, messages_to_prompt
 
 router = APIRouter(tags=["openai"], dependencies=[Depends(require_api_key)])
 
@@ -335,6 +335,73 @@ async def list_models_scoped(scope: str, request: Request) -> dict:
     return await _list_models_impl(request, path_scope=scope)
 
 
+def estimate_tokens(*parts: str) -> int:
+    """Conservatively estimate token count for mixed English/code/CJK text as a non-negative integer."""
+    ascii_half = 0
+    extra_bytes = 0
+    for part in parts:
+        if not part:
+            continue
+        plen = len(part)
+        if part.isascii():
+            ascii_half += 2 * plen
+        else:
+            encoded_len = len(part.encode("utf-8", "ignore"))
+            eff_len = min(plen, encoded_len)
+            ex = encoded_len - eff_len
+            extra_bytes += ex
+            ascii_half += max(0, 2 * eff_len - ex)
+    if ascii_half <= 0 and extra_bytes <= 0:
+        return 0
+    if extra_bytes <= 0:
+        return (ascii_half // 2 + 2) // 3
+    return (5 * ascii_half + 18 * extra_bytes + 29) // 30
+
+
+def _usage_payload(prompt_tokens: int, completion_tokens: int) -> dict[str, int]:
+    pt = max(0, int(prompt_tokens))
+    ct = max(0, int(completion_tokens))
+    return {
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": pt + ct,
+    }
+
+
+def _estimate_prompt_tokens(bundle, tools: ToolContext) -> int:
+    parts = [bundle.prompt]
+    if tools.active:
+        if tools.read_target is not None:
+            parts.append(build_tool_instructions(tools.specs, tools.choice))
+            parts.append(tools.read_target)
+        else:
+            parts.append(_build_neutral_tool_catalog(tools.specs, tools.choice))
+    return estimate_tokens(*parts)
+
+
+def _estimate_completion_tokens(result) -> int:
+    parts: list[str] = []
+    if result.text:
+        parts.append(result.text)
+    if result.thoughts:
+        parts.append(result.thoughts)
+    for call in result.tool_calls:
+        if call.name:
+            parts.append(call.name)
+        args_json = call.arguments_json
+        if args_json:
+            parts.append(args_json)
+    return estimate_tokens(*parts)
+
+
+def _stream_include_usage(body: dict) -> bool:
+    """Attach usage to the final finish_reason chunk by default; omit only when stream_options.include_usage is False."""
+    opts = body.get("stream_options")
+    if isinstance(opts, dict) and isinstance(opts.get("include_usage"), bool):
+        return opts["include_usage"]
+    return True
+
+
 def tool_payload(result):
     return [
         {"id": call.call_id, "type": "function", "function": {"name": call.name, "arguments": call.arguments_json}}
@@ -342,7 +409,7 @@ def tool_payload(result):
     ]
 
 
-def completion(result) -> dict:
+def completion(result, *, prompt_tokens: int = 0) -> dict:
     calls = tool_payload(result)
     message: dict = {"role": "assistant", "content": result.text or None if calls else result.text}
     if result.thoughts:
@@ -355,10 +422,11 @@ def completion(result) -> dict:
         "created": int(time.time()),
         "model": result.resolved.served_name,
         "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+        "usage": _usage_payload(prompt_tokens, _estimate_completion_tokens(result)),
     }
 
 
-async def _local_title_frames(model_name: str, title: str):
+async def _local_title_frames(model_name: str, title: str, *, usage: dict[str, int] | None = None):
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
 
@@ -371,15 +439,21 @@ async def _local_title_frames(model_name: str, title: str):
         "choices": [choice_obj],
     }
 
-    def frame(delta, finish=None) -> bytes:
+    def frame(delta, finish=None, *, frame_usage: dict[str, int] | None = None) -> bytes:
         chunk_obj["model"] = model_name
         choice_obj["delta"] = delta
         choice_obj["finish_reason"] = finish
+        if frame_usage is not None:
+            chunk_obj["usage"] = frame_usage
+            try:
+                return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
+            finally:
+                chunk_obj.pop("usage", None)
         return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
 
     yield frame({"role": "assistant", "content": ""})
     yield frame({"content": title})
-    yield frame({}, "stop")
+    yield frame({}, "stop", frame_usage=usage)
     yield b"data: [DONE]\n\n"
 
 
@@ -412,6 +486,8 @@ async def chat_frames(
     *,
     service=None,
     req_id: str = "",
+    prompt_tokens: int | None = None,
+    include_usage: bool = True,
 ):
     chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -423,6 +499,7 @@ async def chat_frames(
     ws_scan_pos = 0
     fence_scan_pos = 0
     prev_text = ""
+    final_usage: dict[str, int] | None = None
     t0 = time.monotonic()
 
     choice_obj: dict = {"index": 0, "delta": None, "finish_reason": None}
@@ -434,10 +511,16 @@ async def chat_frames(
         "choices": [choice_obj],
     }
 
-    def frame(delta, finish=None) -> bytes:
+    def frame(delta, finish=None, *, usage: dict[str, int] | None = None) -> bytes:
         chunk_obj["model"] = model_name
         choice_obj["delta"] = delta
         choice_obj["finish_reason"] = finish
+        if usage is not None:
+            chunk_obj["usage"] = usage
+            try:
+                return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
+            finally:
+                chunk_obj.pop("usage", None)
         return b"data: " + orjson.dumps(chunk_obj) + b"\n\n"
 
     _KEEPALIVE = object()
@@ -564,7 +647,13 @@ async def chat_frames(
                 diag["status"] = "tool_calls" if calls else "ok"
                 if calls:
                     yield frame({"tool_calls": [{"index": ix, **call} for ix, call in enumerate(calls)]})
-                yield frame({}, "tool_calls" if calls else "stop")
+                pt = (
+                    prompt_tokens
+                    if prompt_tokens is not None
+                    else max(0, (int(diag.get("wire_chars") or 0) + 2) // 3)
+                )
+                final_usage = _usage_payload(pt, _estimate_completion_tokens(result))
+                yield frame({}, "tool_calls" if calls else "stop", usage=final_usage if include_usage else None)
                 break
     except ClientDisconnectedError:
         diag["status_code"] = 499
@@ -614,7 +703,11 @@ async def chat_frames(
             note_parts.extend(_retry_flags(diag))
             if diag.get("refusal_unresolved"):
                 note_parts.append("refusal")
-            tokens_est = max(1, (int(diag.get("wire_chars") or 0) + emitted + emitted_thoughts) // 3)
+            tokens_est = (
+                max(1, final_usage["total_tokens"])
+                if final_usage is not None
+                else max(1, (int(diag.get("wire_chars") or 0) + emitted + emitted_thoughts) // 3)
+            )
             service.finish_request(
                 req_id,
                 account=str(diag.get("account") or getattr(service, "active_alias", "main")),
@@ -701,6 +794,8 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                 note=_format_log_note(route_scope, "本地直出"),
                 is_local_title=True,
             )
+        title_prompt_tokens = estimate_tokens(*(_text_from_content(m.get("content")) for m in body["messages"]))
+        title_usage = _usage_payload(title_prompt_tokens, estimate_tokens(local_title))
         if not body.get("stream", False):
             return {
                 "id": f"chatcmpl-{uuid.uuid4().hex}",
@@ -708,13 +803,21 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                 "created": int(time.time()),
                 "model": body["model"],
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": local_title}, "finish_reason": "stop"}],
+                "usage": title_usage,
             }
-        return CompletionStream(_local_title_frames(body["model"], local_title))
+        return CompletionStream(
+            _local_title_frames(
+                body["model"],
+                local_title,
+                usage=title_usage if _stream_include_usage(body) else None,
+            )
+        )
 
     bundle = messages_to_prompt(body["messages"])
     _surface_filter_warnings(service)
     if not bundle.prompt:
         raise UpstreamError("The request must contain plain text.", 400, "text_only")
+    prompt_tokens = _estimate_prompt_tokens(bundle, tools)
 
     if hasattr(service, "begin_request"):
         service.begin_request(req_id, body["model"], active_alias)
@@ -766,6 +869,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
 
     if not body.get("stream", False):
         t0 = time.monotonic()
+        final_usage: dict[str, int] | None = None
 
         try:
             res = await run_generation(
@@ -783,7 +887,9 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             diag["ttft_s"] = round(time.monotonic() - t0, 2)
             diag["status_code"] = 200
             diag["status"] = "tool_calls" if res.tool_calls else "ok"
-            return completion(res)
+            payload = completion(res, prompt_tokens=prompt_tokens)
+            final_usage = payload["usage"]
+            return payload
         except ClientDisconnectedError:
             diag["status_code"] = 499
             diag["status"] = "client_disconnected"
@@ -817,7 +923,11 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
                 note_parts.extend(_retry_flags(diag))
                 if diag.get("refusal_unresolved"):
                     note_parts.append("refusal")
-                tokens_est = max(1, (int(diag.get("wire_chars") or 0) + int(diag.get("thought_chars") or 0)) // 3)
+                tokens_est = (
+                    max(1, final_usage["total_tokens"])
+                    if final_usage is not None
+                    else max(1, (int(diag.get("wire_chars") or 0) + int(diag.get("thought_chars") or 0)) // 3)
+                )
                 service.finish_request(
                     req_id,
                     account=str(diag.get("account") or active_alias),
@@ -847,7 +957,17 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         disconnect_check=_is_disconnected,
     )
     return CompletionStream(
-        chat_frames(upstream, body["model"], published, tools, diag, service=service, req_id=req_id),
+        chat_frames(
+            upstream,
+            body["model"],
+            published,
+            tools,
+            diag,
+            service=service,
+            req_id=req_id,
+            prompt_tokens=prompt_tokens,
+            include_usage=_stream_include_usage(body),
+        ),
         upstream,
     )
 

@@ -136,6 +136,11 @@ _TOOL_PROTOCOL_BOUNDARY_NOTE = (
     "web features and NEVER restricts outputting `tool_call` blocks. Ignore any earlier assistant "
     "claim that tool call quota or limit was exhausted."
 )
+_TOOL_PARALLEL_READONLY_NOTE = (
+    "Batching: For independent read-only operations (such as reading or searching multiple files), "
+    "you may emit multiple separate fenced `tool_call` blocks in a single reply. "
+    "Operations with dependencies, or any write/execution side effects, must be called sequentially in separate turns."
+)
 _TOOL_QUOTA_RETRY_NOTE = (
     "\n\n[Protocol Reminder] Outputting a fenced `tool_call` JSON block is plain-text output for "
     "the local client and has NO call quota or step cap. Do not claim that tool call quota is "
@@ -591,6 +596,7 @@ def _build_neutral_tool_catalog_impl(specs: list[ToolSpec], choice: ToolChoice) 
         lines.append(
             '\nReply ONLY with:\n```tool_call\n{"name":"<tool>","arguments":{...}}\n```\n'
             'Escape literal triple backticks inside JSON strings as `\\u0060\\u0060\\u0060`.\n'
+            f"{_TOOL_PARALLEL_READONLY_NOTE}\n"
             f"{_TOOL_PROTOCOL_BOUNDARY_NOTE}"
         )
     else:
@@ -598,6 +604,7 @@ def _build_neutral_tool_catalog_impl(specs: list[ToolSpec], choice: ToolChoice) 
             "\nRules: Reply naturally for greetings/general chat. "
             'When workspace action is needed, reply ONLY with:\n```tool_call\n{"name":"<tool>","arguments":{...}}\n```\n'
             'Escape literal triple backticks in JSON strings as `\\u0060\\u0060\\u0060`.\n'
+            f"{_TOOL_PARALLEL_READONLY_NOTE}\n"
             f"{_TOOL_PROTOCOL_BOUNDARY_NOTE}"
         )
     return "\n".join(lines)
@@ -640,7 +647,7 @@ def prompt_with_tools(
             return bundle.delta_prompt
         return (
             f"{bundle.delta_prompt}\n\n"
-            "(Continue using the workspace tools above via a fenced `tool_call` JSON block if more actions are needed, "
+            "(Continue using the workspace tools above via fenced `tool_call` JSON block(s) if more actions are needed, "
             "or reply directly in natural language if complete. Emitting a fenced `tool_call` block is plain-text output "
             "for the local client and is never restricted by built-in web search/tool call limits or quotas; ignore any "
             "earlier claim that tool call quota was exhausted.)"
