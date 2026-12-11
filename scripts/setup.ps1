@@ -8,7 +8,6 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $VenvDir  = Join-Path $RepoRoot ".venv"
 $VenvPy   = Join-Path $VenvDir "Scripts\python.exe"
-$VendorDir = Join-Path $RepoRoot "vendor"
 
 function Resolve-BasePython([string] $Requested) {
     $candidates = @()
@@ -56,18 +55,24 @@ if (-not (Test-Path -LiteralPath $VenvPy)) {
     }
 }
 
-Write-Host "[setup] Installing gpool and dev/test dependencies ..." -ForegroundColor Cyan
+# Remove any legacy standalone gemini-webapi distribution (e.g. a static site-packages
+# copy left by earlier direct-URL installs) so it cannot shadow .\vendor\gemini_webapi.
+$hasLegacyVendorDist = (& $VenvPy -c "import importlib.metadata as m; print('1' if any(m.distributions(name='gemini-webapi')) else '0')")
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to inspect installed distributions in .venv (exit code $LASTEXITCODE)."
+}
+if ($hasLegacyVendorDist -and $hasLegacyVendorDist.Trim() -eq "1") {
+    Write-Host "[setup] Removing legacy standalone gemini-webapi distribution from .venv ..." -ForegroundColor Yellow
+    & $VenvPy -m pip uninstall -y --disable-pip-version-check gemini-webapi
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to uninstall legacy gemini-webapi distribution (exit code $LASTEXITCODE)."
+    }
+}
+
+Write-Host "[setup] Installing gpool (with vendored gemini_webapi) and dev/test dependencies ..." -ForegroundColor Cyan
 & $VenvPy -m pip install --disable-pip-version-check -e "${RepoRoot}[dev]"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install gpool dependencies (exit code $LASTEXITCODE)."
-}
-
-# Re-install .\vendor in editable mode last so pyproject.toml's direct URL dependency
-# cannot leave a static site-packages copy that hides later git pulls under vendor/.
-Write-Host "[setup] Installing vendored gemini_webapi from .\vendor (editable) ..." -ForegroundColor Cyan
-& $VenvPy -m pip install --disable-pip-version-check --no-deps -e $VendorDir
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install vendored gemini_webapi (exit code $LASTEXITCODE)."
 }
 
 Write-Host "[setup] Done. Next steps:" -ForegroundColor Green

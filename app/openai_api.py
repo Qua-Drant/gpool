@@ -234,7 +234,6 @@ def _partial_fence_tail_len(text: str) -> int:
         abs_idx = len(text) - (len(tail) - idx)
         if _at_line_start(text, abs_idx) and _could_become_tool_fence(tail[idx + 3 :]):
             return len(tail) - idx
-        return 0
     if text.endswith("``") and _at_line_start(text, len(text) - 2):
         return 2
     if text.endswith("`") and _at_line_start(text, len(text) - 1):

@@ -108,6 +108,7 @@ async def test_serve_returns_10_when_payload_has_no_psid(capsys):
 
 def test_start_script_ast_and_non_destructive_exit_code_branches():
     ps_script = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $Path = $env:GPOOL_TEST_START_SCRIPT
 $tokens = $null
 $errors = $null
@@ -157,6 +158,7 @@ function Inspect-Block($blk) {
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )
@@ -458,6 +460,81 @@ def test_partial_fence_tail_len_holds_tool_and_function_json_fences(snippet: str
 )
 def test_partial_fence_tail_len_does_not_hold_non_tool_fences(snippet: str):
     assert openai_api._partial_fence_tail_len(snippet) == 0
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected"),
+    [
+        ("```python\nprint(1)\n```\n`", 1),
+        ("```python\nprint(1)\n```\n``", 2),
+        ("```python\nprint(1)\n```\n  ``", 2),
+        ('```json\n{"other": 1}\n```\n`', 1),
+        ('```json\n{"other": 1}\n```\n``', 2),
+        ("```python\nprint(1)\n```\ninline`", 0),
+        ("```python\nprint(1)\n```\n````", 0),
+    ],
+)
+def test_partial_fence_tail_len_falls_through_after_closed_code_block(snippet: str, expected: int):
+    assert openai_api._partial_fence_tail_len(snippet) == expected
+
+
+async def test_streaming_chat_frames_holds_backticks_immediately_after_closed_code_block():
+    prefix = "Example:\n```python\nprint(1)\n```\n"
+    steps = [
+        prefix,
+        "`",
+        "`",
+        "`tool_call\n",
+        '{"name": "read", "arguments": {"path": "a.py"}}\n```',
+    ]
+    acc = ""
+    frames = []
+    for s in steps:
+        acc += s
+        frames.append(acc)
+
+    resolved = SimpleNamespace(served_name="gemini-4-hydrogen")
+    tools = generation.ToolContext(
+        specs=[ToolSpec(name="read", description="read file")],
+        choice=ToolChoice("auto"),
+        read_target=None,
+    )
+
+    async def _upstream():
+        for txt in frames[:-1]:
+            yield (generation.GenerationResult(txt, resolved), False)
+        yield (
+            generation.GenerationResult(
+                prefix,
+                resolved,
+                tool_calls=[ParsedToolCall(name="read", arguments={"path": "a.py"}, call_id="c1")],
+            ),
+            True,
+        )
+
+    visible_parts: list[str] = []
+    emitted_calls: list[dict] = []
+    finish_reason = None
+    diag = {"ttft_s": None, "wire_chars": 100}
+    async for raw_frame in openai_api.chat_frames(_upstream(), "gemini-4-hydrogen", [False], tools, diag):
+        line = raw_frame.decode("utf-8").strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        obj = json.loads(line[6:])
+        choice = obj["choices"][0]
+        delta = choice.get("delta") or {}
+        if "content" in delta:
+            visible_parts.append(delta["content"])
+        if "tool_calls" in delta:
+            emitted_calls.extend(delta["tool_calls"])
+        if choice.get("finish_reason"):
+            finish_reason = choice["finish_reason"]
+
+    visible = "".join(visible_parts)
+    assert visible == prefix
+    assert len(emitted_calls) == 1
+    assert emitted_calls[0]["function"]["name"] == "read"
+    assert finish_reason == "tool_calls"
 
 
 @pytest.mark.parametrize("key_name", ["tool", "function"])

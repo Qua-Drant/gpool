@@ -28,7 +28,7 @@ cd gpool
 .\scripts\setup.ps1
 ```
 
-`.\scripts\setup.ps1` 会自动创建独立 `.venv`，安装 `gpool` 及测试依赖，并以本地可编辑模式安装加固版 `.\vendor`（`gemini-webapi`）。*（手动等效步骤：`python -m venv .venv`，再依次执行 `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` 与 `--no-deps -e .\vendor`。）*
+`.\scripts\setup.ps1` 会自动创建独立 `.venv`、安全清理历史遗留的独立 `gemini-webapi` 发行版（如有），并单步可编辑安装 `gpool`（直接映射仓内 `app` 与加固版 `.\vendor\gemini_webapi`）及 `dev` 测试依赖。*（手动等效步骤：`python -m venv .venv`，再执行 `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`。）*
 
 ### 2. 首次启动与隔离 Chrome 登录录入
 
@@ -193,7 +193,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 <details>
 <summary>可选：本地提示词过滤插件钩子（<code>GPOOL_PROMPT_FILTER</code>）</summary>
 
-将 `GPOOL_PROMPT_FILTER` 指向受信任的本机 `.py` 文件，可按需实现以下任意钩子（异常时仅记一条告警并原样放行，修改插件后需重启网关）：
+将 `GPOOL_PROMPT_FILTER` 指向受信任的本机 `.py` 文件，可按需实现以下任意钩子（异常时仅记一条告警并原样放行；修改已配置的插件文件内容会在下一次请求自动热生效，仅切换环境变量路径时需重启网关）：
 
 | 钩子 | 传入内容 | 返回值 |
 | --- | --- | --- |
@@ -234,7 +234,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
   $env:GPOOL_PROXY = "http://127.0.0.1:<PROXY_PORT>"
   .\Start-GeminiPool.ps1
   ```
-- **拉取更新（`git pull`）后出现导入报错或特性未生效**：若更新涉及 `vendor/gemini_webapi` 或依赖变更，请重新执行安装脚本刷新 `./vendor` 可编辑安装：
+- **拉取更新（`git pull`）后出现导入报错或特性未生效**：若更新涉及 `vendor/gemini_webapi` 或 `pyproject.toml` 依赖变更，请重新执行安装脚本刷新可编辑安装并清理旧副本：
   ```powershell
   .\scripts\setup.ps1
   # 如需彻底重建 .venv：
