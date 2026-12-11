@@ -346,9 +346,11 @@ def estimate_tokens(*parts: str) -> int:
         if part.isascii():
             ascii_half += 2 * plen
         else:
-            ex = len(part.encode("utf-8")) - plen
+            encoded_len = len(part.encode("utf-8", "ignore"))
+            eff_len = min(plen, encoded_len)
+            ex = encoded_len - eff_len
             extra_bytes += ex
-            ascii_half += max(0, 2 * plen - ex)
+            ascii_half += max(0, 2 * eff_len - ex)
     if ascii_half <= 0 and extra_bytes <= 0:
         return 0
     if extra_bytes <= 0:
@@ -393,6 +395,7 @@ def _estimate_completion_tokens(result) -> int:
 
 
 def _stream_include_usage(body: dict) -> bool:
+    """Attach usage to the final finish_reason chunk by default; omit only when stream_options.include_usage is False."""
     opts = body.get("stream_options")
     if isinstance(opts, dict) and isinstance(opts.get("include_usage"), bool):
         return opts["include_usage"]

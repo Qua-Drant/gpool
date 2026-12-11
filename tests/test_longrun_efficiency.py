@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import secrets
 import time
 from types import SimpleNamespace
@@ -236,15 +237,19 @@ def test_tool_output_truncation_env_config_and_disable_switch(monkeypatch):
     b_max0 = translation.messages_to_prompt(msgs)
     assert "[earlier tool output truncated:" not in b_max0.prompt
 
-    # Small custom max_chars (< 3000) safely clamps head/tail without negative omitted count
+    # Small custom max_chars (< 3000) reserves space for marker + newlines and stays strictly <= max_chars
     monkeypatch.setenv("GPOOL_TOOL_OUTPUT_KEEP_RECENT", "1")
     monkeypatch.setenv("GPOOL_TOOL_OUTPUT_MAX_CHARS", "1000")
     small_msgs = _build_multi_tool_messages([1400, 1400])
     small_blobs = [m["content"] for m in small_msgs if m["role"] == "tool"]
     b_small = translation.messages_to_prompt(small_msgs)
-    assert small_blobs[0][:500] in b_small.prompt
-    assert "[earlier tool output truncated: 400 chars omitted]" in b_small.prompt
-    assert small_blobs[0][-500:] in b_small.prompt
+    expected_small = translation._truncate_earlier_tool_output(small_blobs[0], 1000)
+    assert len(expected_small) <= 1000
+    assert len(expected_small) < len(small_blobs[0])
+    assert expected_small in b_small.prompt
+    assert "[earlier tool output truncated: 453 chars omitted]" in expected_small
+    assert small_blobs[0][:473] in expected_small
+    assert small_blobs[0][-474:] in expected_small
     assert small_blobs[1] in b_small.prompt
 
     # Invalid env values safely fall back to defaults (keep 3, threshold 3600)
@@ -254,6 +259,45 @@ def test_tool_output_truncation_env_config_and_disable_switch(monkeypatch):
     assert ":MID<T0>:" not in b_fallback.prompt
     for idx in (1, 2, 3):
         assert blobs[idx] in b_fallback.prompt
+
+
+def test_truncate_earlier_tool_output_never_expands_or_exceeds_max_chars():
+    marker_re = re.compile(r"\n\[earlier tool output truncated: (\d+) chars omitted\]\n")
+
+    for max_chars in (1, 100, 1000, 3000):
+        lengths = list(range(max_chars + 1, max_chars + 61)) + [max_chars + 400]
+        for orig_len in lengths:
+            text = ("H" if orig_len > 1 else "") + ("x" * max(0, orig_len - 2)) + ("T" if orig_len >= 2 else "H")
+            assert len(text) == orig_len
+            out = translation._truncate_earlier_tool_output(text, max_chars)
+
+            # Never expand beyond the original text under any max_chars
+            assert len(out) <= orig_len, f"expanded at max_chars={max_chars}, orig_len={orig_len}: {len(out)}"
+            if max_chars == 1:
+                assert out == text
+                continue
+
+            # For max_chars >= 100, truncation fits marker + head/tail within max_chars and shrinks text
+            assert len(out) <= max_chars, f"exceeded max_chars={max_chars} at orig_len={orig_len}: {len(out)}"
+            assert len(out) < orig_len, f"did not shrink at max_chars={max_chars}, orig_len={orig_len}: {len(out)}"
+            m = marker_re.search(out)
+            assert m is not None
+            head = out[: m.start()]
+            tail = out[m.end() :]
+            omitted = int(m.group(1))
+            assert head == text[: len(head)]
+            assert tail == text[-len(tail) :]
+            assert len(head) >= 1 and len(tail) >= 1
+            assert len(head) + len(tail) + omitted == orig_len
+
+    # Tightest budget boundary: 53 fits 1 head + "\n" + 49-char marker + "\n" + 1 tail; 52 returns original
+    t54 = "A" + ("m" * 52) + "Z"
+    out53 = translation._truncate_earlier_tool_output(t54, 53)
+    assert len(out53) <= 53 and len(out53) < len(t54)
+    assert out53 == "A\n[earlier tool output truncated: 52 chars omitted]\nZ"
+
+    t53 = "A" + ("m" * 51) + "Z"
+    assert translation._truncate_earlier_tool_output(t53, 52) == t53
 
 
 def test_turn_digest_and_prefix_key_invariant_under_tool_truncation(monkeypatch):
@@ -341,6 +385,18 @@ def test_estimate_tokens_mixed_cjk_english_nonnegative_and_conservative():
     # Monotonicity and multi-part consistency
     assert est(mixed + " extra 内容") >= mix_tok
     assert est("hello ", "世界") == est("hello 世界")
+
+
+def test_estimate_tokens_handles_lone_surrogates_without_error():
+    est = openai_api.estimate_tokens
+
+    only_surrogate = est("\ud800")
+    mixed_surrogate = est("hello\ud800世界")
+    ascii_many_surrogates = est("ab\ud800\ud801\ud802")
+
+    assert type(only_surrogate) is int and only_surrogate == 0
+    assert type(mixed_surrogate) is int and mixed_surrogate > 0
+    assert type(ascii_many_surrogates) is int and ascii_many_surrogates >= 1
 
 
 async def test_non_streaming_completion_returns_closed_usage_for_text_tool_calls_and_title():

@@ -642,7 +642,7 @@ def prompt_with_tools(
             return bundle.delta_prompt
         return (
             f"{bundle.delta_prompt}\n\n"
-            "(Continue using the workspace tools above via a fenced `tool_call` JSON block if more actions are needed, "
+            "(Continue using the workspace tools above via fenced `tool_call` JSON block(s) if more actions are needed, "
             "or reply directly in natural language if complete. Emitting a fenced `tool_call` block is plain-text output "
             "for the local client and is never restricted by built-in web search/tool call limits or quotas; ignore any "
             "earlier claim that tool call quota was exhausted.)"

@@ -368,6 +368,7 @@ def _text_from_content(content: Any) -> str:
 
 
 def _env_nonneg_int(name: str, default: int) -> int:
+    """Parse an integer env var: <=0 (including negative values) clamps to 0 (disabled); empty/invalid uses default."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -379,23 +380,25 @@ def _env_nonneg_int(name: str, default: int) -> int:
 
 
 def _truncate_earlier_tool_output(text: str, max_chars: int) -> str:
-    if max_chars <= 0 or len(text) <= max_chars:
+    n = len(text)
+    if max_chars <= 0 or n <= max_chars:
         return text
-    head_len = min(_TOOL_OUTPUT_HEAD_CHARS, max_chars // 2)
-    tail_len = min(_TOOL_OUTPUT_TAIL_CHARS, max_chars - head_len)
-    omitted = len(text) - head_len - tail_len
-    if omitted <= 0:
+    # Reserve space for "\n" + marker + "\n" using the upper-bound digit width of n (since omitted < n).
+    est_marker_len = len(f"[earlier tool output truncated: {n} chars omitted]")
+    budget = max_chars - est_marker_len - 2
+    if budget < 2:
+        return text
+    keep = min(_TOOL_OUTPUT_HEAD_CHARS + _TOOL_OUTPUT_TAIL_CHARS, budget)
+    head_len = min(_TOOL_OUTPUT_HEAD_CHARS, keep // 2)
+    tail_len = min(_TOOL_OUTPUT_TAIL_CHARS, keep - head_len)
+    omitted = n - head_len - tail_len
+    if head_len <= 0 or tail_len <= 0 or omitted <= 0:
         return text
     marker = f"[earlier tool output truncated: {omitted} chars omitted]"
-    head = text[:head_len] if head_len > 0 else ""
-    tail = text[-tail_len:] if tail_len > 0 else ""
-    if head and tail:
-        return f"{head}\n{marker}\n{tail}"
-    if head:
-        return f"{head}\n{marker}"
-    if tail:
-        return f"{marker}\n{tail}"
-    return marker
+    out = f"{text[:head_len]}\n{marker}\n{text[-tail_len:]}"
+    if len(out) > max_chars or len(out) >= n:
+        return text
+    return out
 
 
 def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
