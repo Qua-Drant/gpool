@@ -29,12 +29,7 @@ TOOL_FENCE = re.compile(
     r"|(?:^|\n)[ \t]*```[ \t]*json[ \t]*\r?\n[ \t]*\{\s*\"(?:name|tool|function)\"\s*:",
     re.I,
 )
-_LINE_START_RE = re.compile(r"(?:^|\n)[ \t]*$")
 _FIRST_NON_WS_RE = re.compile(r"\S")
-_FENCE_CANDIDATE_PREFIXES = (
-    "tool_call", "tool_code", "toolcall",
-    'json\n{"name"', 'json\r\n{"name"', 'json\n{\n"name"', 'json\r\n{\r\n"name"',
-)
 _SECRET_SHAPE_RE = re.compile(
     r"(?:[0-9a-fA-F]{64}|__Secure-1PSID(?:TS)?=[^\s;]+|SAPISID=[^\s;]+|OSID=[^\s;]+)",
     re.I,
@@ -183,7 +178,7 @@ def _surface_filter_warnings(service) -> None:
 
 
 def _at_line_start(text: str, pos: int) -> bool:
-    """Zero-copy equivalent of `_LINE_START_RE.search(text[:pos])`."""
+    """Return True if only horizontal whitespace precedes pos on its line."""
     nl = text.rfind("\n", 0, pos)
     for i in range(nl + 1, pos):
         if text[i] not in " \t":
@@ -237,10 +232,8 @@ def _partial_fence_tail_len(text: str) -> int:
     idx = tail.rfind("```")
     if idx != -1:
         abs_idx = len(text) - (len(tail) - idx)
-        if _at_line_start(text, abs_idx):
-            after = tail[idx + 3 :].lstrip(" \t").lower()
-            if any(cand.startswith(after) for cand in _FENCE_CANDIDATE_PREFIXES):
-                return len(tail) - idx
+        if _at_line_start(text, abs_idx) and _could_become_tool_fence(tail[idx + 3 :]):
+            return len(tail) - idx
         return 0
     if text.endswith("``") and _at_line_start(text, len(text) - 2):
         return 2

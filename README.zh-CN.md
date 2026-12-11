@@ -138,6 +138,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 - **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-4-hydrogen`、`gemini-neon`、`gemini-carbon`，支持 `auto` / `default` 回落至 `gemini-auto`）。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-4-hydrogen-deep`）才开启 Deep Think 扩展思考。
 - **绑定账号 / 子池隔离路由**：仅支持配置 `base_url` + `api_key` + `model` 的标准 OpenAI 客户端，直接把 `base_url` 设为 `http://127.0.0.1:48963/a/work/v1`（单号绑定）或 `http://127.0.0.1:48963/a/work,backup/v1`（子池内均衡与切号）即可；支持自定义请求头的客户端也可用 `X-GPool-Account: work` 或 `work,backup` 访问 `/v1/...`（路径与请求头同时给出且不一致时返回 `400`）。如需让默认 `/v1/...` 也避开专职槽位实现双向隔离，可设置 `GPOOL_RESERVED_ACCOUNTS`（例如 `GPOOL_RESERVED_ACCOUNTS=backup`）。
 - **单号路由背压**：绑定单号的路由无法切号，其非流式请求在号忙、冷却、排队超时（上限 `60` 秒），或上游返回过载、错误码 `1095` 时，统一返回 `429` 并附 `Retry-After`（不超过 `60` 秒；错误码为 `account_busy` / `upstream_busy`）。上游吃紧时，该号对单号路由的并发上限减半（`4 -> 2 -> 1`，到 1 仍报错则按 `503` 退避短暂停，最长 `60` 秒）；每连续成功 3 次加回一档。暂停期间到达的请求若能在排队预算内等到暂停结束，就排队等待而不立刻失败。
+- **估算 `usage` 统计**：非流式响应（含 `<1ms` 本地标题快路径）与流式响应均返回本地保守估算的 `usage`（`prompt_tokens`、`completion_tokens`、`total_tokens = prompt_tokens + completion_tokens`，计入正文、`reasoning_content` 与序列化后的 `tool_calls`）。流式模式下默认附在携带 `finish_reason` 的最终分块上，传入 `stream_options: {"include_usage": false}` 可省略。
 
 ### 终端看板 4 视图与快捷键
 
@@ -185,6 +186,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_RESERVED_ACCOUNTS` | *（未设置）* | 逗号分隔的保留账号别名，自动从默认 `/v1/...` 均衡与切号中排除，但仍可通过 `/a/<scope>/v1` 或 `X-GPool-Account` 显式直达。 |
 | `GPOOL_ACCOUNT_MIN_INTERVAL_S` | *（未设置）* | 可选，逗号分隔的按账号最小发车间隔覆写（`alias=秒数`，别名忽略大小写，如 `batch=35,work=0`；非法、负数或非有限条目记警告并忽略）。 |
 | `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` | *（未设置）* | 可选，逗号分隔的按账号并发上限覆写（`alias=1..4`，别名忽略大小写，如 `batch=1`，同时封顶常规调度与单号自适应恢复上限；非法或非正条目记警告并忽略）。 |
+| `GPOOL_TOOL_OUTPUT_KEEP_RECENT` | `3` | 长对话翻译时完整保留的最近工具输出条数；更早的超长工具输出会保留头尾并插入省略标记。设为 `<= 0`（如 `0`）可关闭截断。 |
+| `GPOOL_TOOL_OUTPUT_MAX_CHARS` | `3600` | 超出 `GPOOL_TOOL_OUTPUT_KEEP_RECENT` 的更早工具输出触发头尾截断的字符阈值与长度上限（头尾各最多 1500 字并附省略标记）。设为 `<= 0` 可关闭截断。 |
 | `GPOOL_PROMPT_FILTER` | *（未设置）* | 可选，指向本机一个 `.py` 提示词过滤插件文件路径。 |
 
 <details>

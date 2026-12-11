@@ -23,6 +23,15 @@ from .pool import AccountPool, parse_account_concurrency_overrides, parse_accoun
 from .tui import DashboardTUI
 
 HOST = "127.0.0.1"
+EXIT_AUTH_REQUIRED = 10
+EXIT_STARTUP_TRANSIENT = 11
+_AUTH_FAILURE_STATUSES = frozenset({
+    "session_expired",
+    "missing_psid",
+    "auth_error",
+    "session_missing",
+    "server_verification_required",
+})
 BEARER_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _CURL_COOKIE_RE = re.compile(r"(?:^|\s)(?:-b|--cookie)\s+(['\"])(.*?)\1", re.S)
 _HDR_COOKIE_RE = re.compile(r"(?:^|[\r\n])\s*(?:(?:-H|--header)\s+['\"]?)?cookie\s*:\s*([^\r\n'\"]+)", re.I)
@@ -311,6 +320,21 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
     return pool, preferred
 
 
+def _startup_failure_exit_code(status: str) -> int:
+    """Return 10 only for confirmed auth/session failures; use 11 for transient/network/upstream errors."""
+    return EXIT_AUTH_REQUIRED if status in _AUTH_FAILURE_STATUSES else EXIT_STARTUP_TRANSIENT
+
+
+def _silence_runtime_loggers() -> None:
+    """Disable stdlib and loguru stderr sinks so background prewarm/failover never corrupts the TUI."""
+    logging.disable(logging.CRITICAL)
+    try:
+        from loguru import logger as loguru_logger
+    except ImportError:
+        return
+    loguru_logger.remove()
+
+
 async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
     token = str(payload.get("token") or "").strip()
     if not BEARER_RE.fullmatch(token):
@@ -320,13 +344,13 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
     pool, preferred = _build_pool_from_payload(port, payload)
     if not pool.slots:
         print("SESSION_STATUS=missing_psid", flush=True)
-        return 10
+        return EXIT_AUTH_REQUIRED
 
     status = await pool.activate_initial(preferred)
     if status != "active":
         print(f"SESSION_STATUS={status}", flush=True)
         await pool.close()
-        return 10
+        return _startup_failure_exit_code(status)
 
     app = create_app(token=token, service=pool)
     limit_concurrency = _env_int("GPOOL_LIMIT_CONCURRENCY", 64, low=16, high=512)
@@ -391,7 +415,7 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
 
 
 def main() -> int:
-    logging.disable(logging.CRITICAL)
+    _silence_runtime_loggers()
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=48963)
     parser.add_argument("--offline-probe", action="store_true")

@@ -611,10 +611,13 @@ def _build_neutral_tool_catalog_impl(specs: list[ToolSpec], choice: ToolChoice) 
 
 
 def _build_neutral_tool_catalog(specs: list[ToolSpec], choice: ToolChoice) -> str:
-    if prompt_filter.is_enabled():
+    filter_enabled = prompt_filter.is_enabled()
+    filter_key = prompt_filter.cache_key() if filter_enabled else None
+    if filter_enabled and filter_key is None:
         return _build_neutral_tool_catalog_impl(specs, choice)
     try:
         key = (
+            filter_key,
             choice.mode,
             tuple(choice.allowed),
             tuple(
@@ -782,7 +785,7 @@ def _store_cached_chat(
         return
     asst_msg: dict[str, Any] = {
         "role": "assistant",
-        "content": (result.text or "") if not result.tool_calls else (result.text or ""),
+        "content": result.text or "",
     }
     if result.tool_calls:
         asst_msg["tool_calls"] = [

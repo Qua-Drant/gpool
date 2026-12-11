@@ -55,7 +55,8 @@ function Unprotect-DpapiFile([string] $FilePath) {
 
 function Protect-DpapiFile([string] $FilePath, [string] $PlainText) {
     $secInput = ConvertTo-SecureString -String $PlainText -AsPlainText -Force
-    $secInput | ConvertFrom-SecureString | Set-Content -LiteralPath $FilePath -Encoding ASCII -NoNewline
+    $encrypted = $secInput | ConvertFrom-SecureString
+    Set-Content -LiteralPath $FilePath -Value $encrypted -Encoding ASCII -NoNewline
 }
 
 function New-RandomHexToken {
@@ -468,13 +469,17 @@ while ($true) {
         continue
     } elseif ($code -eq 10) {
         Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
-        $badFile = Get-SessionFilePath -Alias $activeAlias
-        Remove-Item -LiteralPath $badFile -Force -ErrorAction SilentlyContinue
-        Write-Host "`n[提示] 槽位 [$activeAlias] 的会话已过期或处于未登录态（已清理旧缓存），正在打开隔离浏览器刷新..." -ForegroundColor Yellow
+        Write-Host "`n[提示] 槽位 [$activeAlias] 的会话已过期或需要重新认证（原凭据文件已保留，仅在新 Cookie 录入成功时覆盖；按 Esc 取消保留原文件），正在打开隔离浏览器刷新..." -ForegroundColor Yellow
         if (-not (Acquire-AccountCookie -Alias $activeAlias)) {
             return
         }
         continue
+    } elseif ($code -eq 11) {
+        Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
+        Set-GPoolTitle "启动失败"
+        Write-Host "`n[提示] 网关启动连接上游失败（ExitCode=11，临时网络/代理/超时或上游异常）；已保留槽位 [$activeAlias] 的现有凭据。" -ForegroundColor Yellow
+        Write-Host "       请检查本机网络与代理配置（如 `$env:GPOOL_PROXY / HTTPS_PROXY）后重试。" -ForegroundColor Yellow
+        return
     } else {
         Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
         Write-Host "[退出] 网关异常退出（ExitCode=$code）。" -ForegroundColor Red
