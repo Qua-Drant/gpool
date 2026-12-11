@@ -1,6 +1,6 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
-# AGPL-3.0 §5(a) summary: Added MissingSessionError and ServerVerificationRequired exception classes,
-# and an optional numeric Gemini error code on APIError.
+# AGPL-3.0 §5(a) summary: Added MissingSessionError and ServerVerificationRequired exception classes.
+# Modified 2026-12-10: added optional numeric Gemini error_code field on APIError.
 from typing import Any
 
 

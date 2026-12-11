@@ -46,18 +46,42 @@ SOFTWARE.
 - **Original License**: GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`); full text included in [`LICENSE`](LICENSE) and [`vendor/LICENSE`](vendor/LICENSE).
 - **Affected Paths**: `vendor/gemini_webapi/`
 
-### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09)
+### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-11)
 
-Modified by `Qua-Drant` on **2026-12-09** for `gpool`:
+Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, and **2026-12-11** for `gpool`:
 
+#### 2026-12-09 — Transport Hardening, Credential Isolation & Fail-Closed Stubs
 1. **Restricted Endpoint Allowlist & Verification Guards** (`vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/exceptions.py`):
    - Added `SessionTransport` restricting upstream requests to a fixed allowlist (`Endpoint.INIT`, `Endpoint.BATCH_EXEC`, `Endpoint.GENERATE`, `Endpoint.ROTATE_COOKIES`).
    - Added HTTP/HTML verification challenge detection (`check_response`, `check_stream_fragment`) and `MissingSessionError` / `ServerVerificationRequired` exception types.
 2. **Explicit Proxy Opt-In & Loopback Offline Fixture Support** (`vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/utils/get_access_token.py`, `vendor/gemini_webapi/client.py`):
-   - Defaults to direct upstream connections with zero automatic local port probing; proxies are only used when explicitly configured via `GPOOL_PROXY`, `HTTPS_PROXY`, or `HTTP_PROXY`.
+   - Defaults to direct upstream connections with zero automatic local port probing; proxies are only used when explicitly configured via `GPOOL_PROXY`, `HTTPS_PROXY`, or `HTTP_PROXY`, rejecting runtime proxy/TLS-verification overrides with `PermissionError`.
    - Added loopback `fixture_port` routing for deterministic offline testing without contacting external Google endpoints.
-3. **Zero Disk Cookie Cache & Disabled Browser Cookie Extraction** (`vendor/gemini_webapi/utils/rotate_1psidts.py`, `vendor/gemini_webapi/utils/load_browser_cookies.py`):
+3. **Zero Disk Cookie Cache, Disabled Browser Extraction & Disabled Media/File I/O** (`vendor/gemini_webapi/utils/rotate_1psidts.py`, `vendor/gemini_webapi/utils/load_browser_cookies.py`, `vendor/gemini_webapi/utils/upload_file.py`, `vendor/gemini_webapi/types/image.py`, `vendor/gemini_webapi/types/video.py`, `vendor/gemini_webapi/client.py`):
    - Disabled all on-disk cookie cache read/write/migration helpers (`save_cookies`, `get_cookie_cache_dir`, `clear_cookies_cache`, etc.) and kept cookie rotation strictly in memory.
-   - Disabled `load_browser_cookies` so the gateway never reads browser profiles directly.
+   - Disabled `load_browser_cookies`, `upload_file`, non-text generation (`files`/`gem`/`deep_research`), and all `Image`/`Video`/`GeneratedMedia` download/save methods with fail-closed `PermissionError` stubs.
 4. **Optional `__Secure-1PSIDTS`, Extra Host Cookies & Stream Cleanup** (`vendor/gemini_webapi/client.py`, `vendor/gemini_webapi/utils/get_access_token.py`, `vendor/gemini_webapi/utils/local_transport.py`):
-   - Allowed initialization with `__Secure-1PSID` when `__Secure-1PSIDTS` is absent, added optional in-memory `extra_cookies` injection scoped to Google domains, and hardened credential clearing on `close()`.
+   - Allowed initialization with `__Secure-1PSID` when `__Secure-1PSIDTS` is absent, added in-memory `extra_cookies` injection scoped to Google domains, and hardened credential clearing on `close()`.
+
+#### 2026-12-10 — Model Policy Parsing, Numeric Error Preservation & Lossless Streaming Fast Paths
+5. **Chat Model Policy Parsing** (`vendor/gemini_webapi/types/availablemodel.py`, `vendor/gemini_webapi/client.py`):
+   - Added `part_body[24]` chat policy parsing (`parse_policy`, `policy_flags_for`, `row_flags_of`) and `locked` / `row_flags` / `policy_flags` fields on `AvailableModel` so models offered only as upgrades or omitted from the chat surface are marked unavailable.
+6. **Numeric Error Code Preservation & Version Tag** (`vendor/gemini_webapi/exceptions.py`, `vendor/gemini_webapi/client.py`, `vendor/pyproject.toml`):
+   - Added optional numeric `error_code` on `APIError` and tagged vendored distribution metadata as `0.0.post2+gpool`.
+7. **Lossless Streaming & Parsing Hot-Path Optimization** (`vendor/gemini_webapi/utils/parsing.py`, `vendor/gemini_webapi/types/candidate.py`, `vendor/gemini_webapi/client.py`, `vendor/gemini_webapi/utils/local_transport.py`):
+   - Added C-level UTF-16 scanning fast paths and delayed cursor compaction to `StreamingFrameParser` while preserving exact UTF-16 code-unit frame boundaries.
+   - Added `IncrementalHtmlUnescaper`, `&` precheck in `Candidate.decode_html`, `model_construct` fast path, and `_parse_candidate` short-circuits.
+
+#### 2026-12-11 — Error Cards, Tool Flags, Temporary-Session Isolation & Thorough Slimming
+8. **Error-Card Detection & Model Tool Flags** (`vendor/gemini_webapi/client.py`, `vendor/gemini_webapi/constants.py`, `vendor/gemini_webapi/types/candidate.py`, `vendor/gemini_webapi/types/modeloutput.py`):
+   - Added `is_error_card` detection and `error_card` flag/property on `Candidate` / `ModelOutput`.
+   - Added `TOOL_FLAG_INDEX = 49` and `MODEL_TOOL_FLAGS = {3: 40, 8: 40}` for 4 Neon and 4 Carbon generation requests.
+9. **Temporary-Session Memory Isolation & `GzXR5e` Cleanup** (`vendor/gemini_webapi/constants.py`, `vendor/gemini_webapi/client.py`):
+   - Aligned temporary-chat memory-isolation flags (`inner[68] = 2`, model header `[7] = 1` via `build_model_header(..., temporary=True)`).
+   - Added bounded asynchronous `GRPC.DELETE_CONVERSATION` (`GzXR5e`) cleanup on `_generate` exit (via `aclosing` / `finally`, cancelled and drained on `close()`) for temporary requests carrying `49=40`.
+10. **Strict Per-Instance `extra_cookies` & Lightweight `stream_diag`** (`vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/client.py`):
+    - Retired legacy global `_EXTRA_COOKIES` helpers in favor of strict per-instance `SessionTransport._extra_cookies` isolation (cleared on `close()`).
+    - Added optional `stream_diag` dict output for lightweight `stream_exit` reporting without `ChatSession`.
+11. **Stage 2B Thorough Slimming & Zero-Dependency Logging** (`vendor/gemini_webapi/`, `vendor/pyproject.toml`):
+    - Removed unused mixins (`components/chat_mixin.py`, `components/gem_mixin.py`, `components/research_mixin.py`, `components/__init__.py`), unused types/helpers (`types/chathistory.py`, `types/chatinfo.py`, `types/gem.py`, `types/research.py`, `types/researchresult.py`, `utils/decorators.py`, `utils/research.py`), `ChatSession` / `start_chat`, deprecated `Model` enum / `warn_deprecated_model` / `_resolve_enum_model`, unused `GRPC`/`Field`/upload helpers (`_generate_random_name`, `parse_file_name`), unreachable `_generate` branches (`auto_close`/`auto_refresh`/watchdog/`_quota_reset_hint`/`_recent_chats`/`deep_research`/`gem`/`files` body), and legacy `compute_deltas` / `get_delta_by_fp_len` delta computation, while preserving all 18 fail-closed `PermissionError` stubs.
+    - Replaced third-party `loguru` in `vendor/gemini_webapi/utils/logger.py` with a zero-dependency stdlib `logging` wrapper defaulting to `NullHandler` (`propagate=False`) and removed `loguru` from `pyproject.toml` and `vendor/pyproject.toml`.

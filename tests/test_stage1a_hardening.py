@@ -400,20 +400,25 @@ def test_prompt_filter_lru_respects_64kb_and_64_entry_caps_and_fail_open(
     assert sum(r.name == "gpool.prompt_filter" for r in caplog.records) == 1
 
 
-# ---- 4. loguru silencing at app.__main__ startup ----
+# ---- 4. stdlib vendor logger & app.__main__ stderr silence (no loguru dependency) ----
 
-def test_app_main_silences_loguru_stderr():
+def test_app_main_and_vendor_logger_keep_stderr_silent_without_loguru():
     code = (
-        "import sys\n"
+        "import logging, sys\n"
         "import app.__main__ as main_mod\n"
-        "from loguru import logger as root_logger\n"
-        "from gemini_webapi.utils.logger import logger as vendor_logger\n"
+        "from gemini_webapi.utils.logger import logger as vendor_logger, set_log_level\n"
+        "assert 'loguru' not in sys.modules\n"
+        "vendor_logger.success('Gemini client initialized successfully.')\n"
+        "vendor_logger.warning('background quota log must stay silent by default')\n"
+        "vendor_logger.error('default NullHandler must not emit to stderr')\n"
+        "set_log_level('DEBUG')\n"
         "sys.argv = ['app', '--port', '80']\n"
         "rc = main_mod.main()\n"
         "assert rc == 2\n"
-        "vendor_logger.success('Gemini client initialized successfully.')\n"
-        "root_logger.warning('background quota log must stay silent')\n"
-        "print('HANDLERS=' + str(len(root_logger._core.handlers)))\n"
+        "vendor_logger.success('still silent after main() disables stdlib logging')\n"
+        "logging.getLogger('gpool.test').warning('stdlib warning must stay silent')\n"
+        "assert 'loguru' not in sys.modules\n"
+        "print('STDERR_SILENT_OK')\n"
     )
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT)
@@ -428,7 +433,7 @@ def test_app_main_silences_loguru_stderr():
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert proc.stderr == ""
-    assert "HANDLERS=0" in proc.stdout
+    assert "STDERR_SILENT_OK" in proc.stdout
 
 
 # ---- 5. _partial_fence_tail_len consistency (tool / function keys) + streaming hold ----

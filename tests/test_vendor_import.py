@@ -88,11 +88,16 @@ def test_pyproject_packages_vendor_directly_without_direct_url_and_slims_deps():
     assert "app" in wheel_packages
     assert "vendor/gemini_webapi" in wheel_packages
 
-    # Runtime dependency slimming: httpx moves to [dev], uvicorn drops [standard] extras
+    # Runtime dependency slimming: httpx moves to [dev], uvicorn drops [standard] extras, loguru removed
     assert not any(dep.lower().startswith("httpx") for dep in deps), deps
     assert any(dep.lower().startswith("httpx") for dep in dev_deps), dev_deps
     assert not any("uvicorn[standard]" in dep.lower() for dep in deps), deps
     assert any(dep.startswith("uvicorn>=") or dep.startswith("uvicorn==") for dep in deps), deps
+    assert not any(dep.lower().startswith("loguru") for dep in deps), deps
+
+    vendor_toml = tomllib.loads((REPO_ROOT / "vendor" / "pyproject.toml").read_text(encoding="utf-8"))
+    vendor_deps = vendor_toml.get("project", {}).get("dependencies", [])
+    assert not any(dep.lower().startswith("loguru") for dep in vendor_deps), vendor_deps
 
 
 def test_setup_script_single_step_install_and_legacy_vendor_cleanup():
@@ -171,3 +176,149 @@ def test_pyproject_pytest_pythonpath_includes_vendor():
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pythonpath = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("pythonpath", [])
     assert "vendor" in pythonpath
+
+
+async def test_stage2b_vendor_slimming_permission_stubs_and_agpl_compliance():
+    import ast
+    import pytest
+
+    import gemini_webapi
+    from gemini_webapi import GeminiClient, constants, types as gw_types, utils as gw_utils
+    from gemini_webapi.types import GeneratedImage, GeneratedMedia, GeneratedVideo, Image, Video
+    from gemini_webapi.utils import (
+        get_access_token,
+        load_browser_cookies,
+        local_transport,
+        parsing as gw_parsing,
+        rotate_1psidts,
+        save_cookies,
+        upload_file,
+    )
+
+    # 1. Retired modules/directories remain absent
+    for rel in (
+        "vendor/gemini_webapi/components",
+        "vendor/gemini_webapi/utils/decorators.py",
+        "vendor/gemini_webapi/utils/research.py",
+        "vendor/gemini_webapi/types/chathistory.py",
+        "vendor/gemini_webapi/types/chatinfo.py",
+        "vendor/gemini_webapi/types/gem.py",
+        "vendor/gemini_webapi/types/research.py",
+        "vendor/gemini_webapi/types/researchresult.py",
+    ):
+        assert not (REPO_ROOT / rel).exists(), f"Retired path still exists: {rel}"
+
+    # 2. Retired symbols remain absent
+    assert not hasattr(gemini_webapi, "ChatSession")
+    for sym in (
+        "start_chat",
+        "reset_close_task",
+        "start_auto_refresh",
+        "start_activity_watchdog",
+        "_quota_reset_hint",
+        "_resolve_enum_model",
+    ):
+        assert not hasattr(GeminiClient, sym), f"GeminiClient.{sym} should be retired"
+    for slot in ("_recent_chats", "_gems", "auto_close", "auto_refresh", "close_task", "refresh_task", "activity_task"):
+        assert slot not in GeminiClient.__slots__, f"GeminiClient slot {slot} should be retired"
+    for sym in ("Model", "warn_deprecated_model", "GEM_FLAG_INDEX"):
+        assert not hasattr(constants, sym), f"constants.{sym} should be retired"
+    for sym in ("Gem", "GemJar", "ChatInfo", "ChatTurn", "ChatHistory", "DeepResearchPlan", "DeepResearchDocument", "DeepResearchResult"):
+        assert not hasattr(gw_types, sym), f"types.{sym} should be retired"
+    for sym in ("parse_file_name", "_generate_random_name", "get_delta_by_fp_len", "get_clean_text", "get_rich_content_field", "running", "execute_with_retry"):
+        assert not hasattr(gw_utils, sym), f"utils.{sym} should be retired"
+    assert not hasattr(gw_parsing, "get_delta_by_fp_len")
+
+    # 3. All 18 fail-closed PermissionError stubs remain intact in AST and at runtime
+    perm_raise_count = 0
+    for py_file in sorted(VENDOR_PKG_DIR.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                fn = node.exc.func
+                if isinstance(fn, ast.Name) and fn.id == "PermissionError":
+                    perm_raise_count += 1
+    assert perm_raise_count == 18, f"Expected all 18 PermissionError stubs, found {perm_raise_count}"
+
+    client = GeminiClient("psid", "ts")
+    with pytest.raises(PermissionError):
+        await client.generate_content("hi", files=["a.txt"])
+    with pytest.raises(PermissionError):
+        await client.generate_content("hi", gem="gem-1")
+    with pytest.raises(PermissionError):
+        await client.generate_content("hi", deep_research=True)
+    with pytest.raises(PermissionError):
+        async for _ in client.generate_content_stream("hi", files=["a.txt"]):
+            pass
+    with pytest.raises(PermissionError):
+        await upload_file(b"data", None, "push")  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        load_browser_cookies()
+    with pytest.raises(PermissionError):
+        save_cookies({})
+    with pytest.raises(PermissionError):
+        await rotate_1psidts(object())  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        await get_access_token({"__Secure-1PSID": "p"}, proxy="http://127.0.0.1:8080")
+    transport = local_transport.SessionTransport()
+    with pytest.raises(PermissionError):
+        await transport.request("GET", "https://example.com/")
+    img = Image(url="https://example.com/a.png")
+    with pytest.raises(PermissionError):
+        await img.save()
+    with pytest.raises(PermissionError):
+        await img._perform_save(None, Path("."), "a.png", False)  # type: ignore[arg-type]
+    gimg = GeneratedImage(url="https://example.com/b.png")
+    with pytest.raises(PermissionError):
+        await gimg._perform_save(None, Path("."), "b.png", False)  # type: ignore[arg-type]
+    vid = Video(url="https://example.com/a.mp4")
+    with pytest.raises(PermissionError):
+        await vid.save()
+    with pytest.raises(PermissionError):
+        await vid._perform_save(None, Path("."), "a.mp4", False)  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        await Video._download_file(None, "https://example.com/a.mp4", Path("."), "a.mp4")  # type: ignore[arg-type]
+    gvid = GeneratedVideo(url="https://example.com/b.mp4")
+    with pytest.raises(PermissionError):
+        await gvid._perform_save(None, Path("."), "b.mp4", False)  # type: ignore[arg-type]
+    gmed = GeneratedMedia(url="https://example.com/c.mp4")
+    with pytest.raises(PermissionError):
+        await gmed._perform_save(None, Path("."), "c.mp4", False)  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        await GeneratedMedia._download_with_polling(None, "https://example.com/c.mp4", Path("."), "c.mp4", ".mp4", False, "video")  # type: ignore[arg-type]
+    with pytest.raises(PermissionError):
+        await GeneratedMedia._download_thumbnail(None, "https://example.com/c.jpg", Path("."), "c.jpg", False, "thumb")  # type: ignore[arg-type]
+
+    # 4. AGPL-3.0 §5(a) notices on all modified vendor files, intact vendor/LICENSE, updated THIRD_PARTY_NOTICES.md
+    modified_vendor_files = (
+        "vendor/gemini_webapi/__init__.py",
+        "vendor/gemini_webapi/client.py",
+        "vendor/gemini_webapi/constants.py",
+        "vendor/gemini_webapi/exceptions.py",
+        "vendor/gemini_webapi/types/__init__.py",
+        "vendor/gemini_webapi/types/availablemodel.py",
+        "vendor/gemini_webapi/types/candidate.py",
+        "vendor/gemini_webapi/types/image.py",
+        "vendor/gemini_webapi/types/modeloutput.py",
+        "vendor/gemini_webapi/types/video.py",
+        "vendor/gemini_webapi/utils/__init__.py",
+        "vendor/gemini_webapi/utils/get_access_token.py",
+        "vendor/gemini_webapi/utils/load_browser_cookies.py",
+        "vendor/gemini_webapi/utils/local_transport.py",
+        "vendor/gemini_webapi/utils/logger.py",
+        "vendor/gemini_webapi/utils/parsing.py",
+        "vendor/gemini_webapi/utils/rotate_1psidts.py",
+        "vendor/gemini_webapi/utils/upload_file.py",
+    )
+    for rel in modified_vendor_files:
+        head = "\n".join((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()[:12])
+        assert "AGPL-3.0 §5(a)" in head, f"Missing AGPL-3.0 §5(a) header in {rel}"
+
+    license_text = (REPO_ROOT / "vendor" / "LICENSE").read_text(encoding="utf-8")
+    assert "GNU AFFERO GENERAL PUBLIC LICENSE" in license_text
+    assert len(license_text.splitlines()) == 661
+
+    notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    for date_marker in ("2026-12-09", "2026-12-10", "2026-12-11"):
+        assert date_marker in notices
+    assert "Stage 2B" in notices and "loguru" in notices

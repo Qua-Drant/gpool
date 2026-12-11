@@ -1,5 +1,5 @@
 # Modified 2026-12-11 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
-# AGPL-3.0 §5(a) summary: Added the `error_card` property.
+# AGPL-3.0 §5(a) summary: Added the `error_card` property and removed retired deep-research and delta properties.
 from textwrap import shorten
 
 from pydantic import BaseModel
@@ -7,23 +7,11 @@ from pydantic import BaseModel
 from .candidate import Candidate
 from .citation import Citation
 from .image import Image
-from .research import DeepResearchDocument, DeepResearchPlan
 from .video import GeneratedMedia, GeneratedVideo
 
 
 class ModelOutput(BaseModel):
-    """Classified output from gemini.google.com
-
-    Parameters
-    ----------
-    metadata: `list[str]`
-        List of chat metadata `[cid, rid, rcid]`, can be shorter than 3 elements, like `[cid, rid]` or `[cid]` only
-    candidates: `list[Candidate]`
-        List of all candidates returned from gemini
-    chosen: `int`, optional
-        Index of the chosen candidate, by default will choose the first one
-
-    """
+    """Classified output from gemini.google.com."""
 
     metadata: list[str]
     candidates: list[Candidate]
@@ -44,16 +32,8 @@ class ModelOutput(BaseModel):
         return self.candidates[self.chosen].text
 
     @property
-    def text_delta(self) -> str:
-        return self.candidates[self.chosen].text_delta or ""
-
-    @property
     def thoughts(self) -> str | None:
         return self.candidates[self.chosen].thoughts
-
-    @property
-    def thoughts_delta(self) -> str:
-        return self.candidates[self.chosen].thoughts_delta or ""
 
     @property
     def images(self) -> list[Image]:
@@ -74,11 +54,3 @@ class ModelOutput(BaseModel):
     @property
     def error_card(self) -> bool:
         return self.candidates[self.chosen].error_card
-
-    @property
-    def deep_research_plan(self) -> DeepResearchPlan | None:
-        return self.candidates[self.chosen].deep_research_plan
-
-    @property
-    def deep_research_document(self) -> DeepResearchDocument | None:
-        return self.candidates[self.chosen].deep_research_document

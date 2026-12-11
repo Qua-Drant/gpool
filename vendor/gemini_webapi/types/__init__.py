@@ -1,14 +1,11 @@
+# Modified 2026-12-11 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
+# AGPL-3.0 §5(a) summary: Removed retired Gem, ChatHistory/ChatInfo, and DeepResearch type exports.
 # flake8: noqa
 
+from .availablemodel import AvailableModel
 from .candidate import Candidate
 from .citation import Citation
-from .gem import Gem, GemJar
 from .grpc import RPCData
-from .image import Image, WebImage, GeneratedImage
-from .video import Video, GeneratedVideo, GeneratedMedia
+from .image import GeneratedImage, Image, WebImage
 from .modeloutput import ModelOutput
-from .availablemodel import AvailableModel
-from .chatinfo import ChatInfo
-from .chathistory import ChatTurn, ChatHistory
-from .research import DeepResearchDocument, DeepResearchPlan
-from .researchresult import DeepResearchResult
+from .video import GeneratedMedia, GeneratedVideo, Video

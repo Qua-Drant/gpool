@@ -1,36 +1,29 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
-# AGPL-3.0 §5(a) summary: Enforced in-memory-only credentials and restricted SessionTransport,
-# added optional __Secure-1PSIDTS / extra_cookies / fixture_port support, strict verification checks,
-# and guaranteed stream/session cleanup on close. Modified 2026-12-10: bounded context-token grace
-# period, optional compute_deltas / expect_context_token controls, incremental HTML unescaping,
-# model_construct fast path, and _parse_candidate short-circuits. Modified 2026-12-11: candidates flag
-# Gemini error cards instead of passing their notice off as a reply; requests carry the web app's
-# field 49 tool flag for the model numbers that need it, align temporary-chat memory-isolation flags
-# (inner[68]=2 and model header [7]=1), exclude temporary chats from _recent_chats, and for temporary
-# requests carrying field 49=40 skip context-token caching/grace wait and schedule bounded best-effort
-# GzXR5e (DELETE_CONVERSATION) cleanup on _generate exit (cancelled on close), and optional
-# `stream_diag` dict output for lightweight `stream_exit` reporting without a ChatSession.
+# AGPL-3.0 §5(a) summary: Enforced in-memory-only credentials and restricted SessionTransport, optional
+# __Secure-1PSIDTS/extra_cookies/fixture_port, strict verification checks, and guaranteed cleanup on close.
+# Modified 2026-12-10: incremental HTML unescaping, model_construct fast path, _parse_candidate short-circuits.
+# Modified 2026-12-11: error_card detection; field 49=40 tool flag for 4 Neon/4 Carbon; temporary-chat memory
+# isolation (inner[68]=2, model header [7]=1) and bounded async GzXR5e (DELETE_CONVERSATION) cleanup on exit;
+# stream_diag exit reporting; Stage 2B thorough slimming removing unused mixins, ChatSession, deprecated Model
+# resolution, auto_close/auto_refresh/watchdog/_recent_chats/_quota_reset_hint, dead _generate branches, and
+# legacy delta computation.
 import asyncio
 import builtins
 import codecs
 import contextlib
-import io
 import random
-import secrets
 import time
 import uuid
 from asyncio import Task
-from collections.abc import AsyncGenerator, Iterator, Sequence
+from collections.abc import AsyncGenerator, Iterator
 from datetime import UTC, datetime
-from pathlib import Path
 from textwrap import shorten
-from typing import Any, Optional
+from typing import Any
 
 import orjson as json
 from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Response
 from curl_cffi.requests.exceptions import ReadTimeout
 
-from .components import ChatMixin, GemMixin, ResearchMixin
 from .constants import (
     ARTIFACTS_RE,
     CARD_CONTENT_RE,
@@ -39,7 +32,6 @@ from .constants import (
     DEFAULT_LANGUAGE,
     DEFAULT_METADATA,
     DEFAULT_PUSH_ID,
-    GEM_FLAG_INDEX,
     GEMINI_ADVANCED_QUOTA_PAYLOAD,
     GEMINI_FLASH_QUOTA_PAYLOAD,
     GRPC,
@@ -47,8 +39,8 @@ from .constants import (
     MODEL_HEADER_TEMPORARY_FLAG_DEFAULT,
     MODEL_HEADER_TEMPORARY_FLAG_INDEX,
     MODEL_HEADER_TEMPORARY_FLAG_ISOLATED,
-    MODEL_TOOL_FLAGS,
     MODEL_PREFIX_RE,
+    MODEL_TOOL_FLAGS,
     STREAMING_FLAG_INDEX,
     TEMPORARY_CHAT_FLAG_INDEX,
     TEMPORARY_MEMORY_FLAG_DEFAULT,
@@ -61,9 +53,7 @@ from .constants import (
     ErrorCode,
     Field,
     Headers,
-    Model,
     format_http_version,
-    warn_deprecated_model,
 )
 from .exceptions import (
     APIError,
@@ -75,15 +65,10 @@ from .exceptions import (
     TimeoutError,
     UsageLimitExceededError,
 )
-from .utils.local_transport import check_response, check_stream_fragment
 from .types import (
     AvailableModel,
     Candidate,
-    ChatInfo,
     Citation,
-    DeepResearchDocument,
-    DeepResearchPlan,
-    Gem,
     GeneratedImage,
     GeneratedMedia,
     GeneratedVideo,
@@ -92,30 +77,24 @@ from .types import (
     WebImage,
 )
 from .types.candidate import IncrementalHtmlUnescaper
-from .utils.parsing import get_field
 from .utils import (
     StreamingFrameParser,
     extract_citations,
-    extract_deep_research_document,
-    extract_deep_research_plan,
     extract_json_from_response,
     get_access_token,
-    get_delta_by_fp_len,
+    get_field,
     get_nested_value,
-    get_rich_content_field,
     logger,
     rotate_1psidts,
 )
+from .utils.local_transport import check_response, check_stream_fragment
 
-# How a generation stream ended, recorded on the ChatSession as `stream_exit`.
+# How a generation stream ended, recorded in `stream_diag["stream_exit"]`.
 STREAM_EXIT_CONTEXT = "context"  # the context token frame arrived after the completed answer
 STREAM_EXIT_EOF = "eof"  # the server closed the stream
 STREAM_EXIT_TAIL_TIMEOUT = "tail_timeout"  # the answer completed, then no frame arrived in time
-# After a completed answer, a plain stream stops at the first idle gap this long.
+# After a completed answer, stop at the first idle gap this long.
 POST_COMPLETE_IDLE_S = 0.15
-# A chat continues only with the context token frame, which can trail the completed answer,
-# so a chat stream keeps reading for it up to this long in total.
-CONTEXT_FRAME_GRACE_S = 4.0
 # Best-effort cleanup bounds for temporary chats whose field 49=40 overrides field 45 on the server.
 TEMP_CLEANUP_TIMEOUT_S = 10.0
 TEMP_CLEANUP_MAX_TASKS = 32
@@ -137,36 +116,14 @@ def is_error_card(candidate_data: Any) -> bool:
     )
 
 
-class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
-    """Async requests client interface for gemini.google.com.
-
-    Supply both Google session cookies explicitly in memory.
-
-    Parameters
-    ----------
-    secure_1psid: `str`, optional
-        __Secure-1PSID cookie value.
-    secure_1psidts: `str`, optional
-        __Secure-1PSIDTS cookie value, some Google accounts don't require this value, provide only if it's in the cookie list.
-    proxy: `str`, optional
-        Proxy URL.
-    kwargs: `dict`, optional
-        Additional arguments which will be passed to the http client.
-        Refer to `curl_cffi.requests.AsyncSession` for more information.
-
-    Raises
-    ------
-    `ValueError`
-        If the provided cookie pair is missing or rejected.
-"""
+class GeminiClient:
+    """Async requests client interface for gemini.google.com using operator-supplied in-memory cookies."""
 
     __slots__ = [
         "_cookies",
-        "_gems",  # From GemMixin
         "_lock",
         "_model_registry",
         "_quotas",
-        "_recent_chats",  # From ChatMixin
         "_reqid",
         "_running",
         "_sessionid",
@@ -174,21 +131,13 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         "_usage_info",
         "access_token",
         "account_status",
-        "activity_task",
-        "auto_close",
-        "auto_refresh",
         "build_label",
         "client",
-        "close_delay",
-        "close_task",
         "impersonate",
         "kwargs",
         "language",
-        "last_activity_time",
         "proxy",
         "push_id",
-        "refresh_interval",
-        "refresh_task",
         "session_id",
         "timeout",
         "verbose",
@@ -202,7 +151,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         proxy: str | None = None,
         **kwargs,
     ):
-        super().__init__()
         self.proxy = proxy
         self.client: AsyncSession | None = None
         self.access_token: str | None = None
@@ -212,17 +160,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self.push_id: str = DEFAULT_PUSH_ID
         self.account_status: AccountStatus = AccountStatus.AVAILABLE
         self.timeout: float = 450
-        self.auto_close: bool = False
-        self.close_delay: float = 450
-        self.close_task: Task | None = None
-        self.auto_refresh: bool = False
-        self.refresh_interval: float = 600
-        self.refresh_task: Task | None = None
         self.watchdog_timeout: float = 120  # seconds before declaring a zombie stream
         self.impersonate: BrowserTypeLiteral | None = None
         self.verbose: bool = False
-        self.last_activity_time: float = 0
-        self.activity_task: Task | None = None
         self._running: bool = False
         self._cookies = Cookies()
         self._sessionid = str(uuid.uuid4()).upper()
@@ -241,14 +181,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
     @property
     def quotas(self) -> dict[str, dict]:
-        """Get the current account quotas/limits (obsolete, use `usage_info` for the newer compute-usage based metrics).
-
-        Each bucket reports whichever usage window is currently binding - the one closest
-        to or past its limit - rather than a window of its own, and the window pairs in the
-        request payload do not influence which one comes back. That window is resolved
-        against `usage_info` and recorded under `"window"`, where every window is listed
-        separately.
-        """
+        """Get the current account quotas/limits (fallback to `usage_info`)."""
         return self._quotas
 
     @property
@@ -258,19 +191,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
     @property
     def _live_client(self) -> AsyncSession:
-        """Returns the underlying http session, which only exists while the client is running.
-
-        Raises
-        ------
-        `gemini_webapi.APIError`
-            If the client is not initialized.
-
-        """
+        """Returns the underlying http session, which only exists while the client is running."""
         if self.client is None:
             raise APIError(
                 "Invalid request: client is not initialized. Call `GeminiClient.init()` first."
             )
-
         return self.client
 
     @property
@@ -293,39 +218,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
     async def init(
         self,
         timeout: float = 450,
-        auto_close: bool = False,
-        close_delay: float = 450,
-        auto_refresh: bool = False,
-        refresh_interval: float = 600,
         watchdog_timeout: float = 120,
         impersonate: BrowserTypeLiteral | None = None,
         verbose: bool = False,
     ) -> None:
-        """Get SNlM0e value as access token. Without this token posting will fail with 400 bad request.
-
-        Parameters
-        ----------
-        timeout: `float`, optional
-            Request timeout of the client in seconds. Used to limit the max waiting time when sending a request.
-        auto_close: `bool`, optional
-            If `True`, the client will close connections and clear resource usage after a certain period
-            of inactivity. Useful for always-on services.
-        close_delay: `float`, optional
-            Time to wait before auto-closing the client in seconds. Effective only if `auto_close` is `True`.
-        auto_refresh: `bool`, optional
-            If `True`, will schedule tasks to automatically refresh cookies and tokens and maintain connection.
-        refresh_interval: `float`, optional
-            Time interval for background cookie and access token refresh in seconds.
-            Effective only if `auto_refresh` is `True`.
-        watchdog_timeout: `float`, optional
-            Timeout in seconds for shadow retry watchdog. If no data receives from stream but connection is active,
-            client will retry automatically after this duration.
-        impersonate: `BrowserTypeLiteral`, optional
-            TLS fingerprint overrides are disabled in this build.
-        verbose: `bool`, optional
-            If `True`, will print more infomation in logs.
-
-        """
+        """Fetch SNlM0e access token and discover available models for the authenticated account."""
         async with self._lock:
             if self._running:
                 return
@@ -355,31 +252,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self._running = True
                 self._sessionid = str(uuid.uuid4()).upper()
                 self._reqid = random.randint(10000, 99999)
-
                 self.timeout = timeout
-                self.auto_close = auto_close
-                self.close_delay = close_delay
-                if self.auto_close:
-                    await self.reset_close_task()
-
-                self.auto_refresh = auto_refresh
-                self.refresh_interval = refresh_interval
 
                 await self._init_rpc()
-
-                if self.refresh_task:
-                    self.refresh_task.cancel()
-                    self.refresh_task = None
-
-                if self.auto_refresh and self._check_account_status():
-                    self.refresh_task = asyncio.create_task(self.start_auto_refresh())
-
-                if self.activity_task:
-                    self.activity_task.cancel()
-                    self.activity_task = None
-
-                if self.auto_refresh and self._check_account_status():
-                    self.activity_task = asyncio.create_task(self.start_activity_watchdog())
 
                 logger.success("Gemini client initialized successfully.")
             except Exception:
@@ -387,32 +262,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 await self.close()
                 raise
 
-    async def close(self, delay: float = 0) -> None:
-        """Close the client and clear in-memory credentials.
-
-        Parameters
-        ----------
-        delay: `float`, optional
-            Time to wait before closing the client in seconds.
-
-        """
-        if delay:
-            await asyncio.sleep(delay)
-            logger.debug(
-                f"Auto-close option "
-                f"[{'enabled' if self.auto_close else 'disabled'}] "
-                f"triggered client closing."
-            )
-
+    async def close(self) -> None:
+        """Close the client, drain pending temporary-chat cleanup tasks, and clear in-memory credentials."""
         self._running = False
 
         current_task = asyncio.current_task()
-        for attr in ("close_task", "refresh_task", "activity_task"):
-            task = getattr(self, attr)
-            if task is not None and task is not current_task:
-                task.cancel()
-            setattr(self, attr, None)
-
         cleanup_tasks = list(self._temp_cleanup_tasks.values())
         self._temp_cleanup_tasks.clear()
         pending_cleanup: list[Task] = []
@@ -431,6 +285,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         finally:
             if client:
                 client.cookies.clear()
+                extra = getattr(client, "_extra_cookies", None)
+                if isinstance(extra, dict):
+                    extra.clear()
                 await client.close()
 
     def _on_temp_cleanup_done(self, cid: str, task: Task) -> None:
@@ -452,7 +309,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             payload=json.dumps([cid]).decode("utf-8"),
                         ),
                     ],
-                    close_on_error=False,
                 ),
                 timeout=TEMP_CLEANUP_TIMEOUT_S,
             )
@@ -484,63 +340,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         )
         return task
 
-    async def reset_close_task(self) -> None:
-        """Reset the timer for closing the client when a new request is made."""
-        if self.close_task:
-            self.close_task.cancel()
-            self.close_task = None
-
-        self.close_task = asyncio.create_task(self.close(self.close_delay))
-
-    async def start_activity_watchdog(self) -> None:
-        """Start the background task to ensure periodic activity calls."""
-        while self._running:
-            interval = random.uniform(60, 120)  # Random interval between 60 and 120 seconds
-            while self._running:
-                elapsed = time.time() - self.last_activity_time
-                remaining = interval - elapsed
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(min(remaining, 10))
-
-            if not self._running:
-                break
-
-            if not self._check_account_status():
-                logger.warning(
-                    f"Stopping the activity watchdog. Account status: {self.account_status.name} - {self.account_status.description}"
-                )
-                self.activity_task = None
-                break
-
-            try:
-                logger.debug(
-                    f"Heartbeat triggered. Time since last activity: {int(time.time() - self.last_activity_time)}s"
-                )
-                await self._sync_activity()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"Unexpected error in activity watchdog: {e}")
-
-    async def start_auto_refresh(self) -> None:
-        """Start the background task to automatically refresh cookies with random jitter.
-
-        Adds ±15 seconds of random jitter to the refresh interval to prevent synchronized
-        background tasks. The final interval is clamped to a minimum of 60 seconds.
-        """
-        self.refresh_interval = max(self.refresh_interval, 60)
-
-        try:
-            while self._running:
-                await asyncio.sleep(self.refresh_interval)
-                async with self._lock:
-                    if self._running:
-                        await self.rotate_cookies()
-        except Exception:
-            await self.close()
-            raise
-
     async def rotate_cookies(self) -> None:
         await rotate_1psidts(self._live_client)
 
@@ -552,7 +351,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 if get_nested_value(part, [1]) != target_id:
                     continue
 
-                # Check for server-side rejection (e.g., code 7 for permission denied)
                 reject_code = get_nested_value(part, [5, 0])
                 if reject_code == 7:
                     self.account_status = AccountStatus.UNAUTHENTICATED
@@ -578,11 +376,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         await self._fetch_user_status()
 
     async def _fetch_user_status(self) -> None:
-        """Fetch user status and parse available models dynamically from the Gemini API.
-
-        Builds :class:`AvailableModel` instances from the RPC response so that
-        model headers are always up-to-date without hardcoded values.
-        """
+        """Fetch user status and parse available models dynamically from the Gemini API."""
         response = await self._batch_execute(
             [
                 RPCData(
@@ -633,17 +427,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         flash: bool = False,
         advanced: bool = False,
     ) -> None:
-        """Fetch quota limits for Gemini models.
-        Supports semantic selection of quota tiers.
-
-        Parameters
-        ----------
-        flash: `bool`, optional
-            If True, fetches limits for Gemini Flash and Flash Lite models.
-        advanced: `bool`, optional
-            If True, fetches limits for Gemini Pro models and Extended Thinking level.
-
-        """
+        """Fetch fallback quota limits for Gemini Flash and/or Pro models."""
         if not self._check_account_status():
             return
 
@@ -744,16 +528,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 continue
 
     async def _fetch_usage_info(self) -> None:
-        """Fetch compute-based usage limits shown in Gemini's usage limits window.
-
-        The newer GetUsageInfo RPC is compute-based usage rather than request
-        quota based. It returns the plan tier, the overage AI credits preference,
-        and usage fractions for the current 5-hour and weekly windows. Each
-        metric is exposed once at its top-level window key with remaining credits,
-        the rounded percentage used by the web UI, and a formatted reset time.
-        When the RPC includes an AI credit metric, its remaining credits are
-        stored separately as ``ai_credits_remaining``.
-        """
+        """Fetch compute-based usage limits shown in Gemini's usage limits window."""
         if not self._check_account_status():
             return
 
@@ -767,8 +542,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             source_path="/usage",
         )
 
-        tier_id = None
-        use_overage_ai_credits = None
         usage_info: dict[str, Any] = {}
         tier_labels = {
             1: "FREE",
@@ -837,8 +610,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
     async def _sync_activity(self) -> None:
         """Sync user activity status and maintain session heartbeat."""
-        self.last_activity_time = time.time()
-
         if not self._check_account_status():
             return
 
@@ -852,37 +623,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         )
 
     def list_models(self) -> list[AvailableModel] | None:
-        """List all available models for the current account.
-        Model list is only available after GeminiClient.init() is successfully called.
-
-        Returns
-        -------
-        `list[gemini_webapi.types.AvailableModel] | None`
-            List of models with their name and description.
-            Returns `None` if the client holds no session cache.
-
-        """
+        """List all available models discovered for the current account."""
         return list(self._model_registry.values()) if self._model_registry else None
 
     def resolve_model(self, name: str) -> AvailableModel:
-        """Resolve a model name, alias, display name or hex id against this client's registry.
-
-        Parameters
-        ----------
-        name: `str`
-            Model name, alias, display name or `model_id` to look up.
-
-        Returns
-        -------
-        `gemini_webapi.types.AvailableModel`
-            The matching model this account discovered at initialization.
-
-        Raises
-        ------
-        `ValueError`
-            If the name matches no discovered model.
-
-        """
+        """Resolve a model name, alias, display name or hex id against this client's registry."""
         return self._resolve_model_by_name(name)
 
     def _resolve_model_by_name(self, name: str) -> AvailableModel:
@@ -919,37 +664,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             f"{', '.join(available_names) if available_names else 'None (call client.init() first)'}"
         )
 
-    def _resolve_enum_model(self, model: Model) -> AvailableModel | None:
-        """Upgrade a deprecated :class:`Model` member to this account's equivalent.
-
-        Returns `None` for `UNSPECIFIED`, and for a member whose hardcoded id the account does
-        not offer - both mean "no model header", letting Google pick its default rather than
-        sending an id that may no longer exist.
-        """
-        if model is Model.UNSPECIFIED:
-            return None
-
-        if header_value := model.model_header.get(MODEL_HEADER_KEY, ""):
-            with contextlib.suppress(json.JSONDecodeError):
-                parsed = json.loads(header_value)
-                model_id = get_nested_value(parsed, [4], "")
-                if model_id and model_id in self._model_registry:
-                    return self._model_registry[model_id]
-
-        logger.warning(
-            f"{model} has no counterpart in this account's models; falling back to the default "
-            "model rather than sending a hardcoded header Google may no longer accept."
-        )
-        return None
-
     def _resolve_usage_window(self, reset_ts: int | float | None) -> str | None:
-        """Name the usage window a quota bucket is reporting, by its reset time.
-
-        The quota RPC returns whichever window is currently binding without saying which
-        one that is, so the window is identified by matching its reset timestamp against
-        the windows in `usage_info`. Returns `None` when no window matches, rather than
-        guessing - the caller still has the raw reset time either way.
-        """
+        """Name the usage window a quota bucket is reporting by matching its reset timestamp."""
         if not reset_ts:
             return None
 
@@ -959,88 +675,13 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 continue
 
             with contextlib.suppress(ValueError, TypeError):
-                # Same instant either side; a minute absorbs the two responses being
-                # generated at slightly different times
                 if abs(datetime.fromisoformat(reset_at).timestamp() - reset_ts) <= 60:
                     return window
 
         return None
 
-    def _quota_reset_hint(self, quota_id: str | None = None) -> str:
-        """Describe when a quota recovers, from the reset timestamps already cached.
-
-        Parameters
-        ----------
-        quota_id: `str`, optional
-            Restrict the hint to one bucket. Omit it to report whichever known quota or
-            usage window resets soonest.
-
-        Returns
-        -------
-        `str`
-            A sentence that can be appended to any message, empty when no future reset is
-            known, so callers never have to branch on it.
-
-        """
-        now = datetime.now(tz=UTC)
-        candidates: list[tuple[datetime, str]] = []
-
-        for key, quota in self._quotas.items():
-            if key in ("extra", "usage_info") or not isinstance(quota, dict):
-                continue
-            if quota_id is not None and key != quota_id:
-                continue
-            if reset_ts := quota.get("reset_time"):
-                with contextlib.suppress(ValueError, OSError, OverflowError, TypeError):
-                    candidates.append(
-                        (
-                            datetime.fromtimestamp(reset_ts, tz=UTC),
-                            str(quota.get("label") or key),
-                        )
-                    )
-
-        # Usage windows apply to the account as a whole, so they answer only the general
-        # question of what recovers next, never one about a single bucket.
-        if quota_id is None:
-            for window in ("current_5h", "weekly"):
-                metric = self._usage_info.get(window)
-                if isinstance(metric, dict) and (reset_at := metric.get("reset_at")):
-                    with contextlib.suppress(ValueError, TypeError):
-                        candidates.append((datetime.fromisoformat(reset_at), window))
-
-        upcoming = sorted((dt, label) for dt, label in candidates if dt > now)
-        if not upcoming:
-            return ""
-
-        reset_at, label = upcoming[0]
-        remaining = reset_at - now
-        hours, seconds = divmod(int(remaining.total_seconds()), 3600)
-        local = reset_at.astimezone()
-        return (
-            f" Quota for {label} resets at {local.strftime('%Y-%m-%d %H:%M:%S %Z')} "
-            f"(in {hours}h {seconds // 60}m)."
-        )
-
     def _check_account_status(self, raise_error: bool = False) -> bool:
-        """Check if the account is available for higher-level operations.
-
-        Parameters
-        ----------
-        raise_error: `bool`, optional
-            If `True`, raises `GeminiError` if the account is not available (defaults to `False`).
-            If `False`, returns a boolean indicating availability.
-
-        Returns
-        -------
-        `bool`
-            `True` if account is AVAILABLE, `False` otherwise.
-
-        Raises
-        ------
-        GeminiError
-            If `raise_error` is `True` and account status is not AccountStatus.AVAILABLE.
-
-        """
+        """Return whether the account is AVAILABLE, optionally raising GeminiError."""
         is_available = self.account_status == AccountStatus.AVAILABLE
         if not is_available and raise_error:
             raise GeminiError(
@@ -1051,245 +692,76 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
     async def generate_content(
         self,
         prompt: str,
-        files: list[str | Path | bytes | io.BytesIO] | None = None,
-        model: AvailableModel | Model | str | dict | None = None,
-        gem: Gem | str | None = None,
-        chat: Optional["ChatSession"] = None,
+        files: Any = None,
+        model: AvailableModel | str | dict | None = None,
+        gem: Any = None,
         temporary: bool = False,
         deep_research: bool = False,
         extended_thinking: bool = False,
-        compute_deltas: bool = True,
-        expect_context_token: bool = True,
         stream_diag: dict[str, Any] | None = None,
-        **kwargs,
     ) -> ModelOutput:
-        """Generates contents with prompt.
-
-        Parameters
-        ----------
-        prompt: `str`
-            Text prompt provided by user.
-        files: `list[str | Path | bytes | io.BytesIO]`, optional
-            List of file paths or byte streams to be attached.
-        model: `AvailableModel | str | dict`, optional
-            Specify the model to use for generation. Pass a model name, alias or id string, or an
-            `gemini_webapi.types.AvailableModel` from `list_models()`. Omit it to let Google use
-            the account's default model. The `gemini_webapi.constants.Model` enum is deprecated
-            and still accepted, with a warning.
-        gem: `Gem | str`, optional
-            Specify a gem to use as system prompt for the chat session.
-            Pass either a `gemini_webapi.types.Gem` object or a gem id string.
-        chat: `ChatSession`, optional
-            Chat data to retrieve conversation history.
-            If None, will automatically generate a new chat id when sending post request.
-        temporary: `bool`, optional
-            If set to `True`, the ongoing conversation will not show up in Gemini history.
-        deep_research: `bool`, optional
-            If set to `True`, will enable deep research mode and start creating a deep research plan.
-        extended_thinking: `bool`, optional
-            If set to `True`, will enable extended thinking mode, default to standard.
-        kwargs: `dict`, optional
-            Additional arguments which will be passed to the post request.
-            Refer to `curl_cffi.requests.AsyncSession.request` for more information.
-
-        Returns
-        -------
-        :class:`ModelOutput`
-            Output data from gemini.google.com.
-
-        Raises
-        ------
-        `AssertionError`
-            If prompt is empty.
-        `gemini_webapi.TimeoutError`
-            If request timed out.
-        `gemini_webapi.GeminiError`
-            If no reply candidate found in response.
-        `gemini_webapi.APIError`
-            - If request failed with status code other than 200.
-            - If response structure is invalid and failed to parse.
-
-        """
-        if self.auto_close:
-            await self.reset_close_task()
-
+        """Generate plain-text content for a single stateless prompt."""
         if files or gem or deep_research:
             raise PermissionError("This build only accepts plain-text generation.")
-        file_data = None
 
-        try:
-            session_state = {
-                "last_texts": {},
-                "last_thoughts": {},
-            }
-            output = None
-            async with contextlib.aclosing(
-                self._generate(
-                    prompt=prompt,
-                    req_file_data=file_data,
-                    model=model,
-                    gem=gem,
-                    chat=chat,
-                    temporary=temporary,
-                    session_state=session_state,
-                    deep_research=deep_research,
-                    extended_thinking=extended_thinking,
-                    compute_deltas=compute_deltas,
-                    expect_context_token=expect_context_token,
-                    stream_diag=stream_diag,
-                    **kwargs,
-                )
-            ) as gen:
-                async for chunk in gen:
-                    output = chunk
+        output = None
+        async with contextlib.aclosing(
+            self._generate(
+                prompt=prompt,
+                model=model,
+                temporary=temporary,
+                extended_thinking=extended_thinking,
+                stream_diag=stream_diag,
+            )
+        ) as gen:
+            async for chunk in gen:
+                output = chunk
 
-            if output is None:
-                raise GeminiError("Failed to generate contents. No output data found in response.")
+        if output is None:
+            raise GeminiError("Failed to generate contents. No output data found in response.")
 
-            if isinstance(chat, ChatSession):
-                output.metadata = chat.metadata
-                chat.last_output = output
-
-            return output
-
-        finally:
-            if files:
-                for file in files:
-                    if isinstance(file, io.BytesIO):
-                        file.close()
+        return output
 
     async def generate_content_stream(
         self,
         prompt: str,
-        files: list[str | Path | bytes | io.BytesIO] | None = None,
-        model: AvailableModel | Model | str | dict | None = None,
-        gem: Gem | str | None = None,
-        chat: Optional["ChatSession"] = None,
+        files: Any = None,
+        model: AvailableModel | str | dict | None = None,
+        gem: Any = None,
         temporary: bool = False,
         deep_research: bool = False,
         extended_thinking: bool = False,
-        compute_deltas: bool = True,
-        expect_context_token: bool = True,
         stream_diag: dict[str, Any] | None = None,
-        **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
-        """Generates contents with prompt in streaming mode.
-
-        This method sends a request to Gemini and yields partial responses as they arrive.
-        It automatically calculates the text delta (new characters) to provide a smooth
-        streaming experience. It parses length-prefixed response frames incrementally
-        so large unfinished frames are not rescanned after every network chunk. It also
-        continuously updates chat metadata and candidate IDs.
-
-        Parameters
-        ----------
-        prompt: `str`
-            Text prompt provided by user.
-        files: `list[str | Path | bytes | io.BytesIO]`, optional
-            List of file paths or byte streams to be attached.
-        model: `AvailableModel | str | dict`, optional
-            Specify the model to use for generation, by name or as a model from `list_models()`.
-            Omit it to let Google use the account's default model.
-        gem: `Gem | str`, optional
-            Specify a gem to use as system prompt for the chat session.
-        chat: `ChatSession`, optional
-            Chat data to retrieve conversation history.
-        temporary: `bool`, optional
-            If set to `True`, the ongoing conversation will not show up in Gemini history.
-        deep_research: `bool`, optional
-            If set to `True`, will enable deep research mode and start creating a deep research plan.
-        extended_thinking: `bool`, optional
-            If set to `True`, will enable extended thinking mode, default to standard.
-        kwargs: `dict`, optional
-            Additional arguments passed to `curl_cffi.requests.AsyncSession.stream`.
-
-        Yields
-        ------
-        :class:`ModelOutput`
-            Partial output data. The `text_delta` attribute contains only the NEW characters
-            received since the last yield.
-
-        Raises
-        ------
-        `gemini_webapi.APIError`
-            If the request fails or response structure is invalid.
-        `gemini_webapi.TimeoutError`
-            If the stream request times out.
-
-        """
-        if self.auto_close:
-            await self.reset_close_task()
-
+        """Generate plain-text content in streaming mode, yielding cumulative ModelOutput frames."""
         if files or gem or deep_research:
             raise PermissionError("This build only accepts plain-text generation.")
-        file_data = None
 
-        try:
-            session_state = {
-                "last_texts": {},
-                "last_thoughts": {},
-            }
-            output = None
-            async with contextlib.aclosing(
-                self._generate(
-                    prompt=prompt,
-                    req_file_data=file_data,
-                    model=model,
-                    gem=gem,
-                    chat=chat,
-                    temporary=temporary,
-                    session_state=session_state,
-                    deep_research=deep_research,
-                    extended_thinking=extended_thinking,
-                    compute_deltas=compute_deltas,
-                    expect_context_token=expect_context_token,
-                    stream_diag=stream_diag,
-                    **kwargs,
-                )
-            ) as gen:
-                async for output in gen:
-                    yield output
-
-            if output and isinstance(chat, ChatSession):
-                output.metadata = chat.metadata
-                chat.last_output = output
-
-        finally:
-            if files:
-                for file in files:
-                    if isinstance(file, io.BytesIO):
-                        file.close()
+        async with contextlib.aclosing(
+            self._generate(
+                prompt=prompt,
+                model=model,
+                temporary=temporary,
+                extended_thinking=extended_thinking,
+                stream_diag=stream_diag,
+            )
+        ) as gen:
+            async for output in gen:
+                yield output
 
     async def _generate(
         self,
         prompt: str,
-        req_file_data: list[Any] | None = None,
-        model: AvailableModel | Model | str | dict | None = None,
-        gem: Gem | str | None = None,
-        chat: Optional["ChatSession"] = None,
+        model: AvailableModel | str | dict | None = None,
         temporary: bool = False,
-        session_state: dict[str, Any] | None = None,
-        deep_research: bool = False,
         extended_thinking: bool = False,
-        compute_deltas: bool = True,
-        expect_context_token: bool = True,
         stream_diag: dict[str, Any] | None = None,
-        **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
-        """Internal method which actually sends content generation requests.
-
-        When a model header is present, its JSPB model selector is extended with
-        the current client session id before the streaming request is sent, and
-        the model number from that selector is mirrored into the request body. The
-        streaming response parser keeps partial frame state internally to avoid
-        repeated scans of large cumulative response frames.
-        """
+        """Send a StreamGenerate request and yield incrementally parsed ModelOutput frames."""
         if not self.access_token or not self._check_account_status():
             raise AuthError("There is no authenticated Google session.")
         assert prompt, "Prompt cannot be empty."
 
-        # Resolved down to one of two things: a model this account offers, or None for "let
-        # Google pick", so nothing below has to know which form the caller passed.
         selected: AvailableModel | None
         if model is None or isinstance(model, AvailableModel):
             selected = model
@@ -1297,9 +769,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             selected = self._resolve_model_by_name(model)
         elif isinstance(model, dict):
             selected = AvailableModel.from_dict(model)
-        elif isinstance(model, Model):
-            warn_deprecated_model(f"Passing {model} to generate_content()")
-            selected = self._resolve_enum_model(model)
         else:
             raise TypeError(
                 f"'model' must be an `AvailableModel`, string, dictionary or None; "
@@ -1316,45 +785,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         _reqid = self._reqid
         self._reqid += 100000
 
-        gem_id = gem.id if isinstance(gem, Gem) else gem
-
-        chat_backup: dict[str, Any] | None = None
-        if chat:
-            chat_backup = {
-                "metadata": (
-                    chat.metadata if getattr(chat, "metadata", None) else DEFAULT_METADATA
-                ),
-                "cid": getattr(chat, "cid", ""),
-                "rid": getattr(chat, "rid", ""),
-                "rcid": getattr(chat, "rcid", ""),
-            }
         if stream_diag is not None:
             stream_diag["stream_exit"] = ""
-        if isinstance(chat, ChatSession):
-            chat.stream_exit = ""
-            chat.context_received = False
 
-        if session_state is None:
-            session_state = {
-                "last_texts": {},
-                "last_thoughts": {},
-            }
-
-        # Bound once outside the retry loop, they are the same dicts on every attempt
-        last_texts: dict[str, str] = session_state["last_texts"]
-        last_thoughts: dict[str, str] = session_state["last_thoughts"]
-
-        has_generated_text = False
-
-        message_content = [
-            prompt,
-            0,
-            None,
-            req_file_data,
-            None,
-            None,
-            0,
-        ]
+        message_content = [prompt, 0, None, None, None, None, 0]
 
         params: dict[str, Any] = {"hl": self.language, "_reqid": _reqid, "rt": "c"}
         if self.build_label:
@@ -1362,543 +796,359 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         if self.session_id:
             params["f.sid"] = self.session_id
 
-        while True:
-            needs_temp_cleanup = False
-            cleanup_cid = ""
-            try:
-                inner_req_list: list[Any] = [None] * 81
-                inner_req_list[0] = message_content
-                inner_req_list[1] = [self.language]
-                inner_req_list[2] = chat.metadata if chat else DEFAULT_METADATA
-                if deep_research:
-                    inner_req_list[3] = f"!{secrets.token_urlsafe(2600)}"
-                    inner_req_list[4] = uuid.uuid4().hex
-                inner_req_list[6] = [1]
-                inner_req_list[STREAMING_FLAG_INDEX] = 1
-                inner_req_list[10] = 1
-                inner_req_list[11] = 0
-                inner_req_list[17] = [[0]]
-                inner_req_list[18] = 0
-                if gem_id:
-                    inner_req_list[GEM_FLAG_INDEX] = gem_id
-                inner_req_list[27] = 1
-                inner_req_list[30] = [4]
-                inner_req_list[41] = [1]
-                if temporary:
-                    inner_req_list[TEMPORARY_CHAT_FLAG_INDEX] = 1
-                if deep_research:
-                    inner_req_list[TOOL_FLAG_INDEX] = 1
-                inner_req_list[53] = 0
-                if deep_research:
-                    inner_req_list[54] = [[[[[1]]]]]
-                    inner_req_list[55] = [[1]]
-                inner_req_list[61] = []
-                inner_req_list[TEMPORARY_MEMORY_FLAG_INDEX] = (
-                    TEMPORARY_MEMORY_FLAG_ISOLATED
-                    if temporary
-                    else TEMPORARY_MEMORY_FLAG_DEFAULT
-                )
-                inner_req_list[79] = 1
-                inner_req_list[80] = 2 if extended_thinking else 1
+        needs_temp_cleanup = False
+        cleanup_cid = ""
+        try:
+            inner_req_list: list[Any] = [None] * 81
+            inner_req_list[0] = message_content
+            inner_req_list[1] = [self.language]
+            inner_req_list[2] = DEFAULT_METADATA
+            inner_req_list[6] = [1]
+            inner_req_list[STREAMING_FLAG_INDEX] = 1
+            inner_req_list[10] = 1
+            inner_req_list[11] = 0
+            inner_req_list[17] = [[0]]
+            inner_req_list[18] = 0
+            inner_req_list[27] = 1
+            inner_req_list[30] = [4]
+            inner_req_list[41] = [1]
+            if temporary:
+                inner_req_list[TEMPORARY_CHAT_FLAG_INDEX] = 1
+            inner_req_list[53] = 0
+            inner_req_list[61] = []
+            inner_req_list[TEMPORARY_MEMORY_FLAG_INDEX] = (
+                TEMPORARY_MEMORY_FLAG_ISOLATED
+                if temporary
+                else TEMPORARY_MEMORY_FLAG_DEFAULT
+            )
+            inner_req_list[79] = 1
+            inner_req_list[80] = 2 if extended_thinking else 1
 
-                uuid_val = str(uuid.uuid4()).upper()
+            uuid_val = str(uuid.uuid4()).upper()
+            inner_req_list[59] = uuid_val
 
-                inner_req_list[59] = uuid_val
+            model_headers = selected.model_header.copy() if selected else {}
+            if MODEL_HEADER_KEY in model_headers:
+                model_header = json.loads(model_headers[MODEL_HEADER_KEY])
+                model_number = model_header[-1] if model_header else None
+                if isinstance(model_number, int):
+                    inner_req_list[79] = model_number
+                if (
+                    isinstance(model_header, list)
+                    and len(model_header) > MODEL_HEADER_TEMPORARY_FLAG_INDEX
+                ):
+                    model_header[MODEL_HEADER_TEMPORARY_FLAG_INDEX] = (
+                        MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
+                        if temporary
+                        else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
+                    )
+                model_header.append(2 if extended_thinking else 1)
+                model_header.append(self._sessionid)
+                model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
 
-                model_headers = selected.model_header.copy() if selected else {}
-                if MODEL_HEADER_KEY in model_headers:
-                    model_header = json.loads(model_headers[MODEL_HEADER_KEY])
-                    model_number = model_header[-1] if model_header else None
-                    if isinstance(model_number, int):
-                        inner_req_list[79] = model_number
-                    if (
-                        isinstance(model_header, list)
-                        and len(model_header) > MODEL_HEADER_TEMPORARY_FLAG_INDEX
-                    ):
-                        model_header[MODEL_HEADER_TEMPORARY_FLAG_INDEX] = (
-                            MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
-                            if temporary
-                            else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
-                        )
-                    model_header.append(2 if extended_thinking else 1)
-                    model_header.append(self._sessionid)
-                    model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
+            inner_req_list[TOOL_FLAG_INDEX] = MODEL_TOOL_FLAGS.get(inner_req_list[79])
 
-                if inner_req_list[TOOL_FLAG_INDEX] is None:
-                    inner_req_list[TOOL_FLAG_INDEX] = MODEL_TOOL_FLAGS.get(inner_req_list[79])
+            needs_temp_cleanup = bool(
+                temporary
+                and inner_req_list[TOOL_FLAG_INDEX] == TOOL_FLAG_REQUIRING_TEMP_CLEANUP
+            )
 
-                needs_temp_cleanup = bool(
-                    temporary
-                    and inner_req_list[TOOL_FLAG_INDEX] == TOOL_FLAG_REQUIRING_TEMP_CLEANUP
-                )
+            request_headers = {
+                **Headers.GEMINI.value,
+                **model_headers,
+                "x-goog-ext-525005358-jspb": f'["{uuid_val}",1]',
+                **Headers.SAME_DOMAIN.value,
+            }
 
-                request_headers = {
-                    **Headers.GEMINI.value,
-                    **model_headers,
-                    "x-goog-ext-525005358-jspb": f'["{uuid_val}",1]',
-                    **Headers.SAME_DOMAIN.value,
-                }
+            request_data = {
+                "at": self.access_token,
+                "f.req": json.dumps(
+                    [
+                        None,
+                        json.dumps(inner_req_list).decode("utf-8"),
+                    ]
+                ).decode("utf-8"),
+            }
 
-                request_data = {
-                    "at": self.access_token,
-                    "f.req": json.dumps(
-                        [
-                            None,
-                            json.dumps(inner_req_list).decode("utf-8"),
-                        ]
-                    ).decode("utf-8"),
-                }
+            async with self._live_client.stream(
+                "POST",
+                Endpoint.GENERATE,
+                params=params,
+                headers=request_headers,
+                data=request_data,
+            ) as response:
+                if self.verbose:
+                    logger.debug(
+                        f"HTTP Request: POST {Endpoint.GENERATE} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
+                    )
+                check_response(response, stream=True)
 
-                async with self._live_client.stream(
-                    "POST",
-                    Endpoint.GENERATE,
-                    params=params,
-                    headers=request_headers,
-                    data=request_data,
-                    **kwargs,
-                ) as response:
-                    if self.verbose:
-                        logger.debug(
-                            f"HTTP Request: POST {Endpoint.GENERATE} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
-                        )
-                    check_response(response, stream=True)
+                stream_parser = StreamingFrameParser()
+                _raw_response_parts = []
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                text_unescapers: dict[str, IncrementalHtmlUnescaper] = {}
+                thought_unescapers: dict[str, IncrementalHtmlUnescaper] = {}
 
-                    stream_parser = StreamingFrameParser()
-                    _raw_response_parts = []
-                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                    text_unescapers: dict[str, IncrementalHtmlUnescaper] = {}
-                    thought_unescapers: dict[str, IncrementalHtmlUnescaper] = {}
+                last_progress_time: float = time.time()
 
-                    last_progress_time: float = time.time()
+                is_thinking = False
+                is_queueing = False
+                has_candidates = False
+                is_completed = False
+                is_final_chunk = False
+                cid = ""
+                rid = ""
 
-                    is_thinking = False
-                    is_queueing = False
-                    has_candidates = False
-                    is_completed = False  # Check if this conversation turn has been fully answered.
-                    is_final_chunk = False  # Check if this turn is saved to history and marked complete or still pending (e.g., video generation).
-                    cid = chat.cid if chat else ""
-                    rid = chat.rid if chat else ""
+                async def _process_parts(
+                    parts: list[Any],
+                ) -> AsyncGenerator[ModelOutput, None]:
+                    nonlocal \
+                        is_thinking, \
+                        is_queueing, \
+                        has_candidates, \
+                        is_completed, \
+                        is_final_chunk, \
+                        cid, \
+                        rid, \
+                        cleanup_cid
+                    for part in parts:
+                        error_code = get_nested_value(part, [5, 2, 0, 1, 0])
+                        if error_code:
+                            match error_code:
+                                case ErrorCode.USAGE_LIMIT_EXCEEDED:
+                                    raise UsageLimitExceededError(
+                                        f"Usage limit exceeded for model '{model_label}'. "
+                                        "You can switch to a different model (e.g., Gemini Flash), "
+                                        "or check your account limits on gemini.google.com."
+                                    )
+                                case ErrorCode.MODEL_INCONSISTENT:
+                                    raise ModelInvalidError(
+                                        "The specified model is inconsistent with the conversation history."
+                                    )
+                                case ErrorCode.MODEL_HEADER_INVALID:
+                                    raise ModelInvalidError(
+                                        f"The model '{model_label}' is currently unavailable or the request structure is outdated."
+                                    )
+                                case ErrorCode.IP_TEMPORARILY_BLOCKED:
+                                    raise TemporarilyBlockedError(
+                                        "Your IP address has been temporarily flagged or blocked by Google. "
+                                        "Please try using a proxy, a different network, or wait for a while before retrying."
+                                    )
+                                case 1016:
+                                    raise AuthError("The Google session has expired.")
+                                case 1021 | 1033 | 1040 | 1042 | 1054 | 1057:
+                                    raise ServerVerificationRequired("Google requires verification or denied access.")
+                                case ErrorCode.TEMPORARY_ERROR_1013:
+                                    raise APIError(
+                                        "Gemini encountered a temporary error (1013).",
+                                        error_code=int(error_code),
+                                    )
+                                case _:
+                                    raise APIError(
+                                        f"Failed to generate contents (stream). Unknown API error code: {error_code}. "
+                                        "This might be a temporary Google service issue.",
+                                        error_code=error_code if type(error_code) is int else None,
+                                    )
 
-                    async def _process_parts(
-                        parts: list[Any],
-                    ) -> AsyncGenerator[ModelOutput, None]:
-                        nonlocal \
-                            is_thinking, \
-                            is_queueing, \
-                            has_candidates, \
-                            is_completed, \
-                            is_final_chunk, \
-                            cid, \
-                            rid, \
-                            cleanup_cid
-                        for part in parts:
-                            # Check for fatal error codes
-                            error_code = get_nested_value(part, [5, 2, 0, 1, 0])
-                            if error_code:
-                                match error_code:
-                                    case ErrorCode.USAGE_LIMIT_EXCEEDED:
-                                        raise UsageLimitExceededError(
-                                            f"Usage limit exceeded for model '{model_label}'.{self._quota_reset_hint()} "
-                                            "You can switch to a different model (e.g., Gemini Flash), "
-                                            "or check your account limits on gemini.google.com."
+                        status = get_nested_value(part, [5])
+                        if isinstance(status, list) and status and not is_thinking:
+                            is_queueing = True
+                            if not has_candidates:
+                                logger.debug("Model is in a waiting state (queueing)...")
+
+                        inner_json_str = get_nested_value(part, [2])
+                        if inner_json_str:
+                            try:
+                                part_json = json.loads(inner_json_str)
+                                m_data = get_nested_value(part_json, [1])
+                                if m_data:
+                                    _new_cid = get_nested_value(m_data, [0])
+                                    _new_rid = get_nested_value(m_data, [1])
+                                    if _new_cid:
+                                        cid = _new_cid
+                                        if isinstance(_new_cid, str) and _new_cid.strip():
+                                            cleanup_cid = _new_cid
+                                    if _new_rid:
+                                        rid = _new_rid
+
+                                tool_name = get_nested_value(part_json, [6, 1, 0])
+                                if tool_name == "data_analysis_tool":
+                                    is_thinking = True
+                                    is_queueing = False
+                                    if not has_candidates:
+                                        logger.debug("Model is active (thinking/analyzing)...")
+
+                                context_str = get_nested_value(part_json, [25])
+                                if isinstance(context_str, str):
+                                    is_final_chunk = True
+                                    is_thinking = False
+                                    is_queueing = False
+
+                                candidates_list = get_nested_value(part_json, [4], [])
+                                if candidates_list:
+                                    output_candidates = []
+                                    for candidate_data in candidates_list:
+                                        rcid = get_nested_value(candidate_data, [0])
+                                        if not rcid:
+                                            continue
+
+                                        (
+                                            text,
+                                            thoughts,
+                                            web_images,
+                                            generated_images,
+                                            generated_videos,
+                                            generated_media,
+                                            citations,
+                                        ) = self._parse_candidate(
+                                            candidate_data, cid, rid, rcid
                                         )
-                                    case ErrorCode.MODEL_INCONSISTENT:
-                                        raise ModelInvalidError(
-                                            "The specified model is inconsistent with the conversation history. "
-                                            "Please ensure you are using the same 'model' parameter throughout the entire ChatSession."
-                                        )
-                                    case ErrorCode.MODEL_HEADER_INVALID:
-                                        raise ModelInvalidError(
-                                            f"The model '{model_label}' is currently unavailable or the request structure is outdated. "
-                                            "Please update 'gemini_webapi' to the latest version or report this on GitHub if the problem persists."
-                                        )
-                                    case ErrorCode.IP_TEMPORARILY_BLOCKED:
-                                        raise TemporarilyBlockedError(
-                                            "Your IP address has been temporarily flagged or blocked by Google. "
-                                            "Please try using a proxy, a different network, or wait for a while before retrying."
-                                        )
-                                    case 1016:
-                                        raise AuthError("The Google session has expired.")
-                                    case 1021 | 1033 | 1040 | 1042 | 1054 | 1057:
-                                        raise ServerVerificationRequired("Google requires verification or denied access.")
-                                    case ErrorCode.TEMPORARY_ERROR_1013:
-                                        raise APIError(
-                                            "Gemini encountered a temporary error (1013).",
-                                            error_code=int(error_code),
-                                        )
-                                    case _:
-                                        raise APIError(
-                                            f"Failed to generate contents (stream). Unknown API error code: {error_code}. "
-                                            "This might be a temporary Google service issue.",
-                                            error_code=error_code if type(error_code) is int else None,
+
+                                        indicator = get_nested_value(candidate_data, [8, 0])
+                                        is_completed = indicator == 2
+
+                                        if (
+                                            text
+                                            or thoughts
+                                            or web_images
+                                            or generated_images
+                                            or generated_videos
+                                            or generated_media
+                                        ):
+                                            has_candidates = True
+
+                                        t_unesc = text_unescapers.get(rcid)
+                                        if t_unesc is None:
+                                            t_unesc = IncrementalHtmlUnescaper()
+                                            text_unescapers[rcid] = t_unesc
+                                        decoded_text = t_unesc.feed(text)
+
+                                        if thoughts:
+                                            th_unesc = thought_unescapers.get(rcid)
+                                            if th_unesc is None:
+                                                th_unesc = IncrementalHtmlUnescaper()
+                                                thought_unescapers[rcid] = th_unesc
+                                            decoded_thoughts: str | None = th_unesc.feed(thoughts) or None
+                                        else:
+                                            decoded_thoughts = None
+
+                                        output_candidates.append(
+                                            Candidate.model_construct(
+                                                rcid=rcid,
+                                                text=decoded_text,
+                                                thoughts=decoded_thoughts,
+                                                web_images=web_images,
+                                                generated_images=generated_images,
+                                                generated_videos=generated_videos,
+                                                generated_media=generated_media,
+                                                citations=citations,
+                                                error_card=is_error_card(candidate_data),
+                                            )
                                         )
 
-                            # Check for queueing status
-                            status = get_nested_value(part, [5])
-                            if isinstance(status, list) and status and not is_thinking:
-                                is_queueing = True
-                                if not has_candidates:
-                                    logger.debug("Model is in a waiting state (queueing)...")
-
-                            inner_json_str = get_nested_value(part, [2])
-                            if inner_json_str:
-                                try:
-                                    part_json = json.loads(inner_json_str)
-                                    m_data = get_nested_value(part_json, [1])
-                                    if m_data:
-                                        _new_cid = get_nested_value(m_data, [0])
-                                        _new_rid = get_nested_value(m_data, [1])
-                                        if _new_cid:
-                                            cid = _new_cid
-                                            if isinstance(_new_cid, str) and _new_cid.strip():
-                                                cleanup_cid = _new_cid
-                                        if _new_rid:
-                                            rid = _new_rid
-
-                                        if isinstance(chat, ChatSession):
-                                            chat.metadata = m_data
-
-                                    # Check for busy analyzing data
-                                    tool_name = get_nested_value(part_json, [6, 1, 0])
-                                    if tool_name == "data_analysis_tool":
-                                        is_thinking = True
-                                        is_queueing = False
-                                        if not has_candidates:
-                                            logger.debug("Model is active (thinking/analyzing)...")
-
-                                    context_str = get_nested_value(part_json, [25])
-                                    if isinstance(context_str, str):
-                                        is_final_chunk = True
+                                    if output_candidates:
                                         is_thinking = False
                                         is_queueing = False
-                                        if isinstance(chat, ChatSession) and not needs_temp_cleanup:
-                                            chat.metadata = [None] * 9 + [context_str]
+                                        yield ModelOutput.model_construct(
+                                            metadata=[cid, rid],
+                                            candidates=output_candidates,
+                                            chosen=0,
+                                        )
+                            except json.JSONDecodeError:
+                                continue
 
-                                    timestamp_data = get_nested_value(part_json, [27, 0, 0, 3])
-                                    timestamp = time.time()
-                                    if (
-                                        isinstance(timestamp_data, list)
-                                        and len(timestamp_data) >= 2
-                                    ):
-                                        seconds = timestamp_data[0]
-                                        nanos = timestamp_data[1]
-                                        timestamp = float(seconds) + (float(nanos) / 1e9)
-
-                                    candidates_list = get_nested_value(part_json, [4], [])
-                                    if candidates_list:
-                                        output_candidates = []
-                                        for i, candidate_data in enumerate(candidates_list):
-                                            rcid = get_nested_value(candidate_data, [0])
-                                            if not rcid:
-                                                continue
-                                            if isinstance(chat, ChatSession):
-                                                chat.rcid = rcid
-
-                                            (
-                                                text,
-                                                thoughts,
-                                                web_images,
-                                                generated_images,
-                                                generated_videos,
-                                                generated_media,
-                                                citations,
-                                            ) = self._parse_candidate(
-                                                candidate_data, cid, rid, rcid
-                                            )
-
-                                            deep_research_plan = None
-                                            deep_research_document = None
-                                            if deep_research:
-                                                plan_data = extract_deep_research_plan(
-                                                    candidate_data,
-                                                    fallback_text=text,
-                                                )
-
-                                                if plan_data:
-                                                    deep_research_plan = DeepResearchPlan(
-                                                        **plan_data,
-                                                        cid=getattr(chat, "cid", None),
-                                                    )
-
-                                                # The report is an inline document, not text
-                                                if doc_data := extract_deep_research_document(
-                                                    candidate_data
-                                                ):
-                                                    deep_research_document = DeepResearchDocument(
-                                                        **doc_data
-                                                    )
-
-                                            # Check if this frame represents the complete state of the message
-                                            indicator = get_nested_value(candidate_data, [8, 0])
-                                            is_completed = indicator == 2
-
-                                            # Save this conversation turn to recent chats whenever it is stored in history.
-                                            if is_final_chunk and not temporary and (
-                                                cid and isinstance(self._recent_chats, list)
-                                            ):
-                                                chat_title = f"Chat({cid})"
-                                                is_pinned = False
-                                                for c in self._recent_chats:
-                                                    if c.cid == cid:
-                                                        chat_title = c.title
-                                                        is_pinned = c.is_pinned
-                                                        break
-
-                                                expected_idx = (
-                                                    0
-                                                    if is_pinned
-                                                    else sum(
-                                                        bool(c.cid != cid and c.is_pinned)
-                                                        for c in self._recent_chats
-                                                    )
-                                                )
-
-                                                if not (
-                                                    len(self._recent_chats) > expected_idx
-                                                    and self._recent_chats[expected_idx].cid == cid
-                                                    and self._recent_chats[expected_idx].title
-                                                    == chat_title
-                                                    and self._recent_chats[expected_idx].timestamp
-                                                    == timestamp
-                                                ):
-                                                    self._recent_chats = [
-                                                        c
-                                                        for c in self._recent_chats
-                                                        if c.cid != cid
-                                                    ]
-                                                    self._recent_chats.insert(
-                                                        expected_idx,
-                                                        ChatInfo(
-                                                            cid=cid,
-                                                            title=chat_title,
-                                                            is_pinned=is_pinned,
-                                                            timestamp=timestamp,
-                                                        ),
-                                                    )
-
-                                            if compute_deltas:
-                                                last_sent_text = last_texts.get(rcid) or last_texts.get(
-                                                    f"idx_{i}", ""
-                                                )
-                                                text_delta, new_full_text = get_delta_by_fp_len(
-                                                    text,
-                                                    last_sent_text,
-                                                    is_final=is_completed or indicator is None,
-                                                )
-                                                last_sent_thought = last_thoughts.get(
-                                                    rcid
-                                                ) or last_thoughts.get(f"idx_{i}", "")
-                                                if thoughts:
-                                                    thoughts_delta, new_full_thought = (
-                                                        get_delta_by_fp_len(
-                                                            thoughts,
-                                                            last_sent_thought,
-                                                            is_final=is_completed or indicator is None,
-                                                        )
-                                                    )
-                                                else:
-                                                    thoughts_delta = ""
-                                                    new_full_thought = ""
-
-                                                if (
-                                                    text_delta
-                                                    or thoughts_delta
-                                                    or web_images
-                                                    or generated_images
-                                                    or generated_videos
-                                                    or generated_media
-                                                    or deep_research_plan
-                                                ):
-                                                    has_candidates = True
-
-                                                # Update state with the provider's cleaned state to handle drift
-                                                last_texts[rcid] = last_texts[f"idx_{i}"] = (
-                                                    new_full_text
-                                                )
-
-                                                last_thoughts[rcid] = last_thoughts[f"idx_{i}"] = (
-                                                    new_full_thought
-                                                )
-                                            else:
-                                                text_delta = ""
-                                                thoughts_delta = ""
-                                                if (
-                                                    text
-                                                    or thoughts
-                                                    or web_images
-                                                    or generated_images
-                                                    or generated_videos
-                                                    or generated_media
-                                                    or deep_research_plan
-                                                ):
-                                                    has_candidates = True
-
-                                            t_unesc = text_unescapers.get(rcid)
-                                            if t_unesc is None:
-                                                t_unesc = IncrementalHtmlUnescaper()
-                                                text_unescapers[rcid] = t_unesc
-                                            decoded_text = t_unesc.feed(text)
-
-                                            if thoughts:
-                                                th_unesc = thought_unescapers.get(rcid)
-                                                if th_unesc is None:
-                                                    th_unesc = IncrementalHtmlUnescaper()
-                                                    thought_unescapers[rcid] = th_unesc
-                                                decoded_thoughts: str | None = th_unesc.feed(thoughts) or None
-                                            else:
-                                                decoded_thoughts = None
-
-                                            output_candidates.append(
-                                                Candidate.model_construct(
-                                                    rcid=rcid,
-                                                    text=decoded_text,
-                                                    text_delta=text_delta,
-                                                    thoughts=decoded_thoughts,
-                                                    thoughts_delta=thoughts_delta,
-                                                    web_images=web_images,
-                                                    generated_images=generated_images,
-                                                    generated_videos=generated_videos,
-                                                    generated_media=generated_media,
-                                                    citations=citations,
-                                                    deep_research_plan=deep_research_plan,
-                                                    deep_research_document=deep_research_document,
-                                                    error_card=is_error_card(candidate_data),
-                                                )
-                                            )
-
-                                        if output_candidates:
-                                            is_thinking = False
-                                            is_queueing = False
-                                            yield ModelOutput.model_construct(
-                                                metadata=[cid, rid],
-                                                candidates=output_candidates,
-                                                chosen=0,
-                                            )
-                                except json.JSONDecodeError:
-                                    continue
-
-                    chunk_iterator = response.aiter_content().__aiter__()
-                    stream_exit = ""
-                    complete_since: float | None = None
-                    while True:
-                        post_complete = (
-                            is_completed
-                            and not is_thinking
-                            and not is_queueing
-                            and stream_parser.expected_units is None
+                chunk_iterator = response.aiter_content().__aiter__()
+                stream_exit = ""
+                while True:
+                    post_complete = (
+                        is_completed
+                        and not is_thinking
+                        and not is_queueing
+                        and stream_parser.expected_units is None
+                    )
+                    if post_complete and is_final_chunk:
+                        stream_exit = STREAM_EXIT_CONTEXT
+                        break
+                    stall_threshold = (
+                        self.timeout
+                        if (is_thinking or is_queueing)
+                        else min(self.timeout, self.watchdog_timeout)
+                    )
+                    wait_timeout = POST_COMPLETE_IDLE_S if post_complete else stall_threshold + 5
+                    try:
+                        chunk = await asyncio.wait_for(
+                            chunk_iterator.__anext__(), timeout=wait_timeout
                         )
-                        if post_complete and is_final_chunk:
-                            stream_exit = STREAM_EXIT_CONTEXT
+                    except StopAsyncIteration:
+                        stream_exit = STREAM_EXIT_EOF
+                        break
+                    except builtins.TimeoutError:
+                        if post_complete:
+                            stream_exit = STREAM_EXIT_TAIL_TIMEOUT
                             break
+                        raise TimeoutError("Google stream stalled.") from None
+
+                    decoded_chunk = decoder.decode(chunk, final=False)
+                    if self.verbose:
+                        _raw_response_parts.append(decoded_chunk)
+                    check_stream_fragment(decoded_chunk)
+                    if stream_parser.expected_units is None:
+                        head = stream_parser.peek_remaining(512)
+                        if head and head.lstrip().startswith("<"):
+                            check_stream_fragment(head + decoded_chunk[:512])
+                    parsed_parts = stream_parser.feed(decoded_chunk)
+
+                    got_update = False
+                    async for out in _process_parts(parsed_parts):
+                        yield out
+                        got_update = True
+
+                    if got_update:
+                        last_progress_time = time.time()
+                    else:
                         stall_threshold = (
                             self.timeout
                             if (is_thinking or is_queueing)
                             else min(self.timeout, self.watchdog_timeout)
                         )
-                        if not post_complete:
-                            complete_since = None
-                            wait_timeout = stall_threshold + 5
-                        elif chat is None or not expect_context_token or needs_temp_cleanup:
-                            wait_timeout = POST_COMPLETE_IDLE_S
-                        else:
-                            if complete_since is None:
-                                complete_since = time.monotonic()
-                            wait_timeout = max(
-                                0.0, complete_since + CONTEXT_FRAME_GRACE_S - time.monotonic()
-                            )
-                        try:
-                            chunk = await asyncio.wait_for(
-                                chunk_iterator.__anext__(), timeout=wait_timeout
-                            )
-                        except StopAsyncIteration:
-                            stream_exit = STREAM_EXIT_EOF
-                            break
-                        except builtins.TimeoutError:
-                            if post_complete:
-                                stream_exit = STREAM_EXIT_TAIL_TIMEOUT
-                                break
-                            raise TimeoutError("Google stream stalled.") from None
+                        if (time.time() - last_progress_time) > stall_threshold:
+                            raise TimeoutError("Google stream stalled.")
 
-                        decoded_chunk = decoder.decode(chunk, final=False)
-                        if self.verbose:
-                            _raw_response_parts.append(decoded_chunk)
-                        check_stream_fragment(decoded_chunk)
-                        if stream_parser.expected_units is None:
-                            head = stream_parser.peek_remaining(512)
-                            if head and head.lstrip().startswith("<"):
-                                check_stream_fragment(head + decoded_chunk[:512])
-                        parsed_parts = stream_parser.feed(decoded_chunk)
+                final_decoded = decoder.decode(b"", final=True)
+                if self.verbose:
+                    _raw_response_parts.append(final_decoded)
+                parsed_parts = stream_parser.feed(final_decoded)
+                parsed_parts.extend(stream_parser.flush())
+                async for out in _process_parts(parsed_parts):
+                    yield out
 
-                        got_update = False
-                        async for out in _process_parts(parsed_parts):
-                            has_generated_text = True
-                            yield out
-                            got_update = True
+                if stream_diag is not None:
+                    stream_diag["stream_exit"] = stream_exit
 
-                        if got_update:
-                            last_progress_time = time.time()
-                        else:
-                            stall_threshold = (
-                                self.timeout
-                                if (is_thinking or is_queueing)
-                                else min(self.timeout, self.watchdog_timeout)
-                            )
-                            if (time.time() - last_progress_time) > stall_threshold:
-                                raise TimeoutError("Google stream stalled.")
+                if not is_completed or is_thinking or is_queueing:
+                    raise APIError("The Google stream ended before completion.")
 
-                    final_decoded = decoder.decode(b"", final=True)
-                    if self.verbose:
-                        _raw_response_parts.append(final_decoded)
-                    parsed_parts = stream_parser.feed(final_decoded)
-                    parsed_parts.extend(stream_parser.flush())
-                    async for out in _process_parts(parsed_parts):
-                        has_generated_text = True
-                        yield out
+                if self.verbose:
+                    _raw_response = "".join(_raw_response_parts)
+                    debug_parser = StreamingFrameParser()
+                    _parsed_full = debug_parser.feed(_raw_response)
+                    _parsed_full.extend(debug_parser.flush())
+                    logger.debug(
+                        f"Full raw response received (parsed into {len(_parsed_full)} parts)"
+                    )
 
-                    if stream_diag is not None:
-                        stream_diag["stream_exit"] = stream_exit
-                    if isinstance(chat, ChatSession):
-                        chat.stream_exit = stream_exit
-                        chat.context_received = is_final_chunk and not needs_temp_cleanup
-
-                    if not is_completed or is_thinking or is_queueing:
-                        raise APIError("The Google stream ended before completion.")
-
-                    if self.verbose:
-                        _raw_response = "".join(_raw_response_parts)
-                        debug_parser = StreamingFrameParser()
-                        _parsed_full = debug_parser.feed(_raw_response)
-                        _parsed_full.extend(debug_parser.flush())
-                        logger.debug(
-                            f"Full raw response received (parsed into {len(_parsed_full)} parts)"
-                        )
-
-                break
-
-            except ReadTimeout:
-                raise TimeoutError(
-                    "The request timed out while waiting for Gemini to respond. This often happens with very long prompts "
-                    "or complex file analysis. Try increasing the 'timeout' value when initializing GeminiClient."
-                ) from None
-            except (AuthError, GeminiError, APIError):
-                if not has_generated_text and chat and chat_backup:
-                    chat.metadata = chat_backup["metadata"]
-                    chat.cid = chat_backup["cid"]
-                    chat.rid = chat_backup["rid"]
-                    chat.rcid = chat_backup["rcid"]
-                raise
-            except Exception:
-                if not has_generated_text and chat and chat_backup:
-                    chat.metadata = chat_backup["metadata"]
-                    chat.cid = chat_backup["cid"]
-                    chat.rid = chat_backup["rid"]
-                    chat.rcid = chat_backup["rcid"]
-                raise APIError(
-                    "Google response parsing failed."
-                ) from None
-            finally:
-                if needs_temp_cleanup and cleanup_cid:
-                    self._schedule_temporary_chat_cleanup(cleanup_cid)
+        except ReadTimeout:
+            raise TimeoutError(
+                "The request timed out while waiting for Gemini to respond. "
+                "Try increasing the 'timeout' value when initializing GeminiClient."
+            ) from None
+        except (AuthError, GeminiError, APIError):
+            raise
+        except Exception:
+            raise APIError("Google response parsing failed.") from None
+        finally:
+            if needs_temp_cleanup and cleanup_cid:
+                self._schedule_temporary_chat_cleanup(cleanup_cid)
 
     def _parse_candidate(
         self, candidate_data: list[Any], cid: str, rid: str, rcid: str
@@ -1911,32 +1161,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         list[GeneratedMedia],
         list[Citation],
     ]:
-        """Parses individual candidate data from the Gemini response.
-
-        Parameters
-        ----------
-        candidate_data: `list[Any]`
-            The raw candidate list from the API response.
-        cid: `str`
-            Chat ID.
-        rid: `str`
-            Reply ID.
-        rcid: `str`
-            Reply candidate ID.
-
-        Returns
-        -------
-        `tuple[str, str, list[WebImage], list[GeneratedImage], list[GeneratedVideo], list[GeneratedMedia], list[Citation]]`
-            By order, the returned tuple contains:
-                - text: The main response text.
-                - thoughts: The model's reasoning or internal thoughts.
-                - web_images: List of images found on the web.
-                - generated_images: List of images generated by the model.
-                - generated_videos: List of videos generated by the model.
-                - generated_media: List of media (music/audio) generated by the model.
-                - citations: Web sources resolving the `[cite: N]` markers in the text.
-
-        """
+        """Parse individual candidate data from the Gemini response."""
         c_len = len(candidate_data) if isinstance(candidate_data, list) else 0
         slot1 = candidate_data[1] if c_len > 1 else None
         text = slot1[0] if isinstance(slot1, list) and slot1 and slot1[0] is not None else ""
@@ -1945,7 +1170,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             if isinstance(slot22, list) and slot22 and slot22[0]:
                 text = slot22[0]
 
-        # Cleanup googleusercontent artifacts
         if text and "googleusercontent.com" in text:
             text = ARTIFACTS_RE.sub("", text)
 
@@ -1959,7 +1183,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         if not isinstance(rich, list) or not rich:
             return text, thoughts, [], [], [], [], []
 
-        # Image handling
         web_images = []
         for img_idx, web_img_data in enumerate(get_field(rich, Field.WEB_IMAGES, [])):
             url = get_nested_value(web_img_data, [0, 0, 0])
@@ -1974,9 +1197,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     )
                 )
 
-        # The positional slot and the sparse key "8" are the same field 7, not the separate
-        # "plain" and "image to image" sources a previous concatenation implied, so only one
-        # of the two is ever populated.
         generated_images = []
         for img_idx, gen_img_data in enumerate(
             get_nested_value(get_field(rich, Field.GENERATED_IMAGES), [0], [])
@@ -1987,7 +1207,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     get_nested_value(gen_img_data, [1, 0])
                     or f"http://googleusercontent.com/image_generation_content/{img_idx}"
                 )
-
                 generated_images.append(
                     GeneratedImage(
                         url=url,
@@ -2003,7 +1222,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     )
                 )
 
-        # Video handling
         generated_videos = []
         video_info = get_nested_value(get_field(rich, Field.VIDEO), [0, 0, 0], [])
         if video_info:
@@ -2021,7 +1239,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     )
                 )
 
-        # Media (Music) handling
         generated_media = []
         media_data = get_field(rich, Field.MEDIA, [])
         if media_data:
@@ -2054,9 +1271,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     )
                 )
 
-        # An ordinary turn can carry `[cite: N]` markers too, not just a research report,
-        # with the sources published separately as field 43. It happens irregularly - most
-        # turns publish no field 43 at all - so an empty list here is the normal case.
         raw_citations = get_field(rich, Field.CITATIONS)
         citations = (
             [Citation(**source) for source in extract_citations(raw_citations)]
@@ -2078,29 +1292,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self,
         payloads: list[RPCData],
         source_path: str = "/app",
-        close_on_error: bool = True,
-        **kwargs,
     ) -> Response:
-        """Execute a batch of requests to Gemini API.
-
-        The batch execution model header is parsed as JSPB data, extended with
-        the current client session id as its trailing value, and serialized back
-        into the header string before it is sent.
-
-        Parameters
-        ----------
-        payloads: `list[RPCData]`
-            List of `gemini_webapi.types.RPCData` objects to be executed.
-        kwargs: `dict`, optional
-            Additional arguments which will be passed to the post request.
-            Refer to `curl_cffi.requests.AsyncSession.request` for more information.
-
-        Returns
-        -------
-        :class:`curl_cffi.requests.Response`
-            Response object containing the result of the batch execution.
-
-        """
+        """Execute a batch of RPC calls against Gemini's batchexecute endpoint."""
         _reqid = self._reqid
         self._reqid += 100000
 
@@ -2138,7 +1331,6 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         "utf-8"
                     ),
                 },
-                **kwargs,
             )
 
             if self.verbose:
@@ -2147,201 +1339,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 )
         except ReadTimeout:
             raise TimeoutError(
-                "The request timed out while waiting for Gemini to respond. This often happens with very long prompts "
-                "or complex file analysis. Try increasing the 'timeout' value when initializing GeminiClient."
+                "The request timed out while waiting for Gemini to respond. "
+                "Try increasing the 'timeout' value when initializing GeminiClient."
             ) from None
 
         check_response(response)
         return response
-
-    def start_chat(self, **kwargs) -> "ChatSession":
-        """Returns a `ChatSession` object attached to this client.
-
-        Parameters
-        ----------
-        kwargs: `dict`, optional
-            Additional arguments which will be passed to the chat session.
-            Refer to `gemini_webapi.ChatSession` for more information.
-
-        Returns
-        -------
-        :class:`ChatSession`
-            Empty chat session object for retrieving conversation history.
-
-        """
-        return ChatSession(geminiclient=self, **kwargs)
-
-
-class ChatSession:
-    """Chat data to retrieve conversation history. Only if all 3 ids are provided will the conversation history be retrieved.
-
-    Parameters
-    ----------
-    geminiclient: `GeminiClient`
-        Async requests client interface for gemini.google.com.
-    metadata: `list[str]`, optional
-        List of chat metadata `[cid, rid, rcid]`, can be shorter than 3 elements, like `[cid, rid]` or `[cid]` only.
-    cid: `str`, optional
-        Chat ID, if provided together with metadata, will override the first value in it.
-    rid: `str`, optional
-        Reply ID, if provided together with metadata, will override the second value in it.
-    rcid: `str`, optional
-        Reply candidate ID, if provided together with metadata, will override the third value in it.
-    model: `AvailableModel | str | dict`, optional
-        Specify the model to use for generation. Pass a model name, alias or id string, or an
-        `gemini_webapi.types.AvailableModel` from `list_models()`. Omit it to let Google use the
-        account's default model. The `gemini_webapi.constants.Model` enum is deprecated and still
-        accepted, with a warning.
-    gem: `Gem | str`, optional
-        Specify a gem to use as system prompt for the chat session.
-        Pass either a `gemini_webapi.types.Gem` object or a gem id string.
-
-    """
-
-    __slots__ = [
-        "__metadata",
-        "context_received",
-        "gem",
-        "geminiclient",
-        "last_output",
-        "model",
-        "stream_exit",
-    ]
-
-    def __init__(
-        self,
-        geminiclient: GeminiClient,
-        metadata: list[str | None] | None = None,
-        cid: str = "",  # chat id
-        rid: str = "",  # reply id
-        rcid: str = "",  # reply candidate id
-        model: AvailableModel | Model | str | dict | None = None,
-        gem: Gem | str | None = None,
-    ):
-        self.__metadata: list[Any] = DEFAULT_METADATA.copy()
-        self.geminiclient: GeminiClient = geminiclient
-        self.last_output: ModelOutput | None = None
-        self.model: AvailableModel | Model | str | dict | None = model
-        self.gem: Gem | str | None = gem
-        # Set by each generation: how its stream ended, and whether it delivered a context token.
-        self.stream_exit: str = ""
-        self.context_received: bool = False
-
-        if metadata:
-            self.metadata = metadata
-        if cid:
-            self.cid = cid
-        if rid:
-            self.rid = rid
-        if rcid:
-            self.rcid = rcid
-
-    def __str__(self):
-        return f"ChatSession(cid={self.cid!r}, rid={self.rid!r}, rcid={self.rcid!r})"
-
-    __repr__ = __str__
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        super().__setattr__(name, value)
-        # update conversation history when last output is updated
-        if name == "last_output" and isinstance(value, ModelOutput):
-            self.metadata = value.metadata
-            self.rcid = value.rcid
-
-    async def send_message(
-        self,
-        prompt: str,
-        files: list[str | Path | bytes | io.BytesIO] | None = None,
-        temporary: bool = False,
-        deep_research: bool = False,
-        extended_thinking: bool = False,
-        **kwargs,
-    ) -> ModelOutput:
-        """Generates contents with prompt.
-        Use as a shortcut for `GeminiClient.generate_content(prompt, files, self)`.
-
-        Parameters
-        ----------
-        prompt: `str`
-            Text prompt provided by user.
-        files: `list[str | Path | bytes | io.BytesIO]`, optional
-            List of file paths or byte streams to be attached.
-        temporary: `bool`, optional
-            If set to `True`, the ongoing conversation will not show up in Gemini history.
-            Switching temporary mode within a chat session will clear the previous context
-            and create a new chat session under the hood.
-        deep_research: `bool`, optional
-            If set to `True`, will enable deep research mode and start creating a deep research plan.
-        extended_thinking: `bool`, optional
-            If set to `True`, will enable extended thinking mode, default to standard.
-        kwargs: `dict`, optional
-            Additional arguments which will be passed to the post request.
-            Refer to `curl_cffi.requests.AsyncSession.request` for more information.
-
-        Returns
-        -------
-        :class:`ModelOutput`
-            Output data from gemini.google.com.
-
-        Raises
-        ------
-        `AssertionError`
-            If prompt is empty.
-        `gemini_webapi.TimeoutError`
-            If request timed out.
-        `gemini_webapi.GeminiError`
-            If no reply candidate found in response.
-        `gemini_webapi.APIError`
-            - If request failed with status code other than 200.
-            - If response structure is invalid and failed to parse.
-
-        """
-        return await self.geminiclient.generate_content(
-            prompt=prompt,
-            files=files,
-            model=self.model,
-            gem=self.gem,
-            chat=self,
-            temporary=temporary,
-            deep_research=deep_research,
-            extended_thinking=extended_thinking,
-            **kwargs,
-        )
-
-    @property
-    def metadata(self):
-        return self.__metadata
-
-    @metadata.setter
-    def metadata(self, value: Sequence[str | None]):
-        if not isinstance(value, list):
-            return
-
-        # Update only non-None elements to preserve existing CID/RID/RCID/Context
-        for i, val in enumerate(value):
-            if i < 10 and val is not None:
-                self.__metadata[i] = val
-
-    @property
-    def cid(self):
-        return self.__metadata[0]
-
-    @cid.setter
-    def cid(self, value: str):
-        self.__metadata[0] = value
-
-    @property
-    def rid(self):
-        return self.__metadata[1]
-
-    @rid.setter
-    def rid(self, value: str):
-        self.__metadata[1] = value
-
-    @property
-    def rcid(self):
-        return self.__metadata[2]
-
-    @rcid.setter
-    def rcid(self, value: str):
-        self.__metadata[2] = value
