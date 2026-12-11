@@ -80,10 +80,17 @@ _REFUSAL_ZH_STEMS = (
     "我只是一个语言模型",
     "我是一个语言模型",
     "身为一个语言模型",
+    "我只会生成文本",
+)
+_REFUSAL_ZH_TEXT_AI_STEMS = (
     "我只是一个文本ai",
     "我是一个文本ai",
     "身为一个文本ai",
-    "我只会生成文本",
+)
+# The added text-AI stems require a complete refusal body. A capability caveat can also open a real answer.
+_REFUSAL_ZH_TEXT_AI_BODY_RE = re.compile(
+    r"这超出了我的能力范围|我?无法提供这方面的帮助|我?帮不了这个忙"
+    r"|(?:无法|不能)直接看图,但我仍然不能处理这个请求"
 )
 _REFUSAL_ZH_CUE_RE = re.compile(r"没办法|无法|没法|不能|帮不了|帮不上|超出|不具备")
 _REFUSAL_ZH_ALTERNATIVE_RE = re.compile(
@@ -183,10 +190,13 @@ def _canon_refusal_text(text: str) -> str:
 
 
 def _is_zh_stem_refusal(sample: str) -> bool:
-    if len(sample) > _REFUSAL_ZH_MAX_CHARS or not sample.startswith(_REFUSAL_ZH_STEMS):
+    if len(sample) > _REFUSAL_ZH_MAX_CHARS:
         return False
     body = sample.rstrip("。.!！")
-    if any(mark in body for mark in "。！？!?\n"):
+    stem, _, remainder = body.partition(",")
+    if stem in _REFUSAL_ZH_TEXT_AI_STEMS:
+        return _REFUSAL_ZH_TEXT_AI_BODY_RE.fullmatch(remainder) is not None
+    if not sample.startswith(_REFUSAL_ZH_STEMS) or any(mark in body for mark in "。！？!?\n"):
         return False
     cue = _REFUSAL_ZH_CUE_RE.search(body)
     # Keep replies that follow the limitation with an affirmative alternative.
@@ -211,7 +221,8 @@ def _might_be_refusal_prefix(text: str, thoughts: str = "") -> bool:
     if len(sample) > _REFUSAL_MAX_CHARS:
         return False
     if len(sample) <= _REFUSAL_ZH_MAX_CHARS and any(
-        stem.startswith(sample) or sample.startswith(stem) for stem in _REFUSAL_ZH_STEMS
+        stem.startswith(sample) or sample.startswith(stem)
+        for stem in _REFUSAL_ZH_STEMS + _REFUSAL_ZH_TEXT_AI_STEMS
     ):
         return True
     return any(prefix.startswith(sample) or sample.startswith(prefix) for prefix in _REFUSAL_PREFIXES)
