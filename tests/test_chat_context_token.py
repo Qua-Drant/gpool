@@ -102,7 +102,7 @@ class _Handler(BaseHTTPRequestHandler):
         metadata = inner[2] or []
         cid = metadata[0] if metadata else ""
         token = metadata[9] if len(metadata) > 9 else None
-        up.requests.append({"prompt": inner[0][0], "cid": cid, "token": token})
+        up.requests.append({"prompt": inner[0][0], "cid": cid, "token": token, "inner": inner})
 
         if up.http_status != 200:
             self._send(up.http_status, b"{}")
