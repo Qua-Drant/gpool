@@ -140,7 +140,6 @@ def _cached(alias: str = "main") -> bool:
 
 
 def _bundle() -> PromptBundle:
-    # Production bundles always carry a non-empty minimal prompt, which arms the refusal retry.
     return PromptBundle(
         prompt="FULL PROMPT", minimal_prompt="MINIMAL PROMPT", delta_prompt="DELTA ONLY", prefix_key=PREFIX_KEY
     )
@@ -318,11 +317,11 @@ async def test_refusal_after_fallback_is_not_retried_again(stream):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_refusal_retry_without_fallback_still_uses_minimal_prompt(stream):
+async def test_refusal_retry_without_fallback_resends_full_prompt(stream):
     service, calls = _service([[REFUSAL], ["fine"]])
 
     assert await _run(service, stream=stream) == "fine"
-    assert calls == [("FULL PROMPT", "fresh-1"), ("MINIMAL PROMPT", "fresh-2")]
+    assert calls == [("FULL PROMPT", "fresh-1"), ("FULL PROMPT", "fresh-2")]
 
 
 # ---- review item 4: an empty stream on a cached chat counts as a stale chat ----

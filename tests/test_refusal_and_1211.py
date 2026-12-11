@@ -210,11 +210,11 @@ def test_refusal_detector_guards_thoughts_and_long_explanations():
     assert generation._might_be_refusal_prefix("I seem to be") is True
 
 
-# ---- 2. Minimal-prompt retry, unresolved diag flag, anti-poisoning, streaming zero-loss ----
+# ---- 2. Full-prompt retry, unresolved diag flag, anti-poisoning, streaming zero-loss ----
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("canned", [CANNED_ENCOUNTERED, CANNED_SEEM])
-async def test_new_canned_errors_trigger_minimal_retry_and_recover(stream: bool, canned: str):
+async def test_new_canned_errors_trigger_full_prompt_retry_and_recover(stream: bool, canned: str):
     pool, calls = _make_pool([("main", [[canned[:18], canned], ["recovered-ok"]], PRO_MODELS)])
     diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
 
@@ -223,11 +223,11 @@ async def test_new_canned_errors_trigger_minimal_retry_and_recover(stream: bool,
     assert text == "recovered-ok"
     assert diag["refusal_retried"] is True
     assert diag["refusal_unresolved"] is False
-    assert [c[1] for c in calls] == ["FULL PROMPT", "MINIMAL PROMPT"]
+    assert [c[1] for c in calls] == ["FULL PROMPT", "FULL PROMPT"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_unresolved_refusal_after_minimal_retry_sets_diag_and_never_caches(stream: bool):
+async def test_unresolved_refusal_after_retry_sets_diag_and_never_caches(stream: bool):
     cached = _FakeChat("cached-old", with_context=True)
     generation._CHAT_CACHE[("main", MODEL_PRO, PREFIX_KEY)] = cached
     pool, calls = _make_pool([("main", [[CANNED_ENCOUNTERED], [CANNED_SEEM], ["never"]], PRO_MODELS)])
@@ -634,20 +634,21 @@ async def test_1211_on_cached_chat_skips_same_account_retry_and_fails_over_once(
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_1211_failover_plus_refusal_keeps_single_extra_budget_and_marks_unresolved(stream: bool):
+async def test_1211_failover_then_refusal_still_retries_on_same_account(stream: bool):
     pool, calls = _make_pool([
         ("alt1", [APIError("e1211", error_code=1211)], PRO_MODELS),
-        ("main", [[CANNED_HARD_TIME], ["must-not-run-3rd-call"]], PRO_MODELS),
+        ("main", [[CANNED_HARD_TIME], ["recovered-after-failover"], ["must-not-run-4th-call"]], PRO_MODELS),
     ])
     diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
 
     text = await _run(pool, MODEL_PRO, stream=stream, diag=diag)
 
-    assert text == CANNED_HARD_TIME
-    assert [c[0] for c in calls] == ["alt1", "main"]
+    # alt1 sits in its 1211 model cooldown, so the refusal retry stays on main with the full prompt.
+    assert text == "recovered-after-failover"
+    assert [(c[0], c[1]) for c in calls] == [("alt1", "FULL PROMPT"), ("main", "FULL PROMPT"), ("main", "FULL PROMPT")]
     assert diag["failover_from"] == "alt1"
-    assert diag["refusal_retried"] is False
-    assert diag["refusal_unresolved"] is True
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is False
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -770,3 +771,296 @@ def test_tui_and_status_six_state_invariant_under_1211_model_cooldown(cols: int,
         plain = _strip_ansi(frame)
         assert "建议续期" not in plain
         assert "并切号" not in plain
+
+
+# ---- 4. Localized whole-sentence detection, separate refusal budget, account-switching retry, diag samples ----
+
+CANNED_ZH = "由于程序代码的局限，我没法办到。"
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        CANNED_ZH,
+        "  由于程序代码的局限,我没法办到。  ",
+        "由于程序代码的局限， 我没法办到",
+        "身为一个语言模型，我没办法提供这方面的帮助。",
+        "我是一个语言模型，这超出了我的设计用途。",
+        "我只会生成文本，你提出的问题超出了我的程序逻辑范畴。",
+        "I’m a text-based AI and can’t help with that.",
+        "I'm a language model and don't have the capacity to help with that.",
+        "I’m having a hard time fulfilling your request. Can I help you with something else instead?",
+    ],
+)
+def test_refusal_detector_matches_localized_whole_sentences(sample: str):
+    assert generation._is_refusal(sample) is True
+
+
+def test_refusal_detector_localized_guards():
+    assert generation._is_refusal("由于程序代码的局限") is False
+    assert generation._might_be_refusal_prefix("由于") is True
+    assert generation._might_be_refusal_prefix("由于程序代码的局限，我") is True
+    assert generation._is_refusal("为什么你会说「由于程序代码的局限，我没法办到」？") is False
+    assert generation._is_refusal(CANNED_ZH, thoughts="先读文件。") is False
+    long_zh = CANNED_ZH + "下面是详细的原因分析和替代方案，" * 20
+    assert len(long_zh) > 240
+    assert generation._is_refusal(long_zh) is False
+    assert generation._might_be_refusal_prefix("由于网络原因，下载失败了。") is False
+    assert generation._is_refusal("我是一个语言模型，可以帮你整理这份清单：") is False
+    assert generation._is_refusal("我只会生成文本，图片需要你另行准备。") is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chinese_canned_refusal_retries_and_never_reaches_client(stream: bool):
+    pool, calls = _make_pool([("main", [[CANNED_ZH[:4], CANNED_ZH], ["已完成"]], PRO_MODELS)])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=stream, tools=_tools(active=True), diag=diag)
+
+    assert text == "已完成"
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is False
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refusal_retry_resends_identical_full_prompt_with_tools(stream: bool):
+    pool, calls = _make_pool([("main", [[CANNED_ZH], ["ok"]], PRO_MODELS)])
+
+    text = await _run(pool, MODEL_PRO, stream=stream, tools=_tools(active=True))
+
+    assert text == "ok"
+    assert len(calls) == 2
+    first_wire, retry_wire = calls[0][1], calls[1][1]
+    assert first_wire.startswith("FULL PROMPT")
+    assert "MINIMAL PROMPT" not in retry_wire
+    assert retry_wire == first_wire
+    assert calls[0][2] != calls[1][2]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refusal_retry_prefers_another_account_without_faulting_refuser(stream: bool):
+    pool, calls = _make_pool([
+        ("main", [[CANNED_SEEM], ["must-not-retry-on-main"]], PRO_MODELS),
+        ("alt1", [["answered-on-alt1"]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=stream, diag=diag)
+
+    assert text == "answered-on-alt1"
+    assert [(c[0], c[1]) for c in calls] == [("main", "FULL PROMPT"), ("alt1", "FULL PROMPT")]
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is False
+    assert diag["refusal_retry_from"] == "main"
+    assert diag["account"] == "alt1"
+    assert diag.get("failover_from", "") == ""
+    main = pool.get_slot("main")
+    assert main.model_cooldown_remaining_s(MODEL_PRO) == 0
+    assert main.service.cooldown_remaining_s() == 0
+    assert main.consecutive_upstream_errors == 0
+    assert main.needs_renew is False
+    assert main.status_badge() == "ACTIVE"
+    assert pool.failover_count == 0
+    assert all(s.in_flight_load() == 0 for s in pool.slots)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_1211_failover_then_refusal_switches_to_third_account(stream: bool):
+    pool, calls = _make_pool([
+        ("alt1", [APIError("e1211", error_code=1211)], PRO_MODELS),
+        ("main", [[CANNED_ZH], ["must-not-retry-on-main"]], PRO_MODELS),
+        ("alt2", [["answered-on-alt2"]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=stream, diag=diag)
+
+    assert text == "answered-on-alt2"
+    assert [c[0] for c in calls] == ["alt1", "main", "alt2"]
+    assert diag["failover_from"] == "alt1"
+    assert diag["refusal_retry_from"] == "main"
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refusal_on_switched_account_stays_unresolved_after_three_calls(stream: bool):
+    pool, calls = _make_pool([
+        ("alt1", [APIError("e1211", error_code=1211)], PRO_MODELS),
+        ("main", [[CANNED_ZH], ["never"]], PRO_MODELS),
+        ("alt2", [[CANNED_SEEM], ["never"]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=stream, diag=diag)
+
+    assert text == CANNED_SEEM
+    assert [c[0] for c in calls] == ["alt1", "main", "alt2"]
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tool_quota_retry_then_refusal_is_capped_at_three_upstream_calls(stream: bool):
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    pool, calls = _make_pool([("main", [[quota_claim], [CANNED_ZH], ["finished"], ["never"]], PRO_MODELS)])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False, "tool_quota_retried": False}
+
+    text = await _run(pool, MODEL_PRO, stream=stream, tools=_tools(active=True), diag=diag)
+
+    assert text == "finished"
+    assert len(calls) == 3
+    assert diag["tool_quota_retried"] is True
+    assert diag["refusal_retried"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tool_quota_retry_with_thoughts_then_thoughtless_refusal_still_retries(stream: bool):
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    script = [[("", "Checking tool quota..."), (quota_claim, "Checking tool quota...")], [("", ""), (CANNED_ZH, "")], ["recovered"]]
+    pool, calls = _make_pool([("main", script, PRO_MODELS)])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False, "tool_quota_retried": False}
+    streamed: list[str] = []
+
+    if stream:
+        final = None
+        async for res, is_final in stream_generation(pool, MODEL_PRO, _bundle(), _tools(active=True), [False], diag=diag):
+            streamed.append(res.text)
+            if is_final:
+                final = res.text
+    else:
+        final = (await run_generation(pool, MODEL_PRO, _bundle(), _tools(active=True), diag=diag)).text
+
+    assert final == "recovered"
+    assert len(calls) == 3
+    assert diag["tool_quota_retried"] is True
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is False
+    assert not any(CANNED_ZH in chunk for chunk in streamed)
+
+
+async def test_stream_refusal_after_emitted_thoughts_retries_on_same_account():
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    pool, calls = _make_pool([
+        ("main", [[("", "Checking tool quota..."), (quota_claim, "Checking tool quota...")], [CANNED_ZH], ["same-account-ok"]], PRO_MODELS),
+        ("alt1", [["never"]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=True, tools=_tools(active=True), diag=diag)
+
+    assert text == "same-account-ok"
+    assert [c[0] for c in calls] == ["main", "main", "main"]
+    assert diag["refusal_retried"] is True
+    assert diag.get("refusal_retry_from", "") == ""
+
+
+async def test_stream_thoughtless_refusal_after_emitted_thoughts_is_marked_unresolved():
+    quota_claim = "当前会话工具调用额度已用尽，无法继续执行。"
+    pool, calls = _make_pool([
+        ("main", [[("", "Checking tool quota..."), (quota_claim, "Checking tool quota...")], [CANNED_ZH], [CANNED_SEEM]], PRO_MODELS),
+    ])
+    diag: dict = {"refusal_retried": False, "refusal_unresolved": False}
+
+    text = await _run(pool, MODEL_PRO, stream=True, tools=_tools(active=True), diag=diag)
+
+    assert text == CANNED_SEEM
+    assert len(calls) == 3
+    assert diag["refusal_retried"] is True
+    assert diag["refusal_unresolved"] is True
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refusal_retry_stays_on_same_account_when_other_is_busy_or_failover_off(stream: bool):
+    pool, calls = _make_pool([
+        ("main", [[CANNED_SEEM], ["same-account-ok"]], PRO_MODELS),
+        ("alt1", [["never"]], PRO_MODELS),
+    ])
+    alt1 = pool.get_slot("alt1")
+    alt1.reserved_generations = alt1.service.max_concurrency
+    assert await _run(pool, MODEL_PRO, stream=stream) == "same-account-ok"
+    assert [c[0] for c in calls] == ["main", "main"]
+
+    off_pool, off_calls = _make_pool(
+        [("main", [[CANNED_SEEM], ["same-account-ok"]], PRO_MODELS), ("alt1", [["never"]], PRO_MODELS)],
+        auto_failover=False,
+    )
+    assert await _run(off_pool, MODEL_PRO, stream=stream) == "same-account-ok"
+    assert [c[0] for c in off_calls] == ["main", "main"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_scoped_request_refusal_retry_never_leaves_scope(stream: bool):
+    pool, calls = _make_pool([
+        ("main", [[CANNED_SEEM], ["scoped-ok"]], PRO_MODELS),
+        ("alt1", [["never"]], PRO_MODELS),
+    ])
+    scope = ("main",)
+    if stream:
+        final = None
+        async for res, is_final in stream_generation(
+            pool, MODEL_PRO, _bundle(), _tools(), [False], diag={}, allowed_aliases=scope
+        ):
+            if is_final:
+                final = res.text
+    else:
+        final = (await run_generation(pool, MODEL_PRO, _bundle(), _tools(), diag={}, allowed_aliases=scope)).text
+    assert final == "scoped-ok"
+    assert [c[0] for c in calls] == ["main", "main"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_diag_keeps_refusal_samples_without_prompt_text(stream: bool):
+    from app import openai_api
+
+    secret_words = "PRIVATE-PROMPT-BODY-should-never-appear"
+    pool, _ = _make_pool([("main", [["plain answer"], [CANNED_ZH], [CANNED_SEEM]], PRO_MODELS)])
+    token = secrets.token_hex(32)
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    before = len(openai_api._REFUSAL_LOG)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        for _ in range(2):
+            body = {"model": MODEL_PRO, "stream": stream, "messages": [{"role": "user", "content": secret_words}]}
+            assert (await http.post("/v1/chat/completions", headers=headers, json=body)).status_code == 200
+        payload = (await http.get("/v1/diag", headers=headers)).json()
+
+    assert len(openai_api._REFUSAL_LOG) == min(50, before + 1)
+    assert payload["refusal_count"] == len(openai_api._REFUSAL_LOG)
+    sample = payload["recent_refusals"][-1]
+    assert set(sample) == set(openai_api._REFUSAL_SAMPLE_KEYS)
+    assert sample["refusal_retried"] is True
+    assert sample["refusal_unresolved"] is True
+    assert sample["account"] == "main"
+    assert sample["model"] == MODEL_PRO
+    assert sample["wire_chars"] > 0
+    assert secret_words not in json.dumps(payload["recent_refusals"], ensure_ascii=False)
+    assert CANNED_SEEM not in json.dumps(payload["recent_refusals"], ensure_ascii=False)
+
+
+def test_refusal_sample_ring_keeps_the_newest_50_first_in_first_out(monkeypatch):
+    from collections import deque
+
+    from app import openai_api
+
+    assert openai_api._REFUSAL_LOG.maxlen == 50
+    monkeypatch.setattr(openai_api, "_REFUSAL_LOG", deque(maxlen=50))
+    monkeypatch.setattr(openai_api, "_DIAG_LOG", deque(maxlen=openai_api._DIAG_LOG.maxlen))
+    for i in range(55):
+        openai_api._record_diag({"time": f"t{i}", "refusal_retried": True, "refusal_unresolved": False})
+    for i in range(20):
+        openai_api._record_diag({"time": f"ok{i}", "refusal_retried": False, "refusal_unresolved": False})
+
+    kept = [sample["time"] for sample in openai_api._REFUSAL_LOG]
+    assert kept == [f"t{i}" for i in range(5, 55)]
+
+
+def test_history_flag_names_the_refusing_account_after_a_switch():
+    from app.openai_api import _retry_flags
+
+    assert _retry_flags({"refusal_retried": True, "refusal_retry_from": "main"}) == ["拒答重试<-main"]
+    assert _retry_flags({"refusal_retried": True, "refusal_retry_from": ""}) == ["拒答重试"]
+    assert _retry_flags({"refusal_retried": False, "refusal_retry_from": "main"}) == []
