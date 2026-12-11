@@ -5,6 +5,7 @@
 # Modified 2026-12-11: retired legacy single-account global _EXTRA_COOKIES helpers in favor of strict
 # per-instance SessionTransport._extra_cookies isolation; allowlisted POST Endpoint.UPLOAD via a
 # cookieless upload session with multipart forwarding and fixture_port loopback rewriting.
+# Modified 2026-12-12: decode bytes/bytearray header keys via latin-1 when stripping Cookie on Endpoint.UPLOAD.
 """Allow only fixed authenticated endpoints over explicit proxy, direct transport, or synthetic fixture."""
 
 from __future__ import annotations
@@ -44,6 +45,11 @@ _HTML_START = re.compile(r"^\s*<(?:!doctype\s+html|html|head|body|form)\b", re.I
 
 _GEMINI_HOST_COOKIES = frozenset({"OSID", "__Secure-OSID", "OTZ", "COMPASS"})
 _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def _is_cookie_header_name(key: object) -> bool:
+    name = key.decode("latin-1") if isinstance(key, (bytes, bytearray)) else str(key)
+    return name.strip().lower() == "cookie"
 
 
 def _detect_local_proxy() -> str | None:
@@ -176,9 +182,9 @@ class SessionTransport(AsyncSession):
                 else url
             )
             if isinstance(headers, Mapping):
-                upload_headers = {k: v for k, v in headers.items() if str(k).lower() != "cookie"}
+                upload_headers = {k: v for k, v in headers.items() if not _is_cookie_header_name(k)}
             elif headers:
-                upload_headers = [(k, v) for k, v in headers if str(k).lower() != "cookie"]
+                upload_headers = [(k, v) for k, v in headers if not _is_cookie_header_name(k)]
             else:
                 upload_headers = None
             upload_session = self._get_upload_session()

@@ -46,9 +46,9 @@ SOFTWARE.
 - **Original License**: GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`); full text included in [`LICENSE`](LICENSE) and [`vendor/LICENSE`](vendor/LICENSE).
 - **Affected Paths**: `vendor/gemini_webapi/`
 
-### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-11)
+### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-12)
 
-Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, and **2026-12-11** for `gpool`:
+Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, and **2026-12-12** for `gpool`:
 
 #### 2026-12-09 — Transport Hardening, Credential Isolation & Fail-Closed Stubs
 1. **Restricted Endpoint Allowlist & Verification Guards** (`vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/exceptions.py`):
@@ -89,3 +89,9 @@ Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, and **2026-12-11** fo
     - Re-enabled `Endpoint.UPLOAD` (`https://content-push.googleapis.com/upload`) and `Headers.UPLOAD` (`X-Tenant-Id: bard-storage`) in `_ALLOWED` exclusively for `POST` requests over a dedicated cookieless `AsyncSession` (zero `.google.com` cookie forwarding, `Cookie` headers stripped, `discard_cookies=True`, and `fixture_port` loopback rewriting for offline testing), plus `multipart` pass-through in `SessionTransport.request`.
     - Added pure-memory `upload_file_bytes` using `curl_cffi.CurlMime` with guaranteed `close()` cleanup, strict `SessionTransport` / proxy-override guards, and HTTP 200 non-empty handle verification while keeping path-based `upload_file(...)` fail-closed with `PermissionError`.
     - Added optional pure-bytes `images` parameter to `GeminiClient.generate_content`, `generate_content_stream`, and `_generate` to upload per-account images on demand and populate `StreamGenerate` `req_file_data` while keeping `files`/`gem`/`deep_research` fail-closed and preserving PR #23 temporary-session isolation and `GzXR5e` cleanup.
+
+#### 2026-12-12 — Cookieless Upload Validation Hardening & Timeout/Header Cleanup
+13. **Cookieless Upload Response Validation, Timeout Catching & Bytes Cookie Stripping** (`vendor/gemini_webapi/utils/upload_file.py`, `vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/client.py`):
+    - Replaced generic `check_response(response)` in `upload_file_bytes` with dedicated cookieless upload validation: `HTTP 429` raises `TemporarilyBlockedError`, all other non-`200` statuses raise `APIError(..., status_code=status)` (never `ServerVerificationRequired` or `AuthError`), and `HTTP 200` accepts plain-text handles even under `Content-Type: text/html; charset=UTF-8` while rejecting `_HTML_START`/`_VERIFICATION` bodies, empty handles, or handles containing internal `\r`, `\n`, `\x00`, or `<` with `APIError(..., status_code=200)`.
+    - Updated `upload_file_bytes`, `GeminiClient._generate`, and `GeminiClient._batch_execute` to catch `curl_cffi.requests.exceptions.Timeout` instead of unused `ReadTimeout`.
+    - Hardened `Endpoint.UPLOAD` header filtering in `SessionTransport.request` to decode `(bytes, bytearray)` header keys via `latin-1` before `.strip().lower()` `Cookie` comparison.

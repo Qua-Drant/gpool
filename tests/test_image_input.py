@@ -16,6 +16,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import curl_cffi
+from curl_cffi.requests.exceptions import Timeout as CurlTimeout
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import (
     COOKIE_1PSID,
@@ -26,13 +27,21 @@ from gemini_webapi.constants import (
     Endpoint,
     Headers,
 )
-from gemini_webapi.exceptions import APIError, AuthError, ServerVerificationRequired, TemporarilyBlockedError
+from gemini_webapi.exceptions import (
+    APIError,
+    AuthError,
+    ServerVerificationRequired,
+    TemporarilyBlockedError,
+    TimeoutError as GeminiTimeoutError,
+)
+from gemini_webapi.types import RPCData
 from gemini_webapi.utils import local_transport, upload_file, upload_file_bytes
 import httpx
 import pytest
 
 from app import local_boundary, openai_api, prompt_filter, translation
-from app.gemini_service import GeminiService
+from app.errors import UpstreamError, classify_upstream
+from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext
 from app.main import create_app
 from app.pool import AccountPool
@@ -130,6 +139,9 @@ class _ImageUpstreamState:
         # Scriptable upload/generate behaviors
         self.upload_http_status: int = 200
         self.upload_empty_body: bool = False
+        self.upload_response_content_type: str = "text/plain; charset=utf-8"
+        self.upload_response_body: bytes | None = None
+        self.upload_delay_s: float = 0.0
         self.upload_set_cookie: str | None = "upload_probe=should_be_discarded; Path=/"
         self.generate_http_status: int = 200
         self.generate_error_code: int | None = None
@@ -200,6 +212,9 @@ class _ImageFixtureHandler(BaseHTTPRequestHandler):
                 handle = f"/contrib_service/{up.tag}/handle_{up.upload_counter}"
                 status = up.upload_http_status
                 empty_body = up.upload_empty_body
+                resp_ct = up.upload_response_content_type
+                resp_body = up.upload_response_body
+                delay_s = up.upload_delay_s
                 set_cookie = up.upload_set_cookie
                 up.uploads.append(
                     {
@@ -214,12 +229,18 @@ class _ImageFixtureHandler(BaseHTTPRequestHandler):
                         "handle": handle,
                     }
                 )
+            if delay_s > 0:
+                time.sleep(delay_s)
             extra = {"Set-Cookie": set_cookie} if set_cookie else None
             if status != 200:
-                self._send(status, b"upload error", "text/plain; charset=utf-8", extra_headers=extra)
+                err_body = b"upload error" if resp_body is None else resp_body
+                self._send(status, err_body, resp_ct, extra_headers=extra)
                 return
-            body = b"" if empty_body else handle.encode("utf-8")
-            self._send(200, body, "text/plain; charset=utf-8", extra_headers=extra)
+            if resp_body is not None:
+                body = resp_body
+            else:
+                body = b"" if empty_body else handle.encode("utf-8")
+            self._send(200, body, resp_ct, extra_headers=extra)
             return
 
         raw_text = raw_bytes.decode("utf-8")
@@ -817,8 +838,10 @@ async def test_upload_strips_explicit_cookie_header_uses_default_push_id_and_clo
             await upload_file_bytes(PNG_BYTES, "image/png", "rate.png", transport=transport, push_id="feeds/p")
 
         up.upload_http_status = 403
-        with pytest.raises(ServerVerificationRequired):
+        with pytest.raises(APIError) as exc_403:
             await upload_file_bytes(PNG_BYTES, "image/png", "deny.png", transport=transport, push_id="feeds/p")
+        assert exc_403.value.status_code == 403
+        assert not isinstance(exc_403.value, (ServerVerificationRequired, AuthError))
 
         up.upload_http_status = 500
         with pytest.raises(APIError):
@@ -840,6 +863,244 @@ async def test_unauthenticated_transport_rejects_upload():
             await upload_file_bytes(PNG_BYTES, "image/png", "a.png", transport=transport, push_id="feeds/p")
     finally:
         await transport.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_upload_accepts_plain_text_handle_under_text_html_content_type(gateway_client, stream: bool):
+    http, headers, _, up = gateway_client
+    expected_handle = "/contrib_service/ttl_1d/synthetic_upload_handle_0001"
+    up.upload_response_content_type = "text/html; charset=UTF-8"
+    up.upload_response_body = (expected_handle + "\n").encode("utf-8")
+
+    payload = {
+        "model": "gemini-4-neon",
+        "stream": stream,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Read the number in this PNG"},
+                    _img_block(PNG_BYTES, "image/png"),
+                ],
+            }
+        ],
+    }
+    if not stream:
+        resp = await http.post("/v1/chat/completions", headers=headers, json=payload)
+        assert resp.status_code == 200
+        assert resp.json()["choices"][0]["message"]["content"] == "Image reply from main"
+    else:
+        async with http.stream("POST", "/v1/chat/completions", headers=headers, json=payload) as resp:
+            assert resp.status_code == 200
+            raw_sse = (await resp.aread()).decode("utf-8")
+        assert "Image reply from main" in raw_sse
+        assert "data: [DONE]" in raw_sse
+
+    assert len(up.uploads) == 1
+    assert up.uploads[0]["cookie"] is None
+    assert len(up.generates) == 1
+    assert up.generates[0]["req_file_data"] == [[[expected_handle], "image_1.png"]]
+
+
+async def test_upload_rejects_html_verification_invalid_handles_and_non_200_with_api_error(monkeypatch):
+    server, thread = _start_fixture_server(tag="validate", push_id="feeds/val")
+    port = server.server_address[1]
+    up: _ImageUpstreamState = server.upstream
+    transport = local_transport.SessionTransport(fixture_port=port)
+    transport.cookies.set(COOKIE_1PSID, "psid_val", domain=".google.com", secure=True)
+
+    created_mimes: list[curl_cffi.CurlMime] = []
+    orig_init = curl_cffi.CurlMime.__init__
+
+    def _spy_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        created_mimes.append(self)
+
+    monkeypatch.setattr(curl_cffi.CurlMime, "__init__", _spy_init)
+
+    try:
+        # 1. HTTP 200 + text/html; charset=UTF-8 with valid plain-text handle succeeds.
+        up.upload_http_status = 200
+        up.upload_response_content_type = "text/html; charset=UTF-8"
+        up.upload_response_body = b"  /contrib_service/ttl_1d/plain_handle_ok\r\n"
+        handle = await upload_file_bytes(PNG_BYTES, "image/png", "ok.png", transport=transport, push_id="feeds/val")
+        assert handle == "/contrib_service/ttl_1d/plain_handle_ok"
+
+        # 2. HTTP 200 + HTML / verification / malformed handle bodies raise APIError(status_code=200).
+        bad_200_bodies = (
+            b"<!DOCTYPE html><html><body>Sign in</body></html>",
+            b"<html><head><title>Before you continue</title></head><body>ok</body></html>",
+            b'  <form action="https://accounts.google.com/signin"></form>',
+            b"/sorry/index?continue=https://gemini.google.com",
+            b"https://accounts.google.com/signin/v2/challenge/pwd",
+            b"<div>unexpected markup</div>",
+            b"/contrib_service/line1\n/contrib_service/line2",
+            b"/contrib_service/line1\r/contrib_service/line2",
+            b"/contrib_service/bad\x00handle",
+            b"   \r\n\t  ",
+        )
+        for bad_body in bad_200_bodies:
+            up.upload_http_status = 200
+            up.upload_response_content_type = "text/html; charset=UTF-8"
+            up.upload_response_body = bad_body
+            with pytest.raises(APIError) as exc_info:
+                await upload_file_bytes(PNG_BYTES, "image/png", "bad.png", transport=transport, push_id="feeds/val")
+            assert exc_info.value.status_code == 200
+            assert not isinstance(exc_info.value, (ServerVerificationRequired, AuthError))
+
+        # 3. Non-200 statuses (other than 429) raise APIError(status_code=status), never ServerVerificationRequired/AuthError.
+        for bad_status in (204, 302, 401, 403, 500, 503):
+            up.upload_http_status = bad_status
+            up.upload_response_content_type = "text/html; charset=UTF-8"
+            up.upload_response_body = b"" if bad_status == 204 else b"<html><body>Denied</body></html>"
+            with pytest.raises(APIError) as exc_info:
+                await upload_file_bytes(PNG_BYTES, "image/png", "status.png", transport=transport, push_id="feeds/val")
+            assert exc_info.value.status_code == bad_status
+            assert not isinstance(exc_info.value, (ServerVerificationRequired, AuthError))
+
+        # 4. HTTP 429 still raises TemporarilyBlockedError.
+        up.upload_http_status = 429
+        up.upload_response_body = b"Too Many Requests"
+        with pytest.raises(TemporarilyBlockedError):
+            await upload_file_bytes(PNG_BYTES, "image/png", "rate.png", transport=transport, push_id="feeds/val")
+
+        expected_calls = 1 + len(bad_200_bodies) + 6 + 1
+        assert len(created_mimes) == expected_calls
+        assert all(m._form == curl_cffi.ffi.NULL for m in created_mimes)
+    finally:
+        await transport.close()
+        _stop_fixture_server(server, thread)
+
+
+async def test_upload_api_error_maps_to_upstream_error_and_preserves_active_production_session():
+    for status in (200, 302, 401, 403, 500):
+        err = classify_upstream(APIError(f"upload failed {status}", status_code=status))
+        assert err.code == "upstream_error"
+        assert err.status_code == 502
+
+    # Production mode (fixture_port is None): upload APIError is transient and must NOT trip SessionState.ACTIVE.
+    prod_svc = GeminiService(fixture_port=None, alias="prod-upload")
+    dummy_client = GeminiClient("psid_prod", "ts_prod")
+    prod_svc.client = dummy_client
+    prod_svc.state = SessionState.ACTIVE
+    for status in (403, 200):
+        with pytest.raises(UpstreamError) as exc_info:
+            async with prod_svc.operation(generate=True):
+                raise APIError("Image upload failed.", status_code=status)
+        assert exc_info.value.code == "upstream_error"
+        assert exc_info.value.status_code == 502
+        assert prod_svc.state is SessionState.ACTIVE
+        assert prod_svc.client is dummy_client
+
+    # Existing fixture_port contract in _is_transient_fault remains intact (only model_unavailable is transient).
+    fixture_svc = GeminiService(fixture_port=19999, alias="fixture-contract")
+    upload_exc = APIError("Image upload failed.", status_code=403)
+    upload_err = classify_upstream(upload_exc)
+    assert prod_svc._is_transient_fault(upload_exc, upload_err) is True
+    assert fixture_svc._is_transient_fault(upload_exc, upload_err) is False
+
+
+async def test_s1_curl_cffi_timeout_maps_to_gemini_timeout_error(monkeypatch):
+    # 1. Real loopback slow /upload triggers curl_cffi Timeout -> GeminiTimeoutError and frees CurlMime.
+    server, thread = _start_fixture_server(tag="slow", push_id="feeds/slow")
+    port = server.server_address[1]
+    up: _ImageUpstreamState = server.upstream
+    up.upload_delay_s = 0.5
+    transport = local_transport.SessionTransport(fixture_port=port)
+    transport.timeout = 0.1
+    transport.cookies.set(COOKIE_1PSID, "psid_val", domain=".google.com", secure=True)
+
+    created_mimes: list[curl_cffi.CurlMime] = []
+    orig_init = curl_cffi.CurlMime.__init__
+
+    def _spy_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        created_mimes.append(self)
+
+    monkeypatch.setattr(curl_cffi.CurlMime, "__init__", _spy_init)
+    try:
+        with pytest.raises(GeminiTimeoutError) as exc_info:
+            await upload_file_bytes(PNG_BYTES, "image/png", "slow.png", transport=transport, push_id="feeds/slow")
+        assert classify_upstream(exc_info.value).code == "upstream_timeout"
+        assert len(created_mimes) == 1
+        assert created_mimes[0]._form == curl_cffi.ffi.NULL
+    finally:
+        await transport.close()
+        _stop_fixture_server(server, thread)
+
+    # 2. GeminiClient._generate and _batch_execute catch base curl_cffi Timeout (not only ReadTimeout).
+    client = GeminiClient("psid_timeout", "ts_timeout")
+    client._running = True
+    client.access_token = "tok"
+
+    class _TimeoutTransport:
+        def stream(self, *args, **kwargs):
+            raise CurlTimeout("operation timed out")
+
+        async def post(self, *args, **kwargs):
+            raise CurlTimeout("operation timed out")
+
+    client.client = _TimeoutTransport()  # type: ignore[assignment]
+    with pytest.raises(GeminiTimeoutError):
+        await client.generate_content("hello")
+    with pytest.raises(GeminiTimeoutError):
+        await client._batch_execute([RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[]")])
+
+
+async def test_s2_upload_strips_bytes_and_bytearray_cookie_headers():
+    server, thread = _start_fixture_server(tag="bytes-cookie", push_id="feeds/bc")
+    port = server.server_address[1]
+    up: _ImageUpstreamState = server.upstream
+    transport = local_transport.SessionTransport(fixture_port=port)
+    transport.cookies.set(COOKIE_1PSID, "psid_val", domain=".google.com", secure=True)
+    try:
+        # Dict with bytes keys (including whitespace and mixed case)
+        mime1 = curl_cffi.CurlMime()
+        try:
+            mime1.addpart(name="file", content_type="image/png", filename="b1.png", data=PNG_BYTES)
+            resp1 = await transport.post(
+                Endpoint.UPLOAD,
+                headers={
+                    b"Cookie": b"leaked_bytes=1",
+                    b"  cOoKiE  ": b"leaked_ws=2",
+                    b"X-Tenant-Id": b"bard-storage",
+                    b"Push-ID": DEFAULT_PUSH_ID.encode("ascii"),
+                },
+                multipart=mime1,
+            )
+            assert resp1.status_code == 200
+        finally:
+            mime1.close()
+        assert up.uploads[-1]["cookie"] is None
+        assert up.uploads[-1]["cookies_all"] == []
+        assert "cookie" not in up.uploads[-1]["headers"]
+        assert up.uploads[-1]["x_tenant_id"] == "bard-storage"
+
+        # Sequence of (key, value) pairs with bytes, bytearray, and whitespace str keys
+        mime2 = curl_cffi.CurlMime()
+        try:
+            mime2.addpart(name="file", content_type="image/png", filename="b2.png", data=PNG_BYTES)
+            resp2 = await transport.post(
+                Endpoint.UPLOAD,
+                headers=[
+                    (b"Cookie", b"leaked_tuple_bytes=1"),
+                    (bytearray(b" COOKIE "), b"leaked_bytearray=2"),
+                    (" Cookie ", "leaked_str_ws=3"),
+                    ("X-Tenant-Id", "bard-storage"),
+                    ("Push-ID", DEFAULT_PUSH_ID),
+                ],
+                multipart=mime2,
+            )
+            assert resp2.status_code == 200
+        finally:
+            mime2.close()
+        assert up.uploads[-1]["cookie"] is None
+        assert up.uploads[-1]["cookies_all"] == []
+        assert "cookie" not in up.uploads[-1]["headers"]
+        assert up.uploads[-1]["x_tenant_id"] == "bard-storage"
+    finally:
+        await transport.close()
+        _stop_fixture_server(server, thread)
 
 
 # ---- 4. Per-account post-lease upload & Cross-account failover re-upload ----
@@ -1071,6 +1332,9 @@ async def test_path_based_upload_stubs_and_zero_disk_ast_guards():
                             f"Forbidden local_path= in CurlMime.addpart at {rel}:{node.lineno}"
                         )
 
+    # S3: unused IMAGE_MIME_EXTENSIONS removed from app.local_boundary
+    assert not hasattr(local_boundary, "IMAGE_MIME_EXTENSIONS")
+
     # AGPL-3.0 §5(a) notices on all touched vendor files + THIRD_PARTY_NOTICES.md.
     for rel in (
         "vendor/gemini_webapi/constants.py",
@@ -1083,6 +1347,15 @@ async def test_path_based_upload_stubs_and_zero_disk_ast_guards():
         assert "AGPL-3.0 §5(a)" in head, f"Missing AGPL-3.0 §5(a) header in {rel}"
         assert "2026-12-11" in head, f"Missing 2026-12-11 notice in {rel}"
 
+    for rel in (
+        "vendor/gemini_webapi/utils/upload_file.py",
+        "vendor/gemini_webapi/utils/local_transport.py",
+        "vendor/gemini_webapi/client.py",
+    ):
+        head = "\n".join((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()[:12])
+        assert "2026-12-12" in head, f"Missing 2026-12-12 notice in {rel}"
+
     notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert "upload_file_bytes" in notices
     assert "Endpoint.UPLOAD" in notices
+    assert "2026-12-12" in notices
