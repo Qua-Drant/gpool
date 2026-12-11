@@ -183,6 +183,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_LIMIT_CONCURRENCY` | `64` | Uvicorn 本地并发 HTTP 连接上限（`16..512`）。 |
 | `GPOOL_RETRYABLE_503` | `0` | 控制非流式 HTTP `503` 响应的 `x-should-retry` 与 `Retry-After` 响应头（`0` 为 `false` 并附 `Retry-After` 防 SDK 重试放大；`1` 为 `true`；流式 `503` 在初始 `200 OK` 后通过 SSE 错误事件返回）。 |
 | `GPOOL_RESERVED_ACCOUNTS` | *（未设置）* | 逗号分隔的保留账号别名，自动从默认 `/v1/...` 均衡与切号中排除，但仍可通过 `/a/<scope>/v1` 或 `X-GPool-Account` 显式直达。 |
+| `GPOOL_ACCOUNT_MIN_INTERVAL_S` | *（未设置）* | 可选，逗号分隔的按账号最小发车间隔覆写（`alias=秒数`，别名忽略大小写，如 `batch=35,work=0`；非法、负数或非有限条目记警告并忽略）。 |
+| `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` | *（未设置）* | 可选，逗号分隔的按账号并发上限覆写（`alias=1..4`，别名忽略大小写，如 `batch=1`，同时封顶常规调度与单号自适应恢复上限；非法或非正条目记警告并忽略）。 |
 | `GPOOL_PROMPT_FILTER` | *（未设置）* | 可选，指向本机一个 `.py` 提示词过滤插件文件路径。 |
 
 <details>
