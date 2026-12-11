@@ -1,6 +1,8 @@
 # Modified 2026-12-11 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
-# AGPL-3.0 §5(a) summary: Added TOOL_FLAG_INDEX and MODEL_TOOL_FLAGS, the StreamGenerate field 49 value
-# the web app sends for 4 Neon and 4 Carbon.
+# AGPL-3.0 §5(a) summary: Added TOOL_FLAG_INDEX / MODEL_TOOL_FLAGS (StreamGenerate field 49=40 for 4 Neon
+# and 4 Carbon), TOOL_FLAG_REQUIRING_TEMP_CLEANUP, temporary-chat memory-isolation constants
+# (TEMPORARY_MEMORY_FLAG_INDEX=68, MODEL_HEADER_TEMPORARY_FLAG_INDEX=7), and optional temporary flag
+# support in build_model_header.
 import re
 from enum import Enum, IntEnum, StrEnum
 from functools import cache
@@ -14,11 +16,24 @@ STREAMING_FLAG_INDEX = 7
 GEM_FLAG_INDEX = 19
 TEMPORARY_CHAT_FLAG_INDEX = 45
 TOOL_FLAG_INDEX = 49
+TEMPORARY_MEMORY_FLAG_INDEX = 68
+TEMPORARY_MEMORY_FLAG_DEFAULT = 1
+TEMPORARY_MEMORY_FLAG_ISOLATED = 2
+
+MODEL_HEADER_TEMPORARY_FLAG_INDEX = 7
+MODEL_HEADER_TEMPORARY_FLAG_DEFAULT = 0
+MODEL_HEADER_TEMPORARY_FLAG_ISOLATED = 1
 
 # Field 49 values the web app sends for a model number when no other tool is requested. Without it,
 # 4 Neon (3) and 4 Carbon (8) answer with canned "I'm just a language model" or "I seem to be
 # encountering an error" replies (same finding upstream: HanaokaYuzu/Gemini-API#385).
-MODEL_TOOL_FLAGS: dict[int, int] = {3: 40, 8: 40}
+# Carrying 49=40 causes the server to ignore field 45 (temporary chat), so temporary requests with
+# this tool flag require best-effort post-exit deletion via GRPC.DELETE_CONVERSATION.
+TOOL_FLAG_REQUIRING_TEMP_CLEANUP = 40
+MODEL_TOOL_FLAGS: dict[int, int] = {
+    3: TOOL_FLAG_REQUIRING_TEMP_CLEANUP,
+    8: TOOL_FLAG_REQUIRING_TEMP_CLEANUP,
+}
 
 
 class Field(IntEnum):
@@ -76,11 +91,20 @@ GEMINI_ADVANCED_QUOTA_PAYLOAD = "[[[1,4],[6,6],[1,15]]]"
 
 
 def build_model_header(
-    model_id: str, capacity_tail: str | int, model_number: int
+    model_id: str,
+    capacity_tail: str | int,
+    model_number: int,
+    *,
+    temporary: bool = False,
 ) -> dict[str, str]:
     """Builds the complete HTTP header dictionary required for model selection."""
+    temp_flag = (
+        MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
+        if temporary
+        else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
+    )
     return {
-        MODEL_HEADER_KEY: f'[1,null,null,null,"{model_id}",null,null,0,[4,5,6,8],null,null,{capacity_tail}, null,null,{model_number}]',
+        MODEL_HEADER_KEY: f'[1,null,null,null,"{model_id}",null,null,{temp_flag},[4,5,6,8],null,null,{capacity_tail}, null,null,{model_number}]',
         "x-goog-ext-73010989-jspb": "[0]",
         "x-goog-ext-73010990-jspb": "[0,0,0]",
     }
