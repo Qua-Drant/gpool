@@ -108,6 +108,7 @@ async def test_serve_returns_10_when_payload_has_no_psid(capsys):
 
 def test_start_script_ast_and_non_destructive_exit_code_branches():
     ps_script = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $Path = $env:GPOOL_TEST_START_SCRIPT
 $tokens = $null
 $errors = $null
@@ -157,6 +158,7 @@ function Inspect-Block($blk) {
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )

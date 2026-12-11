@@ -120,6 +120,7 @@ def test_setup_script_single_step_install_and_legacy_vendor_cleanup():
         ["powershell", "-NoProfile", "-Command", cmd],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )
