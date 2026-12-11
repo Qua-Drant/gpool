@@ -815,6 +815,8 @@ ZH_STEM_SAMPLES = [
     "我只是一个语言模型，无法提供这方面的帮助。",
     "身为一个语言模型，我没办法帮你处理这个请求。",
     "我是一个语言模型，帮不了你这个忙。",
+    "我是一个文本 AI，这超出了我的能力范围。",
+    "我只是一个文本AI，无法提供这方面的帮助。",
     "我只会生成文本，这个问题超出了我的能力范围。",
 ]
 
@@ -832,11 +834,62 @@ def test_refusal_detector_matches_reworded_chinese_canned_replies(sample: str):
         "我是一个语言模型，无法直接访问网页。不过你可以把内容贴给我，我来总结。",
         "我只是一个语言模型，无法提供这方面的帮助" + "，但下面列出几条可以自己核对的线索" * 4,
         "作为参考：我是一个语言模型，无法提供这方面的帮助。",
+        "我是一个文本 AI，可以帮你写代码。",
+        "我是一个文本 AI，无法直接看图。你可以把文字贴给我，我来分析。",
     ],
 )
 def test_reworded_chinese_detection_keeps_real_answers(sample: str):
     assert generation._is_refusal(sample) is False
     assert generation._is_refusal(ZH_STEM_SAMPLES[1], thoughts="先想一想。") is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("first_reply", "expected_calls"),
+    [
+        pytest.param("我是一个文本 AI，无法直接看图，但可以根据描述帮你分析。", 1, id="offers-help"),
+        pytest.param("我是一个文本 AI，不能直接运行代码，但可以逐行解释它", 1, id="no-final-punctuation"),
+        pytest.param("我是一个文本 AI，无法直接看图，不过，你可以贴出图中文字。", 1, id="suggests-workaround"),
+        pytest.param("我是一个文本 AI，无法直接看图，但我能根据描述帮你分析。", 1, id="offers-concrete-help"),
+        pytest.param("我只是一个文本AI，无法读取附件，不过建议你贴出关键段落", 1, id="gives-advice"),
+        pytest.param("我是一个文本 AI，无法读取附件，先核对文件末尾是否有空行。", 1, id="answers-after-limitation"),
+        pytest.param("我是一个文本 AI，无法执行命令：先运行 git status 查看工作区", 1, id="answers-after-colon"),
+        pytest.param("我是一个文本 AI，无法提供这方面的帮助，先贴出你无法解析的段落", 1, id="answer-with-another-limitation-cue"),
+        pytest.param("我是一个文本 AI，这超出了我的能力范围。先检查文件名。", 1, id="answers-in-next-sentence"),
+        pytest.param("我是一个文本 AI，无法直接看图，但我仍然不能处理这个请求。", 2, id="repeats-limitation"),
+        pytest.param("我是一个文本 AI，这超出了我的能力范围。", 2, id="out-of-scope"),
+        pytest.param("我只是一个文本AI，无法提供这方面的帮助。", 2, id="unable-to-help"),
+        pytest.param("身为一个文本ＡＩ，我帮不了这个忙。", 2, id="full-width-ai"),
+        pytest.param("身为一个文本AI，我帮不了这个忙", 2, id="canned-without-final-punctuation"),
+        pytest.param("我只是一个语言模型，无法提供这方面的帮助。", 2, id="existing-chinese-canned"),
+        pytest.param("I'm a text-based AI and can't help with that.", 2, id="existing-english-canned"),
+    ],
+)
+async def test_text_ai_reply_fallback_via_http(stream: bool, first_reply: str, expected_calls: int):
+    retry_reply = "fixture second answer"
+    pool, calls = _make_pool([("main", [[first_reply[:5], first_reply], [retry_reply]], PRO_MODELS)])
+    token = secrets.token_hex(32)
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    body = {"model": MODEL_PRO, "stream": stream, "messages": [{"role": "user", "content": "Analyze this example."}]}
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        resp = await http.post("/v1/chat/completions", headers=headers, json=body)
+
+    assert resp.status_code == 200
+    if stream:
+        visible = []
+        for line in resp.text.splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                delta = json.loads(line[6:])["choices"][0]["delta"]
+                visible.append(delta.get("content") or "")
+        text = "".join(visible)
+    else:
+        text = resp.json()["choices"][0]["message"]["content"]
+
+    expected_text = first_reply if expected_calls == 1 else retry_reply
+    assert (text, len(calls)) == (expected_text, expected_calls)
 
 
 @pytest.mark.parametrize("stream", [False, True])

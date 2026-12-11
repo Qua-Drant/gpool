@@ -28,7 +28,7 @@ cd gpool
 .\scripts\setup.ps1
 ```
 
-`.\scripts\setup.ps1` 会自动创建独立 `.venv`，以本地可编辑模式安装加固版 `.\vendor`（`gemini-webapi`），再安装 `gpool` 及测试依赖。*（手动等效步骤：`python -m venv .venv`，再依次执行 `.\.venv\Scripts\python.exe -m pip install -e .\vendor` 与 `-e ".[dev]"`。）*
+`.\scripts\setup.ps1` 会自动创建独立 `.venv`，安装 `gpool` 及测试依赖，并以本地可编辑模式安装加固版 `.\vendor`（`gemini-webapi`）。*（手动等效步骤：`python -m venv .venv`，再依次执行 `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` 与 `--no-deps -e .\vendor`。）*
 
 ### 2. 首次启动与隔离 Chrome 登录录入
 

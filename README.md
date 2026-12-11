@@ -28,7 +28,7 @@ cd gpool
 .\scripts\setup.ps1
 ```
 
-`.\scripts\setup.ps1` creates `.venv`, installs the hardened local `.\vendor` (`gemini-webapi`) package in editable mode, and installs `gpool` with `dev` test dependencies. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e .\vendor` and `-e ".[dev]"`.)*
+`.\scripts\setup.ps1` creates `.venv`, installs `gpool` with `dev` test dependencies, and installs the hardened local `.\vendor` (`gemini-webapi`) package in editable mode. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` and `--no-deps -e .\vendor`.)*
 
 ### 2. First Launch & Isolated Chrome Sign-In
 
