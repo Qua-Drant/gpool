@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 import hashlib
 import json
+import os
 import re
 from typing import Any, Callable
 
@@ -32,6 +33,12 @@ _REMINDER_BLOCK_RE = re.compile(
 )
 _REMINDER_TAG_HINT_RE = re.compile(r"<(?:system-reminder|system-update)\b", re.I)
 _MAX_CACHE_TEXT_LEN = 65536
+TOOL_OUTPUT_KEEP_RECENT_ENV = "GPOOL_TOOL_OUTPUT_KEEP_RECENT"
+TOOL_OUTPUT_MAX_CHARS_ENV = "GPOOL_TOOL_OUTPUT_MAX_CHARS"
+_DEFAULT_TOOL_OUTPUT_KEEP_RECENT = 3
+_DEFAULT_TOOL_OUTPUT_MAX_CHARS = 3600
+_TOOL_OUTPUT_HEAD_CHARS = 1500
+_TOOL_OUTPUT_TAIL_CHARS = 1500
 
 _BUILT_IN_PREAMBLE_RE = re.compile(
     r"(?i)(?:\byou are an ai agent running in opencode\b"
@@ -360,16 +367,60 @@ def _text_from_content(content: Any) -> str:
     return str(content)
 
 
+def _env_nonneg_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(0, val)
+
+
+def _truncate_earlier_tool_output(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head_len = min(_TOOL_OUTPUT_HEAD_CHARS, max_chars // 2)
+    tail_len = min(_TOOL_OUTPUT_TAIL_CHARS, max_chars - head_len)
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text
+    marker = f"[earlier tool output truncated: {omitted} chars omitted]"
+    head = text[:head_len] if head_len > 0 else ""
+    tail = text[-tail_len:] if tail_len > 0 else ""
+    if head and tail:
+        return f"{head}\n{marker}\n{tail}"
+    if head:
+        return f"{head}\n{marker}"
+    if tail:
+        return f"{marker}\n{tail}"
+    return marker
+
+
 def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
     sys_chunks: list[str] = []
     env_snippets: list[str] = []
     full_turns: list[str] = []
-    raw_turns: list[tuple[str, str, str, str, str]] = []
+    raw_turns: list[tuple[str, str, str, str, str, bool]] = []
+
+    keep_recent = _env_nonneg_int(TOOL_OUTPUT_KEEP_RECENT_ENV, _DEFAULT_TOOL_OUTPUT_KEEP_RECENT)
+    max_tool_chars = _env_nonneg_int(TOOL_OUTPUT_MAX_CHARS_ENV, _DEFAULT_TOOL_OUTPUT_MAX_CHARS)
 
     last_user_idx = -1
+    tool_indices: list[int] = []
     for i, m in enumerate(messages):
-        if (m.get("role") or "").lower() == "user":
+        r = (m.get("role") or "").lower()
+        if r == "user":
             last_user_idx = i
+        elif r in ("tool", "function"):
+            tool_indices.append(i)
+
+    truncatable_tool_indices: set[int] = (
+        set(tool_indices[:-keep_recent])
+        if keep_recent > 0 and max_tool_chars > 0 and len(tool_indices) > keep_recent
+        else set()
+    )
 
     for idx, msg in enumerate(messages):
         role = (msg.get("role") or "user").lower()
@@ -397,13 +448,17 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
             text_full = f"{text_full}\n{call_text}".strip() if text_full else call_text
 
         tool_name = ""
+        truncate_tool = False
         if role in ("tool", "function"):
             tool_name = str(msg.get("name") or msg.get("tool_call_id") or "tool")
+            truncate_tool = idx in truncatable_tool_indices
+            if truncate_tool and len(text_full) > max_tool_chars:
+                text_full = _truncate_earlier_tool_output(text_full, max_tool_chars)
             text_full = f"({tool_name})\n{text_full}".strip()
 
         if text_full or tool_calls:
             full_turns.append(f"{label}\n{text_full}")
-        raw_turns.append((role, label, raw_text, call_text, tool_name))
+        raw_turns.append((role, label, raw_text, call_text, tool_name, truncate_tool))
 
     full_sections = list(full_turns)
     if sys_chunks:
@@ -414,11 +469,13 @@ def messages_to_prompt(messages: list[dict[str, Any]]) -> PromptBundle:
 
     def _build_minimal() -> str:
         mini_turns: list[str] = []
-        for role, label, raw_text, call_text, tool_name in raw_turns:
+        for role, label, raw_text, call_text, tool_name, truncate_tool in raw_turns:
             text_mini = _clean_user_text(raw_text, strip_reminders=True, is_latest=False, role=role)
             if call_text:
                 text_mini = f"{text_mini}\n{call_text}".strip() if text_mini else call_text
             if tool_name:
+                if truncate_tool and len(text_mini) > max_tool_chars:
+                    text_mini = _truncate_earlier_tool_output(text_mini, max_tool_chars)
                 text_mini = f"({tool_name})\n{text_mini}".strip()
             if text_mini or call_text:
                 mini_turns.append(f"{label}\n{text_mini}")
