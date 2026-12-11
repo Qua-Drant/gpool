@@ -19,7 +19,7 @@ import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .main import create_app
-from .pool import AccountPool
+from .pool import AccountPool, parse_account_concurrency_overrides, parse_account_min_intervals
 from .tui import DashboardTUI
 
 HOST = "127.0.0.1"
@@ -257,6 +257,16 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
     backoff_base = _env_float("GPOOL_503_BACKOFF_BASE_S", 8.0, low=1.0, high=120.0)
     backoff_max = _env_float("GPOOL_503_BACKOFF_MAX_S", 60.0, low=backoff_base, high=300.0)
     min_interval = _env_float("GPOOL_MIN_INTERVAL_S", 2.0, low=0.0, high=30.0)
+    config_warnings: list[str] = []
+    account_min_intervals = parse_account_min_intervals(
+        os.environ.get("GPOOL_ACCOUNT_MIN_INTERVAL_S", ""),
+        warn=config_warnings.append,
+    )
+    account_concurrency = parse_account_concurrency_overrides(
+        os.environ.get("GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES", ""),
+        warn=config_warnings.append,
+    )
+    has_pacing = min_interval > 0.0 or any(v > 0.0 for v in account_min_intervals.values())
     pool = AccountPool(
         fixture_port=None,
         auto_failover=auto_failover,
@@ -264,12 +274,14 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
         per_account_concurrency=_env_int("GPOOL_ACCOUNT_CONCURRENCY", 1, low=1, high=4),
         min_interval_s=min_interval,
         pacing_jitter_s=_env_float("GPOOL_PACING_JITTER_S", 0.25, low=0.0, high=5.0),
-        post_finish_gap_s=_env_float("GPOOL_POST_FINISH_GAP_S", 0.5 if min_interval > 0 else 0.0, low=0.0, high=10.0),
+        post_finish_gap_s=_env_float("GPOOL_POST_FINISH_GAP_S", 0.5 if has_pacing else 0.0, low=0.0, high=10.0),
         max_queue_depth=_env_int("GPOOL_MAX_QUEUE_DEPTH", 24, low=0, high=256),
         queue_timeout_s=_env_float("GPOOL_QUEUE_TIMEOUT_S", 90.0, low=0.0, high=600.0),
         backoff_503_base_s=backoff_base,
         backoff_503_max_s=backoff_max,
         reserved_accounts=_env_reserved_accounts(),
+        account_min_interval_s=account_min_intervals,
+        account_concurrency_overrides=account_concurrency,
     )
     accounts = payload.get("accounts")
     preferred = str(payload.get("active") or "").strip()
@@ -293,6 +305,8 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
             alias = preferred or "main"
             pool.add_slot(alias, psid, psidts, jar)
             preferred = alias
+    for warn_msg in config_warnings:
+        pool.record_config_warning(warn_msg)
     pool.validate_reserved_accounts()
     return pool, preferred
 

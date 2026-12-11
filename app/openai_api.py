@@ -760,11 +760,12 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "prompt_tail": _safe_diag_preview(service, bundle.prompt[-220:]),
     }
     effort = body.get("reasoning_effort")
+
+    async def _is_disconnected() -> bool:
+        return await request.is_disconnected()
+
     if not body.get("stream", False):
         t0 = time.monotonic()
-
-        async def _is_disconnected() -> bool:
-            return await request.is_disconnected()
 
         try:
             res = await run_generation(
@@ -843,6 +844,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         diag=diag,
         req_id=req_id,
         allowed_aliases=allowed_aliases,
+        disconnect_check=_is_disconnected,
     )
     return CompletionStream(
         chat_frames(upstream, body["model"], published, tools, diag, service=service, req_id=req_id),

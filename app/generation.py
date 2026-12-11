@@ -290,6 +290,11 @@ def _refusal_retry_alias(
         and slot.effective_cooldown_until(model) <= now
         and (not model or slot.service.supports_model(model) is not False)
         and slot.in_flight_load() < slot.service.max_concurrency
+        and (
+            service.slot_earliest_dispatch_at(slot) <= now
+            if hasattr(service, "slot_earliest_dispatch_at")
+            else slot.service.next_dispatch_at <= now
+        )
     ]
     if not candidates:
         return None

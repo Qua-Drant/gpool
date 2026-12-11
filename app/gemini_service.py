@@ -116,6 +116,8 @@ class GeminiService:
         self._last_rotated_mono = 0.0
         self.next_keepalive_at = 0.0
         self.last_used_at = 0.0
+        self.last_dispatch_at = 0.0
+        self._has_dispatched = False
         self.next_dispatch_at = 0.0
         self.first_fault_pending = False
         self.closed_to_reconnects = False
