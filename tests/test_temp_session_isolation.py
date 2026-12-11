@@ -32,8 +32,8 @@ import pytest
 from app import generation
 from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, run_generation, stream_generation
-from app.tools import ToolChoice
-from app.translation import PromptBundle
+from app.tools import ToolChoice, ToolSpec
+from app.translation import PromptBundle, messages_to_prompt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CARD_LINK = "http://googleusercontent.com/card_content/0"
@@ -44,10 +44,16 @@ def _frame(parts: list) -> str:
     return f"{len(payload) + 1}\n{payload}\n"
 
 
-def _answer_frame(text: str, cid: str, *, completed: bool = True) -> str:
+def _answer_frame(text: str, cid: str, *, completed: bool = True, context_token: str | None = None) -> str:
     status = [2] if completed else [1]
     candidate = ["rc_" + cid, [text], None, None, None, None, None, None, status]
-    inner = [None, [cid, "r_" + cid], None, None, [candidate]]
+    if context_token is not None:
+        inner: list = [None] * 26
+        inner[1] = [cid, "r_" + cid]
+        inner[4] = [candidate]
+        inner[25] = context_token
+    else:
+        inner = [None, [cid, "r_" + cid], None, None, [candidate]]
     return _frame([["wrb.fr", None, json.dumps(inner)]])
 
 
@@ -127,6 +133,11 @@ class _IsolationUpstream:
         self.scripted_replies: list[str] = []  # "CARD:<notice>" or plain text; popped FIFO
         self.partial_then_block: bool = False
         self.partial_release = threading.Event()
+        self.send_context: bool = True
+        self.inline_context_in_answer: bool = False
+        self.hold_open: float = 0.0
+        self.reject_deleted_continuations: bool = True
+        self.issued_tokens: dict[str, str] = {}
 
         # GzXR5e (DELETE_CONVERSATION) scripting
         self.delete_http_status: int = 200
@@ -225,19 +236,37 @@ class _IsolationHandler(BaseHTTPRequestHandler):
 
         form = parse_qs(raw)
         inner = json.loads(json.loads(form["f.req"][0])[1])
+        metadata = inner[2] or []
+        req_cid = metadata[0] if metadata else ""
+        req_token = metadata[9] if len(metadata) > 9 else None
         raw_model_header = self.headers.get(MODEL_HEADER_KEY)
         parsed_model_header = json.loads(raw_model_header) if raw_model_header else None
 
         with up.cond:
             status = up.generate_http_status
             err_code = up.generate_error_code
-            scripted = up.scripted_replies.pop(0) if up.scripted_replies else None
             partial_block = up.partial_then_block
+            send_context = up.send_context
+            inline_context = up.inline_context_in_answer
+            hold_open = up.hold_open
+            cid_was_deleted = bool(req_cid and req_cid in up.delete_cids)
+            reject_continuation = bool(
+                req_cid
+                and (
+                    (up.reject_deleted_continuations and cid_was_deleted)
+                    or not req_token
+                    or req_token != up.issued_tokens.get(req_cid)
+                )
+            )
+            scripted = None if reject_continuation else (up.scripted_replies.pop(0) if up.scripted_replies else None)
             up.counter += 1
-            cid = f"c_iso_{up.counter}"
+            cid = req_cid if (req_cid and not reject_continuation) else f"c_iso_{up.counter}"
             up.generate_requests.append(
                 {
                     "cid_assigned": cid,
+                    "req_cid": req_cid,
+                    "req_token": req_token,
+                    "req_cid_was_deleted": cid_was_deleted,
                     "prompt": inner[0][0],
                     "inner": inner,
                     "model_header_raw": raw_model_header,
@@ -258,6 +287,10 @@ class _IsolationHandler(BaseHTTPRequestHandler):
                 self.wfile.write(_error_frame(err_code).encode("utf-8"))
                 self.wfile.flush()
                 return
+            if reject_continuation:
+                self.wfile.write(_error_frame(9999).encode("utf-8"))
+                self.wfile.flush()
+                return
             if partial_block:
                 self.wfile.write(_answer_frame("partial chunk", cid, completed=False).encode("utf-8"))
                 self.wfile.flush()
@@ -265,14 +298,28 @@ class _IsolationHandler(BaseHTTPRequestHandler):
                 self.wfile.write(_answer_frame("partial chunk done", cid, completed=True).encode("utf-8"))
                 self.wfile.flush()
                 return
+            ctx_tok = f"ctx-{cid}"
             if scripted is not None and scripted.startswith("CARD:"):
                 self.wfile.write(_error_card_frame(scripted[5:], cid).encode("utf-8"))
             else:
                 text = scripted if scripted is not None else f"Answer {cid}"
-                self.wfile.write(_answer_frame(text, cid, completed=True).encode("utf-8"))
+                self.wfile.write(
+                    _answer_frame(
+                        text,
+                        cid,
+                        completed=True,
+                        context_token=ctx_tok if (send_context and inline_context) else None,
+                    ).encode("utf-8")
+                )
             self.wfile.flush()
-            self.wfile.write(_context_frame(f"ctx-{cid}").encode("utf-8"))
-            self.wfile.flush()
+            if send_context:
+                with up.cond:
+                    up.issued_tokens[cid] = ctx_tok
+                if not inline_context:
+                    self.wfile.write(_context_frame(ctx_tok).encode("utf-8"))
+                    self.wfile.flush()
+            if hold_open > 0:
+                time.sleep(hold_open)
         except OSError:
             pass
 
@@ -719,3 +766,199 @@ def test_constants_and_agpl_headers_and_generation_call_sites():
         assert isinstance(temp_kw.value, ast.Constant) and temp_kw.value.value is True, (
             f"Expected temporary=True at app/generation.py:{call.lineno}"
         )
+
+
+# ---- 5. Multi-turn cache isolation (G1) and _recent_chats exclusion (S1) ----
+
+
+async def _run_turn(
+    svc,
+    model_name: str,
+    messages: list[dict],
+    *,
+    stream: bool,
+    tools: ToolContext | None = None,
+    diag: dict | None = None,
+):
+    bundle = messages_to_prompt(messages)
+    t = tools or ToolContext(specs=[], choice=ToolChoice("none", ()), read_target=None)
+    if not stream:
+        return await run_generation(svc, model_name, bundle, t, messages=messages, diag=diag)
+    final_res = None
+    async for res, is_final in stream_generation(svc, model_name, bundle, t, [False], messages=messages, diag=diag):
+        if is_final:
+            final_res = res
+    assert final_res is not None
+    return final_res
+
+
+@pytest.mark.parametrize("model_name", ["gemini-4-neon", "gemini-4-carbon"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("expect_ctx", [False, True])
+async def test_neon_and_carbon_two_turn_never_caches_deleted_cid_and_preserves_retry_budget(
+    iso_upstream, iso_service, monkeypatch, model_name: str, stream: bool, expect_ctx: bool
+):
+    monkeypatch.setattr(generation, "_expect_context_token", lambda _svc: expect_ctx)
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.scripted_replies = [
+        "Noted the secret.",
+        "I'm unable to fulfill this request.",
+        "SECRET_TURN1_TOKEN recovered",
+    ]
+
+    messages1 = [{"role": "user", "content": "Remember SECRET_TURN1_TOKEN"}]
+    diag1: dict = {}
+    res1 = await _run_turn(iso_service, model_name, messages1, stream=stream, diag=diag1)
+    assert res1.text == "Noted the secret."
+    cid1 = up.generate_requests[0]["cid_assigned"]
+    assert await up.wait_for_deletes(1) == [cid1]
+    await _wait_tasks_empty(iso_service.client)
+
+    assert len(generation._CHAT_CACHE) == 0
+    assert diag1.get("context_token") is False
+
+    messages2 = [
+        *messages1,
+        {"role": "assistant", "content": res1.text},
+        {"role": "user", "content": "What was the secret?"},
+    ]
+    diag2: dict = {}
+    res2 = await _run_turn(iso_service, model_name, messages2, stream=stream, diag=diag2)
+    assert res2.text == "SECRET_TURN1_TOKEN recovered"
+
+    expected_cids = [r["cid_assigned"] for r in up.generate_requests]
+    assert len(expected_cids) == 3
+    deleted = await up.wait_for_deletes(3)
+    await _wait_tasks_empty(iso_service.client)
+
+    assert sorted(deleted) == sorted(expected_cids)
+    assert diag2.get("cache_hit") is False
+    assert diag2.get("context_token") is False
+    assert diag2.get("refusal_retried") is True
+    assert diag2.get("refusal_unresolved") is not True
+    assert up.generate_requests[1]["req_cid"] == ""
+    assert up.generate_requests[1]["req_cid_was_deleted"] is False
+    assert "SECRET_TURN1_TOKEN" in up.generate_requests[1]["prompt"]
+    assert len(generation._CHAT_CACHE) == 0
+
+
+async def test_carbon_stream_turn2_preserves_extra_used_for_tool_quota_retry(
+    iso_upstream, iso_service, monkeypatch
+):
+    monkeypatch.setattr(generation, "_expect_context_token", lambda _svc: False)
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.scripted_replies = [
+        "Ready to inspect.",
+        "当前会话工具调用额度已用尽，剩余 0 次。",
+        '```tool_call\n{"name":"read","arguments":{"path":"a.txt"}}\n```',
+    ]
+    tools = ToolContext(
+        specs=[ToolSpec(name="read", description="Read file", parameters={"type": "object", "properties": {"path": {"type": "string"}}})],
+        choice=ToolChoice("auto", ()),
+        read_target=None,
+    )
+
+    messages1 = [{"role": "user", "content": "Remember TARGET_FILE_ALPHA"}]
+    res1 = await _run_turn(iso_service, "gemini-4-carbon", messages1, stream=True, tools=tools, diag={})
+    assert res1.text == "Ready to inspect."
+    assert len(await up.wait_for_deletes(1)) == 1
+    assert len(generation._CHAT_CACHE) == 0
+
+    messages2 = [
+        *messages1,
+        {"role": "assistant", "content": res1.text},
+        {"role": "user", "content": "Read a.txt now."},
+    ]
+    diag2: dict = {}
+    res2 = await _run_turn(iso_service, "gemini-4-carbon", messages2, stream=True, tools=tools, diag=diag2)
+    assert len(res2.tool_calls) == 1
+    assert res2.tool_calls[0].name == "read"
+    assert diag2.get("cache_hit") is False
+    assert diag2.get("tool_quota_retried") is True
+    assert up.generate_requests[1]["req_cid"] == ""
+    assert "TARGET_FILE_ALPHA" in up.generate_requests[1]["prompt"]
+
+    expected_cids = [r["cid_assigned"] for r in up.generate_requests]
+    assert len(expected_cids) == 3
+    assert sorted(await up.wait_for_deletes(3)) == sorted(expected_cids)
+    await _wait_tasks_empty(iso_service.client)
+    assert len(generation._CHAT_CACHE) == 0
+
+
+@pytest.mark.parametrize("model_number", [3, 8])
+async def test_neon_and_carbon_skip_context_frame_grace_wait(
+    iso_upstream, iso_service, monkeypatch, model_number: int
+):
+    monkeypatch.setattr(gemini_client, "CONTEXT_FRAME_GRACE_S", 1.5)
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.send_context = False
+    up.hold_open = 2.0
+    client = iso_service.client
+    chat = client.start_chat()
+
+    started = time.monotonic()
+    async for _ in client.generate_content_stream(
+        "hello", model=_model(model_number), chat=chat, temporary=True, expect_context_token=True
+    ):
+        pass
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.8
+    assert chat.context_received is False
+    assert chat.metadata[9] == ""
+    expected_cid = up.generate_requests[-1]["cid_assigned"]
+    assert await up.wait_for_deletes(1) == [expected_cid]
+    await _wait_tasks_empty(client)
+
+
+async def test_temporary_chat_does_not_pollute_recent_chats(iso_upstream, iso_service):
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.inline_context_in_answer = True
+    client = iso_service.client
+    client._recent_chats = []
+
+    await client.generate_content("temp carbon", model=_model(8), temporary=True)
+    await client.generate_content("temp hydrogen", model=_model(1), temporary=True)
+    assert await up.wait_for_deletes(1) == [up.generate_requests[0]["cid_assigned"]]
+    await _wait_tasks_empty(client)
+
+    assert client._recent_chats == []
+
+    # Non-temporary chat still records into _recent_chats when initialized.
+    await client.generate_content("normal hydrogen", model=_model(1), temporary=False)
+    assert len(client._recent_chats) == 1
+    assert client._recent_chats[0].cid == up.generate_requests[-1]["cid_assigned"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_hydrogen_control_two_turn_continuation_still_caches_and_reuses_cid(
+    iso_upstream, iso_service, monkeypatch, stream: bool
+):
+    monkeypatch.setattr(generation, "_expect_context_token", lambda _svc: True)
+    up: _IsolationUpstream = iso_upstream.upstream
+    up.scripted_replies = ["Noted hydrogen.", "Continued cleanly."]
+
+    messages1 = [{"role": "user", "content": "Remember SECRET_HYDROGEN_42"}]
+    diag1: dict = {}
+    res1 = await _run_turn(iso_service, "gemini-4-hydrogen", messages1, stream=stream, diag=diag1)
+    assert res1.text == "Noted hydrogen."
+    cid1 = up.generate_requests[0]["cid_assigned"]
+    assert diag1.get("context_token") is True
+    assert len(generation._CHAT_CACHE) == 1
+
+    messages2 = [
+        *messages1,
+        {"role": "assistant", "content": res1.text},
+        {"role": "user", "content": "Second turn question"},
+    ]
+    diag2: dict = {}
+    res2 = await _run_turn(iso_service, "gemini-4-hydrogen", messages2, stream=stream, diag=diag2)
+    assert res2.text == "Continued cleanly."
+
+    await asyncio.sleep(0.15)
+    assert up.delete_cids == []
+    assert diag2.get("cache_hit") is True
+    assert diag2.get("context_token") is True
+    assert up.generate_requests[1]["req_cid"] == cid1
+    assert up.generate_requests[1]["req_token"] == f"ctx-{cid1}"
+    assert "SECRET_HYDROGEN_42" not in up.generate_requests[1]["prompt"]

@@ -6,8 +6,9 @@
 # model_construct fast path, and _parse_candidate short-circuits. Modified 2026-12-11: candidates flag
 # Gemini error cards instead of passing their notice off as a reply; requests carry the web app's
 # field 49 tool flag for the model numbers that need it, align temporary-chat memory-isolation flags
-# (inner[68]=2 and model header [7]=1), and schedule bounded best-effort GzXR5e (DELETE_CONVERSATION)
-# cleanup on _generate exit for temporary requests carrying field 49=40 (cancelled on close).
+# (inner[68]=2 and model header [7]=1), exclude temporary chats from _recent_chats, and for temporary
+# requests carrying field 49=40 skip context-token caching/grace wait and schedule bounded best-effort
+# GzXR5e (DELETE_CONVERSATION) cleanup on _generate exit (cancelled on close).
 import asyncio
 import builtins
 import codecs
@@ -1562,7 +1563,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                         is_final_chunk = True
                                         is_thinking = False
                                         is_queueing = False
-                                        if isinstance(chat, ChatSession):
+                                        if isinstance(chat, ChatSession) and not needs_temp_cleanup:
                                             chat.metadata = [None] * 9 + [context_str]
 
                                     timestamp_data = get_nested_value(part_json, [27, 0, 0, 3])
@@ -1624,7 +1625,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                             is_completed = indicator == 2
 
                                             # Save this conversation turn to recent chats whenever it is stored in history.
-                                            if is_final_chunk and (
+                                            if is_final_chunk and not temporary and (
                                                 cid and isinstance(self._recent_chats, list)
                                             ):
                                                 chat_title = f"Chat({cid})"
@@ -1789,7 +1790,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                         if not post_complete:
                             complete_since = None
                             wait_timeout = stall_threshold + 5
-                        elif chat is None or not expect_context_token:
+                        elif chat is None or not expect_context_token or needs_temp_cleanup:
                             wait_timeout = POST_COMPLETE_IDLE_S
                         else:
                             if complete_since is None:
@@ -1848,7 +1849,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
                     if isinstance(chat, ChatSession):
                         chat.stream_exit = stream_exit
-                        chat.context_received = is_final_chunk
+                        chat.context_received = is_final_chunk and not needs_temp_cleanup
 
                     if not is_completed or is_thinking or is_queueing:
                         raise APIError("The Google stream ended before completion.")
