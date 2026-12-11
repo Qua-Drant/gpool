@@ -76,7 +76,15 @@ _REFUSAL_PREFIXES = (
 )
 # Chinese canned replies vary their wording from call to call, so besides the whole sentences above a short,
 # single-sentence, thoughtless reply counts when it opens with one of these stems and says it cannot help.
-_REFUSAL_ZH_STEMS = ("我只是一个语言模型", "我是一个语言模型", "身为一个语言模型", "我只会生成文本")
+_REFUSAL_ZH_STEMS = (
+    "我只是一个语言模型",
+    "我是一个语言模型",
+    "身为一个语言模型",
+    "我只是一个文本ai",
+    "我是一个文本ai",
+    "身为一个文本ai",
+    "我只会生成文本",
+)
 _REFUSAL_ZH_CUE_RE = re.compile(r"没办法|无法|没法|不能|帮不了|帮不上|超出|不具备")
 _REFUSAL_ZH_MAX_CHARS = 80
 _REFUSAL_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})

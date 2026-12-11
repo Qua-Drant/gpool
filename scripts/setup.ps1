@@ -56,16 +56,18 @@ if (-not (Test-Path -LiteralPath $VenvPy)) {
     }
 }
 
-Write-Host "[setup] Installing vendored gemini_webapi from .\vendor ..." -ForegroundColor Cyan
-& $VenvPy -m pip install --disable-pip-version-check -e $VendorDir
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install vendored gemini_webapi (exit code $LASTEXITCODE)."
-}
-
 Write-Host "[setup] Installing gpool and dev/test dependencies ..." -ForegroundColor Cyan
 & $VenvPy -m pip install --disable-pip-version-check -e "${RepoRoot}[dev]"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install gpool dependencies (exit code $LASTEXITCODE)."
+}
+
+# Re-install .\vendor in editable mode last so pyproject.toml's direct URL dependency
+# cannot leave a static site-packages copy that hides later git pulls under vendor/.
+Write-Host "[setup] Installing vendored gemini_webapi from .\vendor (editable) ..." -ForegroundColor Cyan
+& $VenvPy -m pip install --disable-pip-version-check --no-deps -e $VendorDir
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install vendored gemini_webapi (exit code $LASTEXITCODE)."
 }
 
 Write-Host "[setup] Done. Next steps:" -ForegroundColor Green
