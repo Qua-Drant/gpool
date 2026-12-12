@@ -14,7 +14,7 @@
 
 > [!IMPORTANT]
 > **Windows 10 / 11 Only**
-> Requires **Windows 10/11**, `PowerShell 5.1+` or `7+`, `Python 3.11+`, and `Google Chrome`. Credential storage relies on current-user Windows DPAPI (`ConvertTo-SecureString` / `ConvertFrom-SecureString`) and the interactive TUI reads native Win32 console input (`CONIN$`). macOS and Linux are not supported.
+> Requires **Windows 10/11**, `PowerShell 5.1+` or `7+`, `Python 3.11+`, and `Google Chrome` (falls back to the same-engine `Microsoft Edge` when Chrome is not installed). Credential storage relies on current-user Windows DPAPI (`ConvertTo-SecureString` / `ConvertFrom-SecureString`) and the interactive TUI reads native Win32 console input (`CONIN$`). macOS and Linux are not supported.
 
 ---
 
@@ -33,7 +33,7 @@ cd gpool
 > [!NOTE]
 > `.venv\Scripts\gpool.exe` is an internal entry point that only accepts a session payload piped in by the launcher. Started by hand in a terminal it prints a short hint and exits with code `2` instead of waiting on a blank screen; always start `gpool` with `.\gpool` (or `.\Start-GeminiPool.ps1`).
 
-### 2. First Launch & Isolated Chrome Sign-In
+### 2. First Launch: Sign In, Close the Window, Done (no DevTools copying, no clipboard, Edge fallback)
 
 ```powershell
 .\gpool
@@ -41,12 +41,25 @@ cd gpool
 
 **Proxy reuse**: `gpool` connects directly by default. On the first run (no account saved yet), if no proxy environment variable or saved proxy is set and Windows has a system proxy enabled, `gpool` reads it (read-only) and asks `[Y/n]` whether to save it as the upstream proxy in `.sessions\config.json`. Answering `N` is remembered so you are not asked again. If a later start fails with `ExitCode=11` (upstream connection failure), the same question is asked once and the gateway retries automatically one time after you accept. You can also set or clear the saved proxy at any time with `.\gpool -Proxy http://127.0.0.1:<PROXY_PORT>` or `.\gpool -Proxy direct`.
 
-On first launch, `gpool` generates a random 64-hex local API token (encrypted with DPAPI to `.sessions\.token.sec`, never printed by default) and opens an **isolated Chrome profile** (`chrome-profile/` for `main`, `profiles/<alias>/` for additional slots; your daily Chrome profile is untouched, and DBSC is disabled only inside that isolated profile):
+On first launch, `gpool` generates a random 64-hex local API token (encrypted with DPAPI to `.sessions\.token.sec`, never printed by default) and opens an **isolated browser profile** (Google Chrome first, falling back to the same-engine Microsoft Edge when Chrome is not installed; `chrome-profile/` for `main`, `profiles/<alias>/` for additional slots; your daily browser profile is untouched, and DBSC is disabled only inside that isolated profile). It takes three steps:
 
-1. Sign in to the target Google account at `https://gemini.google.com/app`.
-2. In the auto-opened DevTools **Network** tab, filter by **`Doc`** and press **`F5`**.
-3. Click the newest `app` document request and copy its **`Cookie`** request header value (must include `__Secure-1PSID`).
-4. Return to the `gpool` terminal and press **`Enter`** — the cookie is read silently from the clipboard with zero console echo, cleared from the clipboard, and DPAPI-encrypted to `.sessions\<alias>.sec`.
+1. Sign in to your Google account in the isolated browser window and make sure the Gemini chat page (`https://gemini.google.com/app`) is open.
+2. **Close that browser window** (or press **`Enter`** in the `gpool` terminal to close it for you; **`M`** switches to manual clipboard paste; **`Esc`** cancels).
+3. About a second later the terminal shows `[已自动导入并加密保存]` (auto-imported and encrypted) — the cookie is DPAPI-encrypted to `.sessions\<alias>.sec`.
+
+> [!NOTE]
+> **How it works**: the sign-in window starts without any debugging or automation flags (no DevTools panel, no "this browser or app may not be secure" block). When an upstream proxy is resolved (environment / `-Proxy` / `.sessions\config.json`) it is passed to that window via `--proxy-server` (`socks5h://` becomes the browser-compatible `socks5://`). After the window closes, `gpool` starts the same browser headless on an offline `about:blank` page against the same isolated profile, reads the Google-domain cookies over a one-off local debugging port on `127.0.0.1` only (no `Origin` header, cross-origin access stays disabled), hands the result to the launcher through an in-memory pipe and stops the headless process. No plaintext cookie ever touches the disk or the clipboard. If it reports that no signed-in session was found (window closed too early), press `Enter` to reopen the window and finish signing in; the existing `.sec` file is left untouched on cancel or failure.
+
+<details>
+<summary>Manual clipboard fallback (<code>-ManualCookie</code>)</summary>
+
+If automatic import is unavailable (for example, browser remote debugging is disabled by enterprise policy), `gpool` switches to manual mode automatically; you can also choose it explicitly with `.\gpool -ManualCookie` (combinable with `-Add` / `-Refresh`). Manual mode opens the same isolated browser with DevTools:
+
+1. In the **Network** tab, filter by **`Doc`** and press **`F5`**.
+2. Right-click the newest `app` request -> **Copy as cURL (bash)** (or copy its **`Cookie`** request header value, which must include `__Secure-1PSID`).
+3. Return to the `gpool` terminal and press **`Enter`** — the clipboard is read with zero console echo, cleared, and DPAPI-encrypted to `.sessions\<alias>.sec`.
+
+</details>
 
 To add extra slots later, run `.\gpool -Add work` or press **`F2`** inside the TUI. After your first account is saved, `gpool` also offers once (`[Y/n]`) to write the OpenCode client settings for you when OpenCode is detected on this machine.
 
@@ -135,8 +148,9 @@ This merges only the `providers."gemini-web"` entry into `~/.config/opencode/ope
 | Parameter | Description |
 | --- | --- |
 | `-Account <alias>` | Start with a specific saved slot active (default: `main`). |
-| `-Add <alias>` | Open isolated Chrome to enroll a new slot (`[A-Za-z0-9_-]{1,20}`, Windows device names disallowed). |
-| `-Refresh` | Re-capture cookies for `-Account` (or `main`) via isolated Chrome. |
+| `-Add <alias>` | Open the isolated browser to enroll a new slot (`[A-Za-z0-9_-]{1,20}`, Windows device names disallowed); sign in and close the window to import automatically. |
+| `-Refresh` | Re-capture cookies for `-Account` (or `main`) via the isolated browser (close the window to import automatically). |
+| `-ManualCookie` | Use manual clipboard capture instead (opens the isolated browser with DevTools; copy the `app` request as cURL or its Cookie value, then press Enter). Combinable with `-Add` / `-Refresh`; also used automatically when automatic import is unavailable. |
 | `-CopyToken` | Copy the local 64-hex API token silently to the clipboard and exit (zero console echo). |
 | `-ShowToken` | Print the local 64-hex API token to stdout and exit. |
 | `-NoTui` | Disable the interactive TUI and run in plain-text log mode. |
@@ -184,7 +198,7 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 | `Space` | Hot-switch selected account (`[1]`/`[2]`) or toggle switches in `[4]` *(does not trigger the account renewal or copy client params items)* |
 | `Esc` | Cancel pending exit confirmation, or return to Overview (`[1]`) |
 | `F1` | Jump to Settings & Hotkey Help (`[4]`) |
-| `F2` / `A` | Add a new account or renew the currently selected slot via isolated Chrome *(double-press within 3s if streaming)* |
+| `F2` / `A` | Add a new account or renew the currently selected slot via the isolated browser *(double-press within 3s if streaming)* |
 | `F3` / `F4` | Jump to Account Pool (`[2]`) or Live Logs (`[3]`) |
 | `F5` / `L` | Toggle staggered multi-account load balancing |
 | `F6` / `F` | Toggle automatic failover on 429 / quota limits |
@@ -253,7 +267,7 @@ All checks run completely offline with zero Google credentials or external netwo
 
 ## Troubleshooting
 
-- **Expired cookie / `EXPIRED` or verification challenge**: Select the affected slot with `↑` / `↓` in the TUI and press **`F2`** (it pre-selects that slot automatically), or run `.\Start-GeminiPool.ps1 -Account <alias> -Refresh` to sign in and re-capture cookies in isolated Chrome.
+- **Expired cookie / `EXPIRED` or verification challenge**: Select the affected slot with `↑` / `↓` in the TUI and press **`F2`** (it pre-selects that slot automatically), or run `.\Start-GeminiPool.ps1 -Account <alias> -Refresh` to sign in again in the isolated browser; closing the window imports the new cookies automatically.
 - **Model unavailable or skipped on a specific account**: `gpool` inspects each account's web chat policy rather than guessing from errors. If a model appears in the account list but has no chat policy entry (for example, a Plus slot without `gemini-neon` or a Pro slot without `gemini-carbon`), that slot marks the model locked and multi-account routing skips it automatically. Check `GET /v1/models` or switch to / add an account with access.
 - **Upstream connection timeouts behind a local proxy**: `gpool` connects directly by default and never auto-probes local ports. Save your proxy once (or accept the system-proxy prompt), or set it for the current shell only:
   ```powershell
