@@ -14,7 +14,7 @@
 
 > [!IMPORTANT]
 > **仅支持 Windows 10 / 11**
-> 运行环境要求 **Windows 10/11**、`PowerShell 5.1+` 或 `7+`、`Python 3.11+` 与 `Google Chrome`。凭据加密依赖当前用户 Windows DPAPI（`ConvertTo-SecureString` / `ConvertFrom-SecureString`），交互式看板依赖原生 Win32 控制台输入（`CONIN$`），暂不支持 macOS / Linux。
+> 运行环境要求 **Windows 10/11**、`PowerShell 5.1+` 或 `7+`、`Python 3.11+` 与 `Google Chrome`（未安装时自动回退同内核的 `Microsoft Edge`）。凭据加密依赖当前用户 Windows DPAPI（`ConvertTo-SecureString` / `ConvertFrom-SecureString`），交互式看板依赖原生 Win32 控制台输入（`CONIN$`），暂不支持 macOS / Linux。
 
 ---
 
@@ -33,7 +33,7 @@ cd gpool
 > [!NOTE]
 > `.venv\Scripts\gpool.exe` 是仅供启动器通过管道注入会话的内部入口；在终端里直接运行会立即给出提示并以退出码 `2` 结束（不再黑屏等待）。请始终用 `.\gpool`（或 `.\Start-GeminiPool.ps1`）启动。
 
-### 2. 首次启动与隔离 Chrome 登录录入
+### 2. 首次启动：登录完关窗即自动加密导入（零 F12 抓包、零剪贴板中转，未装 Chrome 自动回退 Edge）
 
 ```powershell
 .\gpool
@@ -41,12 +41,25 @@ cd gpool
 
 **系统代理确认复用**：`gpool` 默认直连。首次运行（尚无任何账号）时，若当前进程未设代理环境变量、`.sessions\config.json` 也未保存代理，且 Windows 系统代理处于开启状态，`gpool` 会只读读取该系统代理并询问 `检测到当前 Windows 系统代理为 <url>，是否将其保存为 gpool 上游代理？[Y/n]`；回车或 `Y` 即写入 `.sessions\config.json`，选 `N` 会被记住、之后不再打扰。之后若启动因 `ExitCode=11`（连接上游失败）退出，也会询问一次，确认后自动重试启动 1 次。也可随时用 `.\gpool -Proxy http://127.0.0.1:<PROXY_PORT>` 保存代理，或 `.\gpool -Proxy direct` 清除。
 
-首次启动会自动生成随机 64 位本地 API Token（经 DPAPI 加密写入 `.sessions\.token.sec`，默认不明文回显），并在尚无账号时拉起**独立隔离 Chrome**（`main` 使用 `chrome-profile/`，其余槽位使用 `profiles/<别名>/`，不触碰日常浏览器配置，仅在该隔离目录内禁用 DBSC）：
+首次启动会自动生成随机 64 位本地 API Token（经 DPAPI 加密写入 `.sessions\.token.sec`，默认不明文回显），并在尚无账号时拉起**独立隔离浏览器**（优先 Google Chrome，未安装时自动回退同内核的 Microsoft Edge；`main` 使用 `chrome-profile/`，其余槽位使用 `profiles/<别名>/`，不触碰日常浏览器配置，仅在该隔离目录内禁用 DBSC）。整个过程只需三步：
 
-1. 在隔离 Chrome 窗口中登录目标 Google 账号并打开 `https://gemini.google.com/app`。
-2. 在自动打开的 DevTools **`Network`（网络）** 面板筛选 **`Doc`（文档）**，按 **`F5`** 刷新。
-3. 点击最新一条 `app` 文档请求，复制请求头中的 **`Cookie`** 值（需包含 `__Secure-1PSID`）。
-4. 切回 `gpool` 终端直接按 **`Enter`** — 脚本零明文回显读取剪贴板、随即清空剪贴板，并经 DPAPI 加密存入 `.sessions\<别名>.sec`。
+1. 在弹出的独立浏览器中登录 Google 账号，并确认已打开 Gemini 对话页（`https://gemini.google.com/app`）。
+2. 直接**关闭该浏览器窗口**（或切回 `gpool` 终端按 **`Enter`** 自动关闭；按 **`M`** 改用手动剪贴板粘贴；按 **`Esc`** 取消）。
+3. 约 1 秒后终端显示 `[已自动导入并加密保存]` 即完成 — Cookie 已经 DPAPI 加密存入 `.sessions\<别名>.sec`。
+
+> [!NOTE]
+> **工作原理**：登录窗口不带任何调试或自动化参数（无 F12 面板，也不会触发“此浏览器或应用可能不安全”拦截）；若已解析出上游代理（环境变量 / `-Proxy` / `.sessions\config.json`），会以 `--proxy-server` 传给该窗口（`socks5h://` 自动转为浏览器识别的 `socks5://`）。关窗后，`gpool` 以无头模式在同一隔离目录上打开离线 `about:blank`，仅经 `127.0.0.1` 的一次性本地调试端口读取 Google 域 Cookie（不带 `Origin` 头、不放开跨源访问），结果只经内存管道交给启动器加密保存，全程不落盘明文、不经剪贴板，读取完毕即结束该无头进程。若提示未检测到已登录会话（关窗过早），按 `Enter` 重新打开继续登录即可；原有 `.sec` 文件在取消或失败时始终保持不变。
+
+<details>
+<summary>手动剪贴板兜底（<code>-ManualCookie</code>）</summary>
+
+当企业组策略禁用了浏览器远程调试等原因导致自动导入不可用时，`gpool` 会自动切换为手动模式；也可用 `.\gpool -ManualCookie`（可与 `-Add` / `-Refresh` 组合）显式选用。手动模式会带 DevTools 打开同一隔离浏览器：
+
+1. 在 **`Network`（网络）** 面板筛选 **`Doc`（文档）** 并按 **`F5`** 刷新。
+2. 右键最新一条 `app` 请求 -> **Copy as cURL (bash)**（或直接复制请求头 **`Cookie`** 值，需包含 `__Secure-1PSID`）。
+3. 切回 `gpool` 终端按 **`Enter`** — 零明文回显读取剪贴板、随即清空剪贴板，并经 DPAPI 加密存入 `.sessions\<别名>.sec`。
+
+</details>
 
 后续新增备用号可执行 `.\gpool -Add work`，或在看板内直接按 **`F2`**。首个账号录入成功后，若检测到本机已安装 OpenCode，还会询问一次（`[Y/n]`）是否自动写入 OpenCode 接入配置。
 
@@ -135,8 +148,9 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | 参数 | 说明 |
 | --- | --- |
 | `-Account <别名>` | 指定启动时激活的账号槽位（默认 `main`）。 |
-| `-Add <别名>` | 打开隔离 Chrome 新增账号槽位（1–20 位字母、数字、`_` 或 `-`，禁止 Windows 保留设备名）。 |
-| `-Refresh` | 为 `-Account`（默认 `main`）重新打开隔离 Chrome 刷新 Cookie。 |
+| `-Add <别名>` | 打开独立隔离浏览器新增账号槽位（1–20 位字母、数字、`_` 或 `-`，禁止 Windows 保留设备名）；登录后关窗即自动加密导入。 |
+| `-Refresh` | 为 `-Account`（默认 `main`）重新打开独立隔离浏览器刷新 Cookie（关窗即自动导入）。 |
+| `-ManualCookie` | 改用手动剪贴板录入（带 DevTools 打开隔离浏览器，复制 `app` 请求的 cURL 或 Cookie 后回车）；可与 `-Add` / `-Refresh` 组合，自动导入不可用时也会自动回退到此模式。 |
 | `-CopyToken` | 将 64 位本地 API Token 静默复制到剪贴板后退出（零明文回显）。 |
 | `-ShowToken` | 显式输出 64 位本地 API Token 到标准输出并退出。 |
 | `-NoTui` | 关闭交互式 TUI，改为纯文本日志模式运行。 |
@@ -253,7 +267,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 
 ## 常见排障（Troubleshooting）
 
-- **Cookie 失效（状态变为 `EXPIRED` 或触发验证）**：在看板内用 `↑` / `↓` 选中对应槽位后直接按 **`F2`**（会自动带入该槽位名），或在终端运行 `.\Start-GeminiPool.ps1 -Account <别名> -Refresh`，在隔离 Chrome 中重新取 Cookie 即可。
+- **Cookie 失效（状态变为 `EXPIRED` 或触发验证）**：在看板内用 `↑` / `↓` 选中对应槽位后直接按 **`F2`**（会自动带入该槽位名），或在终端运行 `.\Start-GeminiPool.ps1 -Account <别名> -Refresh`，在独立隔离浏览器中重新登录后关窗即可自动导入。
 - **某账号调用指定模型不可用 / 被自动跳过**：`gpool` 以账号的模型列表加网页对话策略为准；若某模型虽在列表里但对话策略未开放聊天入口（例如 Plus 账号未开放 `gemini-neon`、Pro 账号未开放 `gemini-carbon`），该槽位会将其标记锁定并在多号路由时自动跳过。可通过 `GET /v1/models` 查看当前账号可用模型，或切换到有权限的槽位。
 - **需要走本机代理才能访问上游**：`gpool` 默认直连且不自动探测本机端口。可一次性保存代理（或在系统代理询问时选 `Y`），也可只对当前窗口临时设置：
   ```powershell

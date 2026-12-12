@@ -6,6 +6,7 @@
     [switch] $CopyToken,
     [switch] $ShowToken,
     [switch] $SetupOpenCode,
+    [switch] $ManualCookie,
     [string] $Proxy = "",
     [int] $Port = 48963
 )
@@ -429,6 +430,365 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
     return @{ Path = $Path; Backup = $backup; Created = (-not $exists) }
 }
 
+# ---------------- 隔离浏览器：寻路 / 启动参数 / 两阶段自动取号辅助函数 ----------------
+# 同样只依赖显式参数（或可覆盖的候选列表），便于在临时目录中离线单测；注册表只读。
+
+function Get-GPoolDbscDisableList {
+    return "EnableBoundSessionCredentials,DeviceBoundSessions,DeviceBoundSessionsFederatedRegistration,DeviceBoundSessionsForRestrictedSites,EnableBoundSessionCredentialsContinuity,EnableChromeRefreshTokenBinding,EnableChromeRefreshTokenBindingUpgrade,EnableCookieBindingCookieUpgrade"
+}
+
+function ConvertFrom-GPoolAppPathValue([string] $Value) {
+    # App Paths 默认值可能带引号或环境变量（如 "%ProgramFiles%\...\chrome.exe"）。
+    if (-not $Value) { return "" }
+    $v = $Value.Trim().Trim('"').Trim()
+    if (-not $v) { return "" }
+    return [Environment]::ExpandEnvironmentVariables($v)
+}
+
+function Get-GPoolAppPathRegistryValue([string] $Key) {
+    # 只读：读取 App Paths 键的默认值，键不存在或无权限时返回空串，绝不写注册表。
+    if (-not $Key) { return "" }
+    try {
+        $item = Get-Item -LiteralPath $Key -ErrorAction Stop
+        return (ConvertFrom-GPoolAppPathValue ([string] $item.GetValue("")))
+    } catch {
+        return ""
+    }
+}
+
+function Get-GPoolBrowserCandidates([string] $Kind, [string[]] $RegistryKeys = $null) {
+    if ($Kind -eq "chrome") {
+        $rel = "Google\Chrome\Application\chrome.exe"
+        $exeName = "chrome.exe"
+    } elseif ($Kind -eq "edge") {
+        $rel = "Microsoft\Edge\Application\msedge.exe"
+        $exeName = "msedge.exe"
+    } else {
+        throw "未知浏览器类型：$Kind"
+    }
+    $list = @()
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LocalAppData)) {
+        if ($base) { $list += (Join-Path $base $rel) }
+    }
+    if ($null -eq $RegistryKeys) {
+        $RegistryKeys = @(
+            "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\$exeName",
+            "HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\$exeName"
+        )
+    }
+    foreach ($key in $RegistryKeys) {
+        $val = Get-GPoolAppPathRegistryValue $key
+        if ($val) { $list += $val }
+    }
+    return ,$list
+}
+
+function Test-GPoolBrowserExe([string] $Path, [string] $ExeName) {
+    # 命中路径必须是绝对路径、真实存在的普通文件、文件名符合预期，且自身及所在目录均非重解析点。
+    if (-not $Path) { return $false }
+    if ($Path -match '[\x00-\x1f"]') { return $false }
+    try {
+        if (-not [System.IO.Path]::IsPathRooted($Path)) { return $false }
+        if ($ExeName -and ([System.IO.Path]::GetFileName($Path) -ne $ExeName)) { return $false }
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        if (Test-GPoolReparsePoint $Path) { return $false }
+        $parent = Split-Path -Parent $Path
+        if ($parent -and (Test-GPoolReparsePoint $parent)) { return $false }
+    } catch {
+        return $false
+    }
+    return $true
+}
+
+function Resolve-GPoolBrowser {
+    param(
+        [string[]] $ChromeCandidates = $null,
+        [string[]] $EdgeCandidates = $null
+    )
+    # Google Chrome 优先（3 个标准路径 + App Paths 注册表），未安装时回退同内核 Microsoft Edge。
+    if ($null -eq $ChromeCandidates) { $ChromeCandidates = Get-GPoolBrowserCandidates -Kind "chrome" }
+    if ($null -eq $EdgeCandidates) { $EdgeCandidates = Get-GPoolBrowserCandidates -Kind "edge" }
+    foreach ($c in $ChromeCandidates) {
+        if (Test-GPoolBrowserExe -Path $c -ExeName "chrome.exe") {
+            return @{ Kind = "chrome"; Name = "Google Chrome"; Path = [string] $c }
+        }
+    }
+    foreach ($c in $EdgeCandidates) {
+        if (Test-GPoolBrowserExe -Path $c -ExeName "msedge.exe") {
+            return @{ Kind = "edge"; Name = "Microsoft Edge"; Path = [string] $c }
+        }
+    }
+    throw "未找到可用的 Google Chrome 或 Microsoft Edge（已检查标准安装路径与 App Paths 注册表）。请安装 Google Chrome（推荐）或 Microsoft Edge 后重试。"
+}
+
+function Test-GPoolProfileDirSafe([string] $Dir) {
+    # 隔离配置目录自身及最近已存在的祖先目录均不得为符号链接/重解析点。
+    # 直接父目录（profiles\ 或仓库根）也必须是普通目录；更上层目录保持宽容（允许整仓迁移到联接点下）。
+    if (-not $Dir) { return $false }
+    if (Test-GPoolReparsePoint $Dir) { return $false }
+    $parent = Split-Path -Parent $Dir
+    if ($parent -and (Test-GPoolReparsePoint $parent)) { return $false }
+    if (Test-GPoolNearestExistingDirReparse $Dir) { return $false }
+    return $true
+}
+
+function ConvertTo-GPoolBrowserProxy([string] $Url) {
+    # Chromium 的 --proxy-server 不识别 socks5h:// 且不支持内嵌账号密码：规范化为 scheme://host:port。
+    if (-not (Test-GPoolProxyUrl $Url)) { return "" }
+    $uri = New-Object System.Uri($Url)
+    $scheme = $uri.Scheme.ToLowerInvariant()
+    if ($scheme -eq "socks5h") { $scheme = "socks5" }
+    $hostPart = $uri.Host
+    if ($hostPart.Contains(":") -and -not $hostPart.StartsWith("[")) { $hostPart = "[$hostPart]" }
+    $portPart = ""
+    if ($uri.Port -gt 0) {
+        $portPart = ":$($uri.Port)"
+    } else {
+        $m = [regex]::Match($Url, '^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]*@)?(?:\[[^\]]*\]|[^:/]*):(\d{1,5})')
+        if ($m.Success) { $portPart = ":$($m.Groups[1].Value)" }
+    }
+    return "${scheme}://$hostPart$portPart"
+}
+
+function Get-GPoolBrowserArgs([string] $ProfileDir, [string] $ProxyUrl = "", [switch] $Manual) {
+    # 阶段 1（默认）严禁任何调试/自动化参数；仅手动剪贴板模式额外打开 DevTools。
+    $list = @(
+        "--user-data-dir=`"$ProfileDir`"",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-mode",
+        "--disable-features=$(Get-GPoolDbscDisableList)"
+    )
+    $bp = ConvertTo-GPoolBrowserProxy $ProxyUrl
+    if ($bp) { $list += "--proxy-server=`"$bp`"" }
+    if ($Manual) { $list += "--auto-open-devtools-for-tabs" }
+    $list += "https://gemini.google.com/app"
+    return $list
+}
+
+function Test-GPoolProfileInUse([string] $ProfileDir) {
+    # 浏览器运行期间独占持有 <profile>\lockfile（只允许他人读）；以读写方式试开失败即视为仍被占用。
+    if (-not $ProfileDir) { return $false }
+    $lock = Join-Path $ProfileDir "lockfile"
+    if (Test-GPoolReparsePoint $lock) { return $true }
+    if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) { return $false }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($lock, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+        return $false
+    } catch [System.IO.FileNotFoundException] {
+        return $false
+    } catch [System.IO.DirectoryNotFoundException] {
+        return $false
+    } catch {
+        return $true
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+function Wait-GPoolProfileReleased([string] $ProfileDir, [int] $TimeoutMs = 8000) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (Test-GPoolProfileInUse $ProfileDir) {
+        if ($sw.ElapsedMilliseconds -ge $TimeoutMs) { return $false }
+        Start-Sleep -Milliseconds 150
+    }
+    return $true
+}
+
+function Test-GPoolProfileCommandLine([string] $CommandLine, [string] $ProfileDir) {
+    if (-not $CommandLine -or -not $ProfileDir) { return $false }
+    # 引号必须成对，且参数须以空白或行首开头、以空白或行尾结束，避免 "<目录> 后缀" 或 --foo--user-data-dir 误命中。
+    $esc = [regex]::Escape($ProfileDir)
+    $pattern = '(?:^|\s)--user-data-dir=(?:"' + $esc + '"|' + $esc + ')(?=\s|$)'
+    return [regex]::IsMatch($CommandLine, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+}
+
+function Get-GPoolProfileBrowserProcesses([string] $ProfileDir) {
+    # 只匹配命令行中 --user-data-dir 精确等于本槽位隔离目录的 chrome.exe / msedge.exe，绝不触碰日常浏览器。
+    $found = @()
+    try {
+        $rows = Get-CimInstance -ClassName Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -ErrorAction Stop
+    } catch {
+        return ,$found
+    }
+    foreach ($row in $rows) {
+        if (Test-GPoolProfileCommandLine ([string] $row.CommandLine) $ProfileDir) {
+            try { $found += (Get-Process -Id ([int] $row.ProcessId) -ErrorAction Stop) } catch {}
+        }
+    }
+    return ,$found
+}
+
+function Stop-GPoolProfileBrowser($Proc, [string] $ProfileDir, [int] $GraceMs = 4000) {
+    # 先 CloseMainWindow 让浏览器优雅落盘 Cookie，最多等待 GraceMs；仍未退出再受控结束该隔离进程。
+    $targets = @()
+    if ($Proc) {
+        try { if (-not $Proc.HasExited) { $targets += $Proc } } catch {}
+    }
+    foreach ($p in (Get-GPoolProfileBrowserProcesses $ProfileDir)) {
+        if (-not ($targets | Where-Object { $_.Id -eq $p.Id })) { $targets += $p }
+    }
+    foreach ($p in $targets) {
+        try {
+            $p.Refresh()
+            if ($p.MainWindowHandle -ne [IntPtr]::Zero) { [void] $p.CloseMainWindow() }
+        } catch {}
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    foreach ($p in $targets) {
+        $left = [int] [Math]::Max(0, $GraceMs - $sw.ElapsedMilliseconds)
+        try { [void] $p.WaitForExit($left) } catch {}
+    }
+    foreach ($p in $targets) {
+        try {
+            if (-not $p.HasExited) {
+                $p.Kill()
+                [void] $p.WaitForExit(2000)
+            }
+        } catch {}
+    }
+}
+
+function ConvertFrom-GPoolBrowserAuthOutput([string] $Stdout, [int] $ExitCode) {
+    # 解析 app.browser_auth 的单行 JSON；任何异常都归为 cdp_unavailable，且 Reason 绝不含 Cookie。
+    $res = @{ Ok = $false; Code = "cdp_unavailable"; Cookie = ""; Reason = ""; ExitCode = $ExitCode }
+    $line = ""
+    if ($Stdout) {
+        $lines = @($Stdout -split "`r?`n" | Where-Object { $_.Trim() })
+        if ($lines.Count -gt 0) { $line = $lines[$lines.Count - 1].Trim() }
+    }
+    if (-not $line) {
+        $res.Reason = "取号子进程无输出（ExitCode=$ExitCode）"
+        return $res
+    }
+    try {
+        $obj = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+    } catch {
+        $res.Reason = "取号子进程输出无法解析（ExitCode=$ExitCode）"
+        return $res
+    }
+    if ($null -eq $obj -or -not ($obj -is [System.Management.Automation.PSCustomObject])) {
+        $res.Reason = "取号子进程输出结构异常（ExitCode=$ExitCode）"
+        return $res
+    }
+    $props = $obj.PSObject.Properties
+    if ($ExitCode -eq 0 -and $props["ok"] -and ($props["ok"].Value -eq $true) -and $props["cookie"]) {
+        $cookie = [string] $props["cookie"].Value
+        if ($cookie -and $cookie.Contains("__Secure-1PSID")) {
+            $res.Ok = $true
+            $res.Code = "ok"
+            $res.Cookie = $cookie
+            return $res
+        }
+        $res.Code = "missing_psid"
+        return $res
+    }
+    $code = ""
+    if ($props["code"]) { $code = [string] $props["code"].Value }
+    if ($code -eq "missing_psid" -and $ExitCode -eq 10) {
+        $res.Code = "missing_psid"
+        return $res
+    }
+    $reason = ""
+    if ($props["reason"]) { $reason = [string] $props["reason"].Value }
+    if ($reason.Length -gt 200) { $reason = $reason.Substring(0, 200) }
+    if (-not $reason) { $reason = "ExitCode=$ExitCode" }
+    $res.Reason = $reason
+    return $res
+}
+
+function Invoke-GPoolBrowserAuth([string] $PythonExe, [string] $WorkDir, [string] $ProfileDir, [string] $BrowserExe, [int] $TimeoutSec = 10) {
+    # 阶段 2：经重定向的 stdout 管道在内存中读取 app.browser_auth 结果（非 TTY），全程不落盘、不碰剪贴板。
+    foreach ($p in @($ProfileDir, $BrowserExe)) {
+        if ((-not $p) -or $p.Contains('"') -or $p.EndsWith("\")) {
+            return @{ Ok = $false; Code = "cdp_unavailable"; Cookie = ""; Reason = "路径参数非法"; ExitCode = -1 }
+        }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $PythonExe
+    $psi.Arguments = "-B -m app.browser_auth --profile-dir `"$ProfileDir`" --browser-exe `"$BrowserExe`" --timeout $TimeoutSec"
+    $psi.WorkingDirectory = $WorkDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        return @{ Ok = $false; Code = "cdp_unavailable"; Cookie = ""; Reason = "无法启动取号子进程"; ExitCode = -1 }
+    }
+    try {
+        $proc.StandardInput.Close()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        # 子进程自身超时 = 等待配置目录释放 + TimeoutSec；此处再留足余量，防止任何情况下无限挂起。
+        if (-not $proc.WaitForExit(($TimeoutSec + 30) * 1000)) {
+            try { $proc.Kill() } catch {}
+            return @{ Ok = $false; Code = "cdp_unavailable"; Cookie = ""; Reason = "取号子进程超时"; ExitCode = -1 }
+        }
+        $proc.WaitForExit()
+        $stdout = $outTask.Result
+        [void] $errTask.Result
+        return (ConvertFrom-GPoolBrowserAuthOutput -Stdout $stdout -ExitCode $proc.ExitCode)
+    } finally {
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        $proc.Dispose()
+    }
+}
+
+function Read-GPoolKeyChoice {
+    # 返回 enter / manual / cancel；输入被重定向（无法读键）时返回 cancel。
+    try {
+        if ([Console]::IsInputRedirected) { return "cancel" }
+        while ([Console]::KeyAvailable) { [void] [Console]::ReadKey($true) }
+        while ($true) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq [ConsoleKey]::Enter) { return "enter" }
+            if ($k.Key -eq [ConsoleKey]::M) { return "manual" }
+            if ($k.Key -eq [ConsoleKey]::Escape) { return "cancel" }
+        }
+    } catch {
+        return "cancel"
+    }
+}
+
+function Wait-GPoolPhase1Login($Proc, [string] $ProfileDir, [int] $PollMs = 150) {
+    # 双触发：浏览器（含同目录残留进程）已退出 -> closed；回车 -> 优雅关闭后 closed；M -> manual；Esc -> cancel。
+    $canReadKeys = $true
+    try { if ([Console]::IsInputRedirected) { $canReadKeys = $false } } catch { $canReadKeys = $false }
+    if ($canReadKeys) {
+        try { while ([Console]::KeyAvailable) { [void] [Console]::ReadKey($true) } } catch { $canReadKeys = $false }
+    }
+    while ($true) {
+        $exited = $true
+        if ($Proc) {
+            try { $exited = $Proc.HasExited } catch { $exited = $true }
+        }
+        if ($exited -and -not (Test-GPoolProfileInUse $ProfileDir)) { return "closed" }
+        if ($canReadKeys) {
+            $avail = $false
+            try { $avail = [Console]::KeyAvailable } catch { $canReadKeys = $false }
+            if ($avail) {
+                $k = [Console]::ReadKey($true)
+                if ($k.Key -eq [ConsoleKey]::Enter) {
+                    Write-Host "[处理中] 正在关闭独立浏览器（最多等待 4 秒让其保存登录状态）..." -ForegroundColor DarkCyan
+                    Stop-GPoolProfileBrowser -Proc $Proc -ProfileDir $ProfileDir -GraceMs 4000
+                    return "closed"
+                }
+                if ($k.Key -eq [ConsoleKey]::M) {
+                    Stop-GPoolProfileBrowser -Proc $Proc -ProfileDir $ProfileDir -GraceMs 4000
+                    return "manual"
+                }
+                if ($k.Key -eq [ConsoleKey]::Escape) { return "cancel" }
+            }
+        }
+        Start-Sleep -Milliseconds $PollMs
+    }
+}
+
 # 端口优先级：命令行显式 -Port > .sessions\config.json 合法 port > 默认 48963
 $GPoolConfig = Read-GPoolConfig -Path $ConfigFile -MaxBytes $ConfigMaxBytes
 $Port = Resolve-GPoolPort -Explicit $PortExplicit -CliPort $Port -Config $GPoolConfig -Default $DefaultPort
@@ -774,45 +1134,44 @@ function Read-ZeroEchoCookie {
     }
 }
 
-function Acquire-AccountCookie([string] $Alias) {
-    Set-GPoolTitle "账号引导 [$Alias] (127.0.0.1:$Port)"
-    Show-GPoolBanner "账号录入与刷新 | 槽位: $Alias"
+function Save-GPoolCookieSec([string] $SecFile, [string] $Cookie) {
+    # 仅经当前用户 DPAPI 加密后写入 .sessions\<别名>.sec；明文 Cookie 只存在于内存。
+    if (-not $SecFile) { throw "未指定凭据文件路径。" }
+    if (-not $Cookie -or -not $Cookie.Contains("__Secure-1PSID")) { throw "Cookie 缺少 __Secure-1PSID，已拒绝写入。" }
+    $dir = Split-Path -Parent $SecFile
+    if ((Test-GPoolReparsePoint $SecFile) -or ($dir -and (Test-GPoolReparsePoint $dir))) {
+        throw "拒绝写入 $SecFile：目标或其目录为符号链接/重解析点。"
+    }
+    Protect-DpapiFile -FilePath $SecFile -PlainText $Cookie
+}
 
-    $chrome = @(
-        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-        "$env:LocalAppData\Google\Chrome\Application\chrome.exe"
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $chrome) { throw "未找到 chrome.exe，请安装 Google Chrome 或确认其在标准安装路径。" }
+function Invoke-ManualCookieCapture([string] $Alias, [hashtable] $Browser, [string] $ProfileDir) {
+    # 手动剪贴板兜底：带 DevTools 拉起同一隔离目录，沿用 Read-ZeroEchoCookie 零明文回显录入。
+    if (Test-GPoolProfileInUse $ProfileDir) {
+        Stop-GPoolProfileBrowser -Proc $null -ProfileDir $ProfileDir -GraceMs 4000
+        [void] (Wait-GPoolProfileReleased -ProfileDir $ProfileDir -TimeoutMs 8000)
+    }
+    $argList = Get-GPoolBrowserArgs -ProfileDir $ProfileDir -ProxyUrl $ProxyChoice.Url -Manual
+    Start-Process -FilePath $Browser.Path -ArgumentList $argList | Out-Null
 
-    $profileDir = Get-ChromeProfileDir -Alias $Alias
-    $disableList = "EnableBoundSessionCredentials,DeviceBoundSessions,DeviceBoundSessionsFederatedRegistration,DeviceBoundSessionsForRestrictedSites,EnableBoundSessionCredentialsContinuity,EnableChromeRefreshTokenBinding,EnableChromeRefreshTokenBindingUpgrade,EnableCookieBindingCookieUpgrade"
-
-    Start-Process -FilePath $chrome -ArgumentList @(
-        "--user-data-dir=`"$profileDir`"",
-        "--auto-open-devtools-for-tabs",
-        "--disable-features=$disableList",
-        "https://gemini.google.com/app"
-    )
-
-    Write-Host "`n[账号录入/刷新 · 槽位: $Alias] 已打开独立隔离浏览器（该槽位登录态将持久保留）：" -ForegroundColor Cyan
+    Write-Host "`n[手动录入 · 槽位: $Alias] 已打开独立隔离浏览器（$($Browser.Name)，已自动打开 DevTools）：" -ForegroundColor Cyan
     Write-Host "  1. 确认网页右上角已登录对应的 Google 账号"
-    Write-Host "  2. 在 Network(网络) 面板点 [Doc/文档] -> 按 F5 刷新 -> 右键最新一条 app 请求复制 Cookie 值"
+    Write-Host "  2. 在 Network -> Doc 刷新后右键 app 请求 -> Copy as cURL (bash)（或直接复制请求头 Cookie 值）-> 切回终端按回车"
     Write-Host "  3. 回到本窗口直接按 [回车] 从剪贴板自动读取（或静默粘贴后回车，全程零明文回显、按 Esc 取消）`n"
 
     while ($true) {
-        Write-Host "[$Alias] 复制最新 app 请求的 Cookie 后，直接按 [回车] 读取剪贴板：" -ForegroundColor Yellow
+        Write-Host "[$Alias] 复制最新 app 请求（cURL 或 Cookie 值）后，直接按 [回车] 读取剪贴板：" -ForegroundColor Yellow
         $plainIn = Read-ZeroEchoCookie
         if (-not $plainIn) {
-            Write-Host "已取消 [$Alias] 录入。" -ForegroundColor Yellow
+            Write-Host "已取消 [$Alias] 录入（原有凭据文件保持不变）。" -ForegroundColor Yellow
             return $false
         }
         if (-not $plainIn.Contains("__Secure-1PSID")) {
             Write-Host "[提示] 输入或剪贴板中未检测到 __Secure-1PSID，请先复制完整 Cookie 值后再试（按 Esc 退出）。" -ForegroundColor Red
             continue
         }
-        $secFile = Get-SessionFilePath -Alias $Alias
-        Protect-DpapiFile -FilePath $secFile -PlainText $plainIn
+        Save-GPoolCookieSec -SecFile (Get-SessionFilePath -Alias $Alias) -Cookie $plainIn
+        $plainIn = $null
         try {
             $clipCheck = Get-Clipboard -Raw -ErrorAction SilentlyContinue
             if ($clipCheck -and $clipCheck.Contains("__Secure-1PSID")) {
@@ -821,6 +1180,77 @@ function Acquire-AccountCookie([string] $Alias) {
         } catch {}
         Write-Host "[已加密保存] 槽位 [$Alias] 已写入本机加密存储（剪贴板已清空）。" -ForegroundColor Green
         return $true
+    }
+}
+
+function Acquire-AccountCookie([string] $Alias) {
+    Set-GPoolTitle "账号引导 [$Alias] (127.0.0.1:$Port)"
+    Show-GPoolBanner "账号录入与刷新 | 槽位: $Alias"
+
+    $browser = Resolve-GPoolBrowser
+    $profileDir = Get-ChromeProfileDir -Alias $Alias
+    if (-not (Test-GPoolProfileDirSafe $profileDir)) {
+        throw "拒绝使用隔离配置目录 $profileDir：该目录或其最近的已存在上级目录为符号链接/重解析点。"
+    }
+    if ($browser.Kind -eq "edge") {
+        Write-Host "[提示] 未检测到 Google Chrome，已自动改用同内核的 Microsoft Edge（$($browser.Path)）。" -ForegroundColor DarkCyan
+    }
+
+    $mode = "auto"
+    if ($ManualCookie) { $mode = "manual" }
+    while ($true) {
+        if ($mode -eq "manual") {
+            return (Invoke-ManualCookieCapture -Alias $Alias -Browser $browser -ProfileDir $profileDir)
+        }
+
+        # 阶段 1：无任何调试/自动化参数的干净登录窗口
+        if (Test-GPoolProfileInUse $profileDir) {
+            Write-Host "[提示] 槽位 [$Alias] 的独立浏览器已在运行，将在该窗口中打开 Gemini。" -ForegroundColor DarkCyan
+        }
+        $argList = Get-GPoolBrowserArgs -ProfileDir $profileDir -ProxyUrl $ProxyChoice.Url
+        $proc = Start-Process -FilePath $browser.Path -ArgumentList $argList -PassThru
+        Write-Host "`n[账号录入/刷新 · 槽位: $Alias] 已打开独立隔离浏览器（$($browser.Name)，该槽位登录态将持久保留）：" -ForegroundColor Cyan
+        Write-Host "  1. 在弹出的独立浏览器中登录 Google 账号并确认打开 Gemini 对话页"
+        Write-Host "  2. 完成后直接【关闭该浏览器窗口】（或切回本窗口按【回车】自动关闭并导入；按【M】改用手动剪贴板粘贴；按【Esc】取消）`n"
+
+        $step = Wait-GPoolPhase1Login -Proc $proc -ProfileDir $profileDir
+        if ($step -eq "cancel") {
+            Write-Host "已取消 [$Alias] 录入（原有凭据文件保持不变）。" -ForegroundColor Yellow
+            return $false
+        }
+        if ($step -eq "manual") {
+            $mode = "manual"
+            continue
+        }
+
+        # 阶段 2：离线 about:blank 本地 CDP 纯内存取 Cookie
+        Write-Host "[导入中] 正在从隔离配置目录读取登录状态（约 1 秒，最长 10 秒）..." -ForegroundColor DarkCyan
+        if (-not (Wait-GPoolProfileReleased -ProfileDir $profileDir -TimeoutMs 8000)) {
+            $auth = @{ Ok = $false; Code = "cdp_unavailable"; Cookie = ""; Reason = "隔离配置目录仍被其他浏览器进程占用" }
+        } else {
+            $auth = Invoke-GPoolBrowserAuth -PythonExe $PythonExe -WorkDir $PoolRoot -ProfileDir $profileDir -BrowserExe $browser.Path -TimeoutSec 10
+        }
+        if ($auth.Ok) {
+            Save-GPoolCookieSec -SecFile (Get-SessionFilePath -Alias $Alias) -Cookie $auth.Cookie
+            $auth.Cookie = ""
+            $auth = $null
+            Write-Host "[已自动导入并加密保存] 槽位 [$Alias] 已就绪（全程零明文回显、零剪贴板中转）。" -ForegroundColor Green
+            return $true
+        }
+        if ($auth.Code -eq "missing_psid") {
+            Write-Host "[提示] 未检测到已登录的 Google 会话（可能在登录完成前关闭了窗口），原有凭据文件保持不变。" -ForegroundColor Yellow
+            Write-Host "       按 [Enter] 重新打开独立浏览器继续登录，按 [M] 改用手动剪贴板模式，按 [Esc] 取消。" -ForegroundColor Yellow
+            $choice = Read-GPoolKeyChoice
+            if ($choice -eq "enter") { continue }
+            if ($choice -eq "manual") {
+                $mode = "manual"
+                continue
+            }
+            Write-Host "已取消 [$Alias] 录入（原有凭据文件保持不变）。" -ForegroundColor Yellow
+            return $false
+        }
+        Write-Host "[提示] 自动导入暂不可用（$($auth.Reason)），已切换为手动剪贴板录入模式。" -ForegroundColor Yellow
+        $mode = "manual"
     }
 }
 
