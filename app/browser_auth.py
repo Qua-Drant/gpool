@@ -103,8 +103,10 @@ def is_reparse_point(path: Path | str) -> bool:
 
 
 def check_profile_dir(profile_dir: Path) -> Path:
-    if is_reparse_point(profile_dir):
-        raise CdpUnavailable("隔离配置目录为符号链接/重解析点，已拒绝")
+    # The directory itself and its direct parent (``profiles\`` / pool root) must be real
+    # directories; higher ancestors keep tolerating a relocated/junctioned checkout.
+    if is_reparse_point(profile_dir) or is_reparse_point(profile_dir.parent):
+        raise CdpUnavailable("隔离配置目录或其上级目录为符号链接/重解析点，已拒绝")
     if not profile_dir.is_dir():
         raise CdpUnavailable("隔离配置目录不存在")
     return profile_dir
@@ -113,6 +115,8 @@ def check_profile_dir(profile_dir: Path) -> Path:
 def check_browser_exe(browser_exe: Path) -> Path:
     if not browser_exe.is_absolute():
         raise CdpUnavailable("浏览器路径必须为绝对路径")
+    if is_reparse_point(browser_exe.parent):
+        raise CdpUnavailable("浏览器所在目录为符号链接/重解析点，已拒绝")
     if is_reparse_point(browser_exe) or not browser_exe.is_file():
         raise CdpUnavailable("浏览器可执行文件不存在或不是普通文件")
     return browser_exe
@@ -381,18 +385,33 @@ def cdp_call(ws: _WebSocket, msg_id: int, method: str) -> dict:
 # ---------------------------------------------------------------- cookie filtering
 
 
+# Only cookies the gateway may legitimately send to gemini.google.com: the google.com root and
+# gemini.google.com itself.  Other subdomains (accounts.google.com SSO cookies such as OSID,
+# LSID or __Host-GAPS) are excluded so they can never shadow or leak into Gemini requests.
+_ALLOWED_DOMAINS = ("google.com", "gemini.google.com")
+
+
+def _normalized_domain(domain: object) -> str:
+    return domain.lstrip(".").lower() if isinstance(domain, str) else ""
+
+
 def is_google_domain(domain: object) -> bool:
-    if not isinstance(domain, str):
-        return False
-    d = domain.lstrip(".").lower()
-    return d == "google.com" or d.endswith(".google.com")
+    return _normalized_domain(domain) in _ALLOWED_DOMAINS
+
+
+def _domain_rank(name: str, domain: str) -> int:
+    # __Secure-1PSID* session cookies live on the google.com root; every other duplicated
+    # name prefers the gemini.google.com host-specific value.
+    if name.startswith(PSID_COOKIE_NAME):
+        return 0 if domain == "google.com" else 1
+    return 0 if domain == "gemini.google.com" else 1
 
 
 def build_cookie_header(cookies: object) -> str:
-    """``name=value; ...`` for Google cookies; root-domain cookies win on duplicate names."""
+    """``name=value; ...`` for google.com / gemini.google.com cookies, one value per name."""
     if not isinstance(cookies, list):
         return ""
-    picked: list[tuple[int, int, str, str]] = []
+    winners: dict[str, tuple[int, int, str]] = {}
     for idx, item in enumerate(cookies):
         if not isinstance(item, dict) or not is_google_domain(item.get("domain")):
             continue
@@ -401,17 +420,12 @@ def build_cookie_header(cookies: object) -> str:
             continue
         if _NAME_FORBIDDEN_RE.search(name) or _CTRL_RE.search(value) or ";" in value:
             continue
-        rank = 0 if str(item.get("domain")).lstrip(".").lower() == "google.com" else 1
-        picked.append((rank, idx, name, value))
-    picked.sort()
-    seen: set[str] = set()
-    parts: list[str] = []
-    for _rank, _idx, name, value in picked:
-        if name in seen:
-            continue
-        seen.add(name)
-        parts.append(f"{name}={value}")
-    return "; ".join(parts)
+        rank = _domain_rank(name, _normalized_domain(item.get("domain")))
+        best = winners.get(name)
+        if best is None or (rank, idx) < best[:2]:
+            winners[name] = (rank, idx, value)
+    ordered = sorted(winners.items(), key=lambda kv: kv[1][1])
+    return "; ".join(f"{name}={value}" for name, (_rank, _idx, value) in ordered)
 
 
 def header_has_psid(header: str) -> bool:
@@ -484,10 +498,12 @@ def _wait_port_file(profile_dir: Path, proc: subprocess.Popen, deadline: float) 
             raw = port_file.read_bytes() if port_file.is_file() else None
         except OSError:
             raw = None
-        if raw is not None:
+        if raw is not None and raw == previous:
+            # Judge the content only once two consecutive reads agree, so a file whose second
+            # line is still being written gets one more poll; stable invalid content still
+            # fails fast.
             parsed = parse_port_file(raw)
-            # Accept only after two identical reads so a half-written file is never used.
-            if parsed is not None and raw == previous:
+            if parsed is not None:
                 return parsed
         previous = raw
         code = proc.poll()

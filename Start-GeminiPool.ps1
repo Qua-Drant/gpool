@@ -523,8 +523,11 @@ function Resolve-GPoolBrowser {
 
 function Test-GPoolProfileDirSafe([string] $Dir) {
     # 隔离配置目录自身及最近已存在的祖先目录均不得为符号链接/重解析点。
+    # 直接父目录（profiles\ 或仓库根）也必须是普通目录；更上层目录保持宽容（允许整仓迁移到联接点下）。
     if (-not $Dir) { return $false }
     if (Test-GPoolReparsePoint $Dir) { return $false }
+    $parent = Split-Path -Parent $Dir
+    if ($parent -and (Test-GPoolReparsePoint $parent)) { return $false }
     if (Test-GPoolNearestExistingDirReparse $Dir) { return $false }
     return $true
 }
@@ -595,7 +598,9 @@ function Wait-GPoolProfileReleased([string] $ProfileDir, [int] $TimeoutMs = 8000
 
 function Test-GPoolProfileCommandLine([string] $CommandLine, [string] $ProfileDir) {
     if (-not $CommandLine -or -not $ProfileDir) { return $false }
-    $pattern = '--user-data-dir="?' + [regex]::Escape($ProfileDir) + '"?(\s|$)'
+    # 引号必须成对，且参数须以空白或行首开头、以空白或行尾结束，避免 "<目录> 后缀" 或 --foo--user-data-dir 误命中。
+    $esc = [regex]::Escape($ProfileDir)
+    $pattern = '(?:^|\s)--user-data-dir=(?:"' + $esc + '"|' + $esc + ')(?=\s|$)'
     return [regex]::IsMatch($CommandLine, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
 }
 

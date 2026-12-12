@@ -274,6 +274,15 @@ def _google_cookies() -> list[dict]:
         _cookie(PSIDTS, "sidts-value", ".google.com"),
         _cookie("COMPASS", "gemini-value", "gemini.google.com"),
         _cookie("ACCOUNT_CHOOSER", "chooser", "accounts.google.com"),
+        # accounts.google.com SSO cookies must never be sent to gemini.google.com (and must not
+        # shadow gemini's own OSID, even though "accounts" sorts first).
+        _cookie("OSID", "osid-accounts", "accounts.google.com"),
+        _cookie("LSID", "lsid-accounts", "accounts.google.com"),
+        _cookie("__Host-GAPS", "gaps-accounts", "accounts.google.com"),
+        _cookie("PREF", "pref-root", ".google.com"),
+        _cookie("OSID", "osid-gemini", "gemini.google.com"),
+        _cookie("PREF", "pref-gemini", "gemini.google.com"),
+        _cookie(PSIDTS, "dup-ts-from-subdomain", "gemini.google.com"),
         _cookie("TRACK", "evil-1", ".example.com"),
         _cookie("TRACK2", "evil-2", "google.com.evil.test"),
         _cookie("TRACK3", "evil-3", "evilgoogle.com"),
@@ -290,7 +299,8 @@ def _expected_header() -> str:
         f"{PSID}={PSID_VALUE}",
         f"{PSIDTS}=sidts-value",
         "COMPASS=gemini-value",
-        "ACCOUNT_CHOOSER=chooser",
+        "OSID=osid-gemini",
+        "PREF=pref-gemini",
     ])
 
 
@@ -339,6 +349,8 @@ def test_full_extraction_filters_google_cookies_frames_and_cleanup(monkeypatch, 
     assert code == 0
     assert payload == {"ok": True, "cookie": _expected_header()}
     assert "evil" not in out and "PAD0" not in out and "dup-from-subdomain" not in out
+    for leaked in ("chooser", "osid-accounts", "lsid-accounts", "gaps-accounts", "pref-root", "dup-ts-from-subdomain"):
+        assert leaked not in out, leaked
     assert expect_classes.issubset(set(server.sent_classes)), server.sent_classes
     if label != "16bit":
         assert server.payload_len > 65535
@@ -374,12 +386,26 @@ def test_full_extraction_filters_google_cookies_frames_and_cleanup(monkeypatch, 
 
 def test_cookie_header_filter_and_domain_rules():
     ba = _ba()
-    for good in ("google.com", ".google.com", "gemini.google.com", ".Accounts.GOOGLE.com"):
+    for good in ("google.com", ".google.com", "gemini.google.com", ".GEMINI.Google.com", "GOOGLE.COM"):
         assert ba.is_google_domain(good), good
-    for bad in ("", "evilgoogle.com", "google.com.evil.test", "example.com", None, 5, "google.co"):
+    for bad in ("", "evilgoogle.com", "google.com.evil.test", "example.com", None, 5, "google.co",
+                "accounts.google.com", ".Accounts.GOOGLE.com", "myaccount.google.com", "x.gemini.google.com"):
         assert not ba.is_google_domain(bad), bad
     assert ba.build_cookie_header(_google_cookies()) == _expected_header()
     assert ba.build_cookie_header("not-a-list") == ""
+    # __Secure-1PSID* keeps preferring the google.com root; other names prefer gemini.google.com.
+    order_swapped = [
+        _cookie("OSID", "osid-gemini", "gemini.google.com"),
+        _cookie(PSID, "sub", "gemini.google.com"),
+        _cookie("OSID", "osid-root", "google.com"),
+        _cookie(PSID, "root", ".google.com"),
+        _cookie("__Secure-1PSIDCC", "cc-sub", "gemini.google.com"),
+        _cookie("__Secure-1PSIDCC", "cc-root", ".google.com"),
+        _cookie("OSID", "osid-accounts", "accounts.google.com"),
+    ]
+    assert ba.build_cookie_header(order_swapped) == "; ".join(
+        ["OSID=osid-gemini", f"{PSID}=root", "__Secure-1PSIDCC" + "=cc-root"]
+    )
     assert ba.header_has_psid(_expected_header())
     assert not ba.header_has_psid(f"{PSIDTS}=x; NID=y")
     assert "Origin" not in ba.build_handshake(SYNTH_PORT, "/devtools/browser/abc", "a2V5").decode("ascii")
@@ -417,6 +443,70 @@ def test_profile_dir_junction_is_refused(monkeypatch, capsys, tmp_path):
     assert payload["code"] == "cdp_unavailable" and payload["ok"] is False
     assert "重解析点" in payload["reason"]
     assert list(real.iterdir()) == []
+
+
+@needs_windows
+def test_existing_profile_under_junction_parent_is_refused(monkeypatch, capsys, tmp_path):
+    _profile, exe = _make_profile(tmp_path)
+    real_parent = tmp_path / "real_profiles"
+    link_parent = tmp_path / "linked_profiles"
+    _make_junction(link_parent, real_parent)
+    (real_parent / "alt1").mkdir()
+
+    code, payload, _out, _ = _run_main(monkeypatch, capsys, _never_spawn, link_parent / "alt1", exe)
+
+    assert code == 11 and payload["code"] == "cdp_unavailable"
+    assert "重解析点" in payload["reason"]
+    assert list((real_parent / "alt1").iterdir()) == []
+
+
+@needs_windows
+def test_browser_exe_under_junction_parent_is_refused(monkeypatch, capsys, tmp_path):
+    profile, _exe = _make_profile(tmp_path)
+    real_dir = tmp_path / "real_app"
+    link_dir = tmp_path / "linked_app"
+    _make_junction(link_dir, real_dir)
+    (real_dir / "chrome.exe").write_bytes(b"MZ")
+
+    code, payload, _out, _ = _run_main(monkeypatch, capsys, _never_spawn, profile, link_dir / "chrome.exe")
+
+    assert code == 11 and payload["code"] == "cdp_unavailable"
+    assert "重解析点" in payload["reason"]
+
+
+class _IdleProc:
+    def poll(self):
+        return None
+
+
+def test_half_written_port_file_waits_for_a_stable_complete_read(monkeypatch, tmp_path):
+    ba = _ba()
+    profile, _exe = _make_profile(tmp_path)
+    port_file = profile / "DevToolsActivePort"
+    port_file.write_bytes(b"18080\n/devtools/bro")  # second line still being written
+    sleeps: list[float] = []
+
+    def _fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            port_file.write_bytes(b"18080\n/devtools/browser/abc-123")
+
+    monkeypatch.setattr(ba.time, "sleep", _fake_sleep)
+    deadline = time.monotonic() + 5
+    assert ba._wait_port_file(profile, _IdleProc(), deadline) == (18080, "/devtools/browser/abc-123")
+    assert len(sleeps) >= 2, "a changed read must be confirmed stable before it is used"
+
+
+def test_stable_invalid_port_file_is_still_rejected_quickly(monkeypatch, tmp_path):
+    ba = _ba()
+    profile, _exe = _make_profile(tmp_path)
+    (profile / "DevToolsActivePort").write_bytes(b"18080\n/devtools/bro")
+    sleeps: list[float] = []
+    monkeypatch.setattr(ba.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(ba.CdpUnavailable) as exc:
+        ba._wait_port_file(profile, _IdleProc(), time.monotonic() + 5)
+    assert "路径非法" in exc.value.reason
+    assert len(sleeps) == 1, "stable invalid content is rejected after exactly one confirming poll"
 
 
 @needs_windows
@@ -732,6 +822,7 @@ def test_ps_profile_dir_safety_lock_detection_and_cmdline_match(tmp_path: Path):
     real = tmp_path / "real"
     link = tmp_path / "linked"
     _make_junction(link, real)
+    (real / "alt9").mkdir()  # an existing slot directory whose direct parent is a junction
     handle = _hold_lock(plain)
     try:
         body = f"""
@@ -746,7 +837,13 @@ Out-Result @{{
   m1 = (Test-GPoolProfileCommandLine 'chrome.exe --user-data-dir="C:\\p\\profiles\\alt1" --type=renderer' 'C:\\p\\profiles\\alt1');
   m2 = (Test-GPoolProfileCommandLine 'chrome.exe --user-data-dir=C:\\p\\profiles\\alt1 x' 'c:\\P\\profiles\\ALT1');
   m3 = (Test-GPoolProfileCommandLine 'chrome.exe --user-data-dir="C:\\p\\profiles\\alt10"' 'C:\\p\\profiles\\alt1');
-  m4 = (Test-GPoolProfileCommandLine 'chrome.exe --profile-directory=Default' 'C:\\p\\profiles\\alt1')
+  m4 = (Test-GPoolProfileCommandLine 'chrome.exe --profile-directory=Default' 'C:\\p\\profiles\\alt1');
+  m5 = (Test-GPoolProfileCommandLine 'chrome.exe --user-data-dir="C:\\p\\chrome-profile backup" x' 'C:\\p\\chrome-profile');
+  m6 = (Test-GPoolProfileCommandLine 'chrome.exe --foo--user-data-dir="C:\\p\\profiles\\alt1"' 'C:\\p\\profiles\\alt1');
+  m7 = (Test-GPoolProfileCommandLine 'chrome.exe --user-data-dir="C:\\p\\profiles\\alt1 --type=renderer' 'C:\\p\\profiles\\alt1');
+  m8 = (Test-GPoolProfileCommandLine '--user-data-dir="C:\\p\\chrome-profile"' 'C:\\p\\chrome-profile');
+  m9 = (Test-GPoolProfileCommandLine 'msedge.exe --user-data-dir=C:\\p\\chrome-profile' 'C:\\p\\chrome-profile');
+  existing = (Test-GPoolProfileDirSafe {_ps_quote(link / 'alt9')})
 }}
 """
         results, _ = _run_ps_helpers(tmp_path, body)
@@ -756,6 +853,7 @@ Out-Result @{{
         "plain": True, "fresh": True, "junction": False, "under": False,
         "busy": True, "nolock": False, "waited": False,
         "m1": True, "m2": True, "m3": False, "m4": False,
+        "m5": False, "m6": False, "m7": False, "m8": True, "m9": True, "existing": False,
     }]
     after, _ = _run_ps_helpers(tmp_path, f"Out-Result @{{ busy = (Test-GPoolProfileInUse {_ps_quote(plain)}) }}\n")
     assert after == [{"busy": False}]
