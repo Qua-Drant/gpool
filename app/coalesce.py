@@ -5,9 +5,12 @@ Two request shapes are merged into one upstream generation when several of them 
 
 * JSON array requests: the prompt ends with a top-level ``[{"id": int, "input": str, ...}]`` array. The items of
   all requests are renumbered ``0..M-1`` behind the shared prompt lines and the reply is split back by id.
-* Single-text requests sharing an instruction header: a long header ending in an instruction line (a line ending
-  with ``:``) followed by one short passage. The passages become one JSON array behind a single copy of the shared
-  header; header lines a request does not share travel with its own item as ``context``, so nothing is dropped.
+* Single-text requests sharing an instruction header: the last user message holds an instruction header ending
+  in an instruction line (a line ending with ``:``) followed by one short passage. The passages become one JSON
+  array behind a single copy of the shared header.
+
+In both shapes, prompt lines a request does not share travel with its own items as ``context``, so no instruction
+is dropped; when the split between header and passage is uncertain the requests are not merged.
 
 A window holding one request sends it unchanged. A merged reply that cannot be split exactly (bad JSON, a missing,
 duplicate or out-of-range id, an empty or canned output, an error card) is never returned: every request still
@@ -35,6 +38,10 @@ MIN_COMMON_LINE_RATIO = 0.8
 TEXT_MIN_HEADER_CHARS = 200
 # A single-text body is one paragraph, or several paragraphs within this many characters.
 TEXT_MAX_MULTI_PARAGRAPH_CHARS = 1000
+ARRAY_CONTEXT_NOTE = (
+    'An item\'s "context", when present, holds extra instructions for that item only; it is not part of the item\'s '
+    "input and does not belong in the reply."
+)
 TEXT_REPLY_NOTE = (
     'Apply the instructions above to the "input" of every item in this JSON array. An item\'s "context", when '
     "present, holds extra instructions for that item only. Reply with only a JSON array of the form "
@@ -56,6 +63,7 @@ class ArrayPrompt:
 @dataclass(frozen=True)
 class TextPrompt:
     lines: list[str]
+    user_start: int  # index of the first line of the last user message
     header_end: int  # lines[:header_end] is the header; its last line is the instruction line
 
 
@@ -63,6 +71,8 @@ class TextPrompt:
 class _Plan:
     prompt: str
     owners: list[tuple[int, int]]  # merged id -> (request index, the request's own id)
+    inputs: list[str]  # merged id -> the item's input
+    with_context: list[bool]  # per request: whether its items carry an added "context" field
 
 
 def parse_trailing_array(prompt: str) -> ArrayPrompt | None:
@@ -98,29 +108,50 @@ def _valid_items(value: Any) -> bool:
 
 
 def _is_instruction_line(line: str) -> bool:
-    return line.rstrip().endswith(":")
+    """A line ending with ``:``. ``Label: `` with trailing blanks is an empty field, not an instruction."""
+    return line.endswith(":")
 
 
 def _short_or_single(body: str) -> bool:
     return bool(body) and ("\n\n" not in body or len(body) <= TEXT_MAX_MULTI_PARAGRAPH_CHARS)
 
 
-def parse_single_text(prompt: str) -> TextPrompt | None:
-    """Split a prompt into an instruction header (>= 200 characters) and one short passage, or None.
+_USER_LABEL = "[User]\n"
+_LATER_TURN_LABELS = ("\n\n[Assistant]\n", "\n\n[Tool Output]\n")
 
-    The split is the last instruction line followed by a non-empty passage; when requests are merged it moves back
-    to the last instruction line all of them share, so a passage line ending with ``:`` stays in the passage.
+
+def _last_user_start(prompt: str) -> int | None:
+    """Offset of the last user message's text when that message ends the prompt, else None."""
+    pos = prompt.rfind(_USER_LABEL)
+    while pos > 0 and not prompt.startswith("\n\n", pos - 2):
+        pos = prompt.rfind(_USER_LABEL, 0, pos)
+    if pos < 0:
+        return None
+    start = pos + len(_USER_LABEL)
+    if any(label in prompt[start:] for label in _LATER_TURN_LABELS):
+        return None
+    return start
+
+
+def parse_single_text(prompt: str) -> TextPrompt | None:
+    """Split the last user message into an instruction header and one short passage, or None.
+
+    The header ends at the first instruction line inside the last user message at which the prompt up to that line
+    reaches TEXT_MIN_HEADER_CHARS; nothing after it is searched, so colon lines inside the passage stay there.
     """
-    lines = (prompt or "").split("\n")
-    for idx in range(len(lines) - 2, -1, -1):
-        if not _is_instruction_line(lines[idx]):
+    text = prompt or ""
+    start = _last_user_start(text)
+    if start is None:
+        return None
+    lines = text.split("\n")
+    user_start = text.count("\n", 0, start)
+    for idx in range(user_start, len(lines) - 1):
+        if not _is_instruction_line(lines[idx]) or len("\n".join(lines[:idx + 1])) < TEXT_MIN_HEADER_CHARS:
             continue
         body = "\n".join(lines[idx + 1:]).strip()
-        if not body:
-            continue
-        if len("\n".join(lines[:idx + 1])) < TEXT_MIN_HEADER_CHARS or not _short_or_single(body):
+        if not _short_or_single(body):
             return None
-        return TextPrompt(lines, idx + 1)
+        return TextPrompt(lines, user_start, idx + 1)
     return None
 
 
@@ -157,46 +188,66 @@ def _renumber(items_by_request: list[list[dict[str, Any]]]) -> tuple[list[dict[s
     return merged, owners
 
 
+def _unshared(common: list[str], lines: list[str]) -> list[int] | None:
+    """Indices of the non-blank lines outside ``common``, or None when ``common`` does not align with ``lines``."""
+    positions = _matched_positions(common, lines)
+    if len(positions) != len(common):
+        return None
+    shared = set(positions)
+    return [pos for pos, line in enumerate(lines) if pos not in shared and line.strip()]
+
+
 def _array_plan(shapes: list[ArrayPrompt]) -> _Plan | None:
     heads = [shape.prefix.rstrip().split("\n") for shape in shapes]
     common = _common_lines(heads)
     if not _shares_enough(common, heads):
         return None
+    items_by_request: list[list[dict[str, Any]]] = []
+    with_context: list[bool] = []
+    for shape, head in zip(shapes, heads):
+        unshared = _unshared(common, head)
+        if unshared is None:
+            return None
+        items = shape.items
+        if unshared:
+            if any("context" in item for item in items):
+                return None
+            context = "\n".join(head[pos] for pos in unshared)
+            items = [{**item, "context": context} for item in items]
+        items_by_request.append(items)
+        with_context.append(bool(unshared))
     first = shapes[0].prefix
     sep = first[len(first.rstrip()):] or "\n"
-    merged, owners = _renumber([shape.items for shape in shapes])
-    return _Plan("\n".join(common) + sep + json.dumps(merged, ensure_ascii=False), owners)
+    lines = list(common) + ([ARRAY_CONTEXT_NOTE] if any(with_context) else [])
+    merged, owners = _renumber(items_by_request)
+    prompt = "\n".join(lines) + sep + json.dumps(merged, ensure_ascii=False)
+    return _Plan(prompt, owners, [item["input"] for item in merged], with_context)
 
 
 def _text_plan(shapes: list[TextPrompt]) -> _Plan | None:
-    common = _common_lines([shape.lines[:shape.header_end] for shape in shapes])
-    last = next((k for k in range(len(common) - 1, -1, -1) if _is_instruction_line(common[k])), None)
-    if last is None:
+    heads = [shape.lines[:shape.header_end] for shape in shapes]
+    common = _common_lines(heads)
+    anchors = {head[-1] for head in heads}
+    if len(anchors) != 1 or not common or common[-1] not in anchors or not _shares_enough(common, heads):
         return None
-    header = common[:last + 1]
     items: list[list[dict[str, Any]]] = []
-    heads: list[list[str]] = []
-    for shape in shapes:
-        positions = _matched_positions(header, shape.lines[:shape.header_end])
-        if not positions:
+    for shape, head in zip(shapes, heads):
+        unshared = _unshared(common, head)
+        if unshared is None or (unshared and unshared[-1] == len(head) - 1):
             return None
-        split = positions[-1] + 1
-        head = shape.lines[:split]
-        body = "\n".join(shape.lines[split:]).strip()
-        if len("\n".join(head)) < TEXT_MIN_HEADER_CHARS or not _short_or_single(body):
+        # Lines after an earlier instruction line in the user message may be passage text: do not merge.
+        first_instruction = next(
+            (pos for pos in range(shape.user_start, len(head) - 1) if _is_instruction_line(head[pos])), None
+        )
+        if first_instruction is not None and any(pos > first_instruction for pos in unshared):
             return None
-        shared = set(positions)
-        context = [line for pos, line in enumerate(head) if pos not in shared and line.strip()]
-        item: dict[str, Any] = {"id": 0, "input": body}
-        if context:
-            item["context"] = "\n".join(context)
+        item: dict[str, Any] = {"id": 0, "input": "\n".join(shape.lines[shape.header_end:]).strip()}
+        if unshared:
+            item["context"] = "\n".join(head[pos] for pos in unshared)
         items.append([item])
-        heads.append(head)
-    if not _shares_enough(header, heads):
-        return None
     merged, owners = _renumber(items)
-    prompt = "\n".join(header) + "\n" + json.dumps(merged, ensure_ascii=False) + "\n\n" + TEXT_REPLY_NOTE
-    return _Plan(prompt, owners)
+    prompt = "\n".join(common) + "\n" + json.dumps(merged, ensure_ascii=False) + "\n\n" + TEXT_REPLY_NOTE
+    return _Plan(prompt, owners, [item["input"] for item in merged], [False] * len(shapes))
 
 
 def _build_plan(kind: str, shapes: list[Any]) -> _Plan | None:
@@ -221,10 +272,13 @@ def split_coalesced_output(
     requests: int,
     *,
     plain_text: bool = False,
+    inputs: list[str] | None = None,
+    with_context: list[bool] | None = None,
 ) -> list[str] | None:
     """Split a merged reply back per request, or None unless every merged id is answered exactly once.
 
     Array requests get their own JSON array with their own ids; single-text requests get the stripped output.
+    An empty output for a non-empty input, or a canned error sentence, rejects the whole reply.
     """
     value = _reply_array(text)
     if value is None:
@@ -236,14 +290,18 @@ def split_coalesced_output(
         gid, out = item.get("id"), item.get("output")
         if type(gid) is not int or not 0 <= gid < len(owners) or gid in by_id or not isinstance(out, str):
             return None
-        if (plain_text and not out.strip()) or _is_refusal(out):
+        expects_text = plain_text or (inputs is not None and bool(inputs[gid].strip()))
+        if (expects_text and not out.strip()) or _is_refusal(out):
             return None
         by_id[gid] = item
     if len(by_id) != len(owners):
         return None
     parts: list[list[dict[str, Any]]] = [[] for _ in range(requests)]
     for gid, (idx, local_id) in enumerate(owners):
-        parts[idx].append({**by_id[gid], "id": local_id})
+        item = {**by_id[gid], "id": local_id}
+        if with_context is not None and with_context[idx]:
+            item.pop("context", None)
+        parts[idx].append(item)
     if plain_text:
         return [part[0]["output"].strip() for part in parts]
     return [json.dumps(part, ensure_ascii=False) for part in parts]
@@ -449,7 +507,14 @@ class BatchCoalescer:
 
         parts = None
         if not _is_canned_reply(res):
-            parts = split_coalesced_output(res.text, plan.owners, len(live), plain_text=group.kind == TEXT)
+            parts = split_coalesced_output(
+                res.text,
+                plan.owners,
+                len(live),
+                plain_text=group.kind == TEXT,
+                inputs=plan.inputs,
+                with_context=plan.with_context,
+            )
         if parts is None:
             for m in live:
                 m.resolve(_FALLBACK)

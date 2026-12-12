@@ -820,8 +820,33 @@ def _subpool_failover_eligible(exc: UpstreamError) -> bool:
     return exc.code in ("upstream_overloaded", "upstream_error") or exc.code in FAILOVER_ELIGIBLE_CODES
 
 
-def _untried_in_scope(service: Any, allowed_aliases: tuple[str, ...], tried: set[str]) -> bool:
-    return any(slot.alias not in tried for slot in service.scoped_slots(allowed_aliases))
+# After upstream pressure on a sub-pool these only mean "this account cannot help": skip it, keep the 429 contract.
+_SUBPOOL_SKIP_AFTER_PRESSURE = frozenset({"model_unavailable", "session_missing"})
+
+
+def _can_serve(slot: Any, model: str) -> bool:
+    state = slot.service.state
+    if state is SessionState.TRIPPED or state is SessionState.CLOSED:
+        return False
+    if state is SessionState.AWAITING_OPERATOR:
+        return bool(slot.psid)
+    return not model or slot.service.supports_model(model) is not False
+
+
+def _subpool_exclusions(service: Any, allowed_aliases: tuple[str, ...], tried: set[str], model: str) -> frozenset[str]:
+    """Accounts a sub-pool request must not try next: those it already tried, and, once it has tried one,
+    accounts that cannot serve the model."""
+    if not tried:
+        return frozenset()
+    return frozenset(tried) | {
+        slot.alias for slot in service.scoped_slots(allowed_aliases) if not _can_serve(slot, model)
+    }
+
+
+def _untried_in_scope(service: Any, allowed_aliases: tuple[str, ...], tried: set[str], model: str) -> bool:
+    return any(
+        slot.alias not in tried and _can_serve(slot, model) for slot in service.scoped_slots(allowed_aliases)
+    )
 
 
 def _scope_busy(service: Any, allowed_aliases: tuple[str, ...], model: str, diag: dict[str, Any] | None) -> UpstreamError:
@@ -892,7 +917,11 @@ async def run_generation(
         if batch_route:
             batch_options = {"batch": True}
             if subpool_route:
-                batch_options.update(bounded=True, exclude=frozenset(tried), deadline_at=deadline_at)
+                batch_options.update(
+                    bounded=True,
+                    exclude=_subpool_exclusions(service, allowed_aliases, tried, requested),
+                    deadline_at=deadline_at,
+                )
         used_alias, lease = await _acquire_attempt_slot(
             service,
             requested,
@@ -954,8 +983,11 @@ async def run_generation(
                             final_res = finalize_tools(
                                 GenerationResult(text, resolved, thoughts=thoughts, error_card=_output_error_card(output)), tools
                             )
+                    # A sub-pool does not retry a canned reply here: it moves on to an untried account below,
+                    # chosen by the scheduler like any other attempt.
                     if (
-                        not refusal_retry_used
+                        not subpool_route
+                        and not refusal_retry_used
                         and upstream_calls < _MAX_REFUSAL_RETRY_CALLS
                         and _is_canned_reply(final_res)
                     ):
@@ -967,8 +999,6 @@ async def run_generation(
                             # Retry on another healthy account; the refusing account gets no fault and no cooldown.
                             if diag is not None:
                                 diag["refusal_retry_from"] = used_alias
-                            if subpool_route:
-                                tried.add(used_alias)
                             pinned_alias = alt_alias
                             max_attempts += 1
                             continue
@@ -991,9 +1021,10 @@ async def run_generation(
                             _note_canned_reply(diag, final_res)
                             diag["refusal_unresolved"] = True
                     _note_stream_end(diag, stream_diag)
-                    # A canned reply on a scoped route is handled after the upstream operation closes; the
-                    # account did answer, so it gets neither a fault nor a success.
-                    if not (canned_is_busy and _is_canned_reply(final_res)):
+                    # A canned reply on a scoped route is neither a fault nor a success for the account. Unless
+                    # the caller keeps it, it is handled after the upstream operation closes.
+                    canned_reply = batch_route and _is_canned_reply(final_res)
+                    if not canned_reply:
                         if hasattr(service, "record_upstream_success"):
                             service.record_upstream_success(
                                 used_alias,
@@ -1002,26 +1033,29 @@ async def run_generation(
                             )
                         if pinned_route:
                             service.record_pinned_success(used_alias, lease_epoch=getattr(lease, "pinned_epoch", 0))
+                    if not canned_is_busy or not canned_reply:
                         if diag is not None:
                             diag["retry_after_s"] = None
                         return final_res
             finally:
                 _release_attempt_slot(service, lease)
         except UpstreamError as exc:
-            if subpool_route and _subpool_failover_eligible(exc):
-                err_code, http_status = error_numbers(exc)
-                service.record_subpool_fault(
-                    used_alias,
-                    exc.code,
-                    error_code=err_code,
-                    http_status=http_status,
-                    model=served_model if exc.code == "upstream_error" else requested,
-                )
+            skip_after_pressure = pressure_seen and exc.code in _SUBPOOL_SKIP_AFTER_PRESSURE
+            if subpool_route and (_subpool_failover_eligible(exc) or skip_after_pressure):
+                if not skip_after_pressure:
+                    err_code, http_status = error_numbers(exc)
+                    service.record_subpool_fault(
+                        used_alias,
+                        exc.code,
+                        error_code=err_code,
+                        http_status=http_status,
+                        model=served_model if exc.code == "upstream_error" else requested,
+                    )
                 tried.add(used_alias)
                 pressure_seen = pressure_seen or _is_upstream_pressure(exc)
                 if diag is not None:
                     diag["failover_from"] = used_alias
-                if attempt + 1 < max_attempts and _untried_in_scope(service, allowed_aliases, tried):
+                if attempt + 1 < max_attempts and _untried_in_scope(service, allowed_aliases, tried, requested):
                     pinned_alias = None
                     continue
                 if pressure_seen:
@@ -1120,7 +1154,7 @@ async def run_generation(
         # Reached only for a canned reply on a scoped route: try an untried account, else answer 429.
         tried.add(used_alias)
         pressure_seen = True
-        if subpool_route and attempt + 1 < max_attempts and _untried_in_scope(service, allowed_aliases, tried):
+        if subpool_route and attempt + 1 < max_attempts and _untried_in_scope(service, allowed_aliases, tried, requested):
             pinned_alias = None
             continue
         raise _scope_busy(service, allowed_aliases, requested, diag)

@@ -930,12 +930,7 @@ class AccountPool:
         batch_gap = self.batch_min_interval_s if batch else 0.0
 
         def dispatch_at(slot: AccountSlot) -> float:
-            at = self.slot_earliest_dispatch_at(slot)
-            if batch_gap > 0.0:
-                svc = slot.service
-                if getattr(svc, "_has_dispatched", False) or svc.last_dispatch_at > 0.0:
-                    at = max(at, svc.last_dispatch_at + batch_gap)
-            return at
+            return self.batch_dispatch_at(slot) if batch else self.slot_earliest_dispatch_at(slot)
 
         def hold_for_interactive(slots: list[AccountSlot]) -> None:
             nonlocal interactive_hold
@@ -1229,7 +1224,9 @@ class AccountPool:
                     slice_s = min(slice_s, _DISCONNECT_POLL_S)
                 slice_s = max(0.005, slice_s)
                 if not batch:
-                    hold_for_interactive(uncooled_serving)
+                    # Hold every serving account, cooling ones included, so a batch request cannot take one the
+                    # moment its cooldown ends.
+                    hold_for_interactive(active_serving)
 
                 wait_ev = asyncio.Event()
                 self._sched_waiters.append(wait_ev)
@@ -1551,11 +1548,19 @@ class AccountPool:
             self.last_notice = f"{slot.alias} 上游 1095，冷却 {int(cool_s)}s"
         self._notify_scheduler()
 
+    def batch_dispatch_at(self, slot: AccountSlot) -> float:
+        """Earliest background batch dispatch on a slot: its own pacing plus ``batch_min_interval_s``."""
+        at = self.slot_earliest_dispatch_at(slot)
+        svc = slot.service
+        if self.batch_min_interval_s > 0.0 and (getattr(svc, "_has_dispatched", False) or svc.last_dispatch_at > 0.0):
+            at = max(at, svc.last_dispatch_at + self.batch_min_interval_s)
+        return at
+
     def subpool_retry_after_s(self, allowed_aliases: tuple[str, ...], *, model: str = "") -> int:
-        """Retry-After (1..60s) for an exhausted sub-pool: when its first account is ready again."""
+        """Retry-After (1..60s) for an exhausted scope: when its first account can take batch traffic again."""
         now = time.monotonic()
         waits = [
-            max(slot.effective_cooldown_until(model), self.slot_earliest_dispatch_at(slot)) - now
+            max(slot.effective_cooldown_until(model), self.batch_dispatch_at(slot)) - now
             for slot in self.scoped_slots(allowed_aliases)
         ]
         waits = [w for w in waits if w > 0.0]

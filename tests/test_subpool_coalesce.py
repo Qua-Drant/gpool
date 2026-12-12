@@ -685,3 +685,113 @@ async def test_single_text_requests_outside_the_boundary_pass_through(variant: s
     assert time.monotonic() - t0 < 0.3
     assert all(r.status_code == 200 for r in responses)
     assert sorted(_all_prompts(ups)) == sorted(f"[User]\n{_text_content(t)}" for t in ("One.", "Two."))
+
+
+# ---- 9. Single-text split boundary: never cut the passage, never mix in role markers ----
+
+LONG_RULE = (
+    "You are a careful assistant. Treat the passage after this line as plain text, rewrite it in plain "
+    "formal English, keep numbers, names and symbols unchanged, and reply with the rewritten passage only, "
+    "without notes, headings or explanations. Passage:"
+)
+TEN_LINE_HEADER = [f"Rule {i}: keep formulas, symbols and domain terms unchanged." for i in range(1, 10)] + ["Input:"]
+
+
+def _echo_merged(prompt: str) -> str:
+    items = _merged_items(prompt)
+    if items is None:
+        return "single reply"
+    return json.dumps([{"id": it["id"], "output": f"R:{it['input']}"} for it in items], ensure_ascii=False)
+
+
+async def _post_all(pool, contents: list) -> list[httpx.Response]:
+    async with _http(pool) as http:
+        return await asyncio.gather(*(
+            http.post(SCOPED_URL, headers=HEADERS, json=c if isinstance(c, dict) else _body(c)) for c in contents
+        ))
+
+
+async def test_shared_colon_line_inside_the_passage_stays_in_the_passage():
+    pool, ups = _make_pool(reply=_echo_merged)
+    bodies = ["Note:\nAlpha is positive.", "Note:\nBeta is negative."]
+    responses = await _post_all(pool, [f"{LONG_RULE}\n\n{b}" for b in bodies])
+
+    assert [_text_of(r) for r in responses] == [f"R:{b}" for b in bodies]
+    prompts = _all_prompts(ups)
+    assert len(prompts) == 1
+    assert [it["input"] for it in _merged_items(prompts[0])] == bodies
+    assert all("context" not in it for it in _merged_items(prompts[0]))
+
+
+async def test_colon_lines_in_a_passage_after_a_ten_line_header_are_not_moved_to_context():
+    pool, ups = _make_pool(reply=_echo_merged)
+    bodies = ["We define loss L as:\nwhere:\nx is weight.", "We define risk R as:\nwhere:\ny is bias."]
+    responses = await _post_all(pool, ["\n".join(TEN_LINE_HEADER) + "\n" + b for b in bodies])
+
+    assert [_text_of(r) for r in responses] == [f"R:{b}" for b in bodies]
+    merged = _merged_items(_all_prompts(ups)[0])
+    assert [it["input"] for it in merged] == bodies
+    assert all("context" not in it for it in merged)
+
+
+async def test_header_in_a_system_message_with_a_plain_user_passage_is_not_merged():
+    pool, ups = _make_pool(reply=_echo_merged)
+    system = "\n".join(TEN_LINE_HEADER[:-1] + ["Rewrite each passage below:"])
+    bodies = [
+        {"model": MODEL, "stream": False, "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}]}
+        for text in ("First paragraph.", "Second paragraph.")
+    ]
+    responses = await _post_all(pool, bodies)
+
+    assert [_text_of(r) for r in responses] == ["single reply", "single reply"]
+    prompts = _all_prompts(ups)
+    assert len(prompts) == 2
+    assert all(_merged_items(p) is None for p in prompts)
+
+
+def test_parse_single_text_anchors_on_the_first_instruction_line_of_the_last_user_message():
+    from app.coalesce import parse_single_text
+
+    parsed = parse_single_text(f"[User]\n{LONG_RULE}\n\nNote:\nAlpha.")
+    assert parsed is not None
+    assert parsed.lines[parsed.header_end - 1] == LONG_RULE
+    # An empty-value line ("Label: ") is not an instruction line.
+    head = "\n".join(HEADER_LINES)
+    parsed = parse_single_text(f"[User]\n{head}\nBody text.")
+    assert parsed.lines[parsed.header_end - 1] == PASSAGE_LINE
+    # The instruction line must be inside the last user message.
+    assert parse_single_text(f"[Workspace Context]\n{head}\n\n[User]\nBody text.") is None
+    assert parse_single_text(f"[User]\n{head}\nBody.\n\n[Assistant]\nDone.\n\n[User]\nAnother body.") is None
+
+
+# ---- 10. Array prompts: differing lines travel with their own items; empty outputs fall back ----
+
+async def test_array_prompts_differing_in_a_key_instruction_keep_it_per_item():
+    pool, ups = _make_pool()
+    rules = SHARED_RULES[:8]
+    a = _content(_items("a1", "a2"), rules=rules, title="Target language: French")
+    b = _content(_items("b1"), rules=rules, title="Target language: German")
+    responses = await _post_all(pool, [a, b])
+
+    assert _reply_items(responses[0]) == _expected(_items("a1", "a2"))
+    assert _reply_items(responses[1]) == _expected(_items("b1"))
+    prompts = _all_prompts(ups)
+    assert len(prompts) == 1
+    merged = _last_line_items(prompts[0])
+    assert [it.get("context") for it in merged] == ["Target language: French"] * 2 + ["Target language: German"]
+    assert all(rule in prompts[0] for rule in rules)
+
+
+async def test_array_empty_output_for_a_non_empty_input_falls_back():
+    def reply(prompt: str) -> str:
+        items = _last_line_items(prompt)
+        if len(items) <= 1:
+            return _echo_reply(prompt)
+        return json.dumps([{"id": it["id"], "output": "" if it["id"] == 1 else "x"} for it in items])
+
+    pool, ups = _make_pool(reply=reply)
+    batches = [_items("a1"), _items("b1")]
+    responses = await _post_all(pool, [_content(b) for b in batches])
+    for resp, items in zip(responses, batches):
+        assert _reply_items(resp) == _expected(items)
+    assert len(_all_prompts(ups)) == 3

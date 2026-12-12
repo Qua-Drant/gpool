@@ -343,3 +343,92 @@ async def test_subpool_1095_ladder_survives_across_requests_until_a_success():
     assert 40 <= slot.service.cooldown_remaining_s() <= 45
     assert _clean(pool.get_slot("alt2"))
     assert _clean(pool.get_slot("main"))
+
+
+# ---- 4. Canned-reply retries, success bookkeeping, model support and Retry-After on sub-pools ----
+
+CANNED = "I seem to be encountering an error. Can I try something else for you?"
+
+
+async def test_subpool_canned_reply_moves_on_to_an_untried_account():
+    pool, ups = _make_pool({"alt1": [APIError("boom", error_code=1037)], "alt2": [CANNED]})
+    async with _http(pool) as http:
+        resp = await http.post("/a/alt1,alt2,alt3/v1/chat/completions", headers=HEADERS, json=_body())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["choices"][0]["message"]["content"] == "ok-alt3"
+    assert [ups[a].calls for a in ("alt1", "alt2", "alt3")] == [1, 1, 1]
+
+
+async def test_subpool_canned_reply_retry_honors_the_batch_interval():
+    pool, ups = _make_pool({"alt1": [CANNED]}, batch_min_interval_s=10.0, queue_timeout_s=0.2)
+    busy = pool.get_slot("alt2").service
+    busy.last_dispatch_at = time.monotonic()
+    busy._has_dispatched = True
+    async with _http(pool) as http:
+        resp = await http.post("/a/alt1,alt2,alt3/v1/chat/completions", headers=HEADERS, json=_body())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["choices"][0]["message"]["content"] == "ok-alt3"
+    assert [ups[a].calls for a in ("alt1", "alt2", "alt3")] == [1, 0, 1]
+
+
+async def test_kept_canned_reply_never_counts_as_a_subpool_success():
+    pool, _ = _make_pool({"alt1": [CANNED] * 3, "alt2": [CANNED] * 3})
+    for alias in ("alt1", "alt2"):
+        slot = pool.get_slot(alias)
+        slot.consecutive_upstream_errors = 3
+        slot.last_error = "upstream_error(1095)"
+    res = await run_generation(pool, MODEL, _bundle(), _tools(), allowed_aliases=("alt1", "alt2"), keep_canned_reply=True)
+    assert res.text == CANNED
+    assert [pool.get_slot(a).consecutive_upstream_errors for a in ("alt1", "alt2")] == [3, 3]
+    assert pool.get_slot("alt1").last_error == "upstream_error(1095)"
+
+
+async def test_kept_canned_reply_never_restores_single_account_concurrency():
+    pool, _ = _make_pool({"alt1": [CANNED] * 3}, per_account_concurrency=4)
+    slot = pool.get_slot("alt1")
+    slot.pinned_limit, slot.pinned_pauses, slot.pinned_successes = 1, 2, 2
+    res = await run_generation(pool, MODEL, _bundle(), _tools(), allowed_aliases=("alt1",), keep_canned_reply=True)
+    assert res.text == CANNED
+    assert (slot.pinned_limit, slot.pinned_pauses, slot.pinned_successes) == (1, 2, 2)
+
+
+async def test_subpool_pressure_then_account_without_the_model_is_still_429():
+    pool, ups = _make_pool({"alt1": [_busy_1095()]})
+    ups["alt2"]._models = [m for m in ups["alt2"]._models if m.model_name != MODEL]
+    async with _http(pool) as http:
+        resp = await http.post("/a/alt1,alt2/v1/chat/completions", headers=HEADERS, json=_body())
+    _assert_429(resp, "upstream_busy")
+    assert [ups[a].calls for a in ("alt1", "alt2")] == [1, 0]
+
+
+async def test_interactive_request_beats_queued_batch_when_a_cooldown_ends():
+    pool, _ = _make_pool(per_account_concurrency=1, queue_timeout_s=3.0, reserved_accounts=("alt1", "alt2", "alt3"))
+    main = pool.get_slot("main").service
+    main.cooldown_until = time.monotonic() + 0.25
+    main.cooldown_reason = "503 过载"
+    order: list[str] = []
+
+    async def batch() -> None:
+        await pool.acquire_slot(model=MODEL, allowed_aliases=("main",), pinned=True, batch=True)
+        order.append("batch")
+
+    async def interactive() -> None:
+        await pool.acquire_slot(model=MODEL)
+        order.append("interactive")
+
+    tb = asyncio.create_task(batch())
+    await asyncio.sleep(0.05)
+    ti = asyncio.create_task(interactive())
+    await asyncio.wait_for(ti, 1.0)
+    assert order == ["interactive"]
+    tb.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tb
+
+
+async def test_exhausted_subpool_retry_after_includes_the_batch_interval():
+    pool, _ = _make_pool({"alt1": [CANNED] * 3, "alt2": [CANNED] * 3}, batch_min_interval_s=30.0)
+    async with _http(pool) as http:
+        resp = await http.post("/a/alt1,alt2/v1/chat/completions", headers=HEADERS, json=_body())
+    retry_after = _assert_429(resp, "upstream_busy")
+    assert 25 <= retry_after <= 30
