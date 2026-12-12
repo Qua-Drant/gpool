@@ -12,6 +12,12 @@
 
 $ErrorActionPreference = "Stop"
 
+# 从 PowerShell 7 启动 Windows PowerShell 5.1 时会继承带 PS7 模块目录的 PSModulePath，
+# 自动加载 ConvertTo-SecureString 会命中不兼容的 PS7 安全模块；此处显式加载 5.1 自带版本。
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security') -ErrorAction Stop
+}
+
 $PortExplicit = $PSBoundParameters.ContainsKey("Port")
 if ($PortExplicit -and ($Port -lt 1024 -or $Port -gt 65535)) {
     throw "端口必须在 1024..65535 之间（当前: $Port）。"
@@ -53,6 +59,44 @@ function Test-GPoolReparsePoint([string] $Path) {
     return [bool]($attrs -band [System.IO.FileAttributes]::ReparsePoint)
 }
 
+function Resolve-GPoolFullPath([string] $Path) {
+    # 按 PowerShell 当前位置（而非进程当前目录）把相对路径规范化为绝对文件系统路径。
+    if (-not $Path) { return "" }
+    try {
+        return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    } catch {
+        throw "无法解析路径：$Path（$($_.Exception.Message)）"
+    }
+}
+
+function Test-GPoolNearestExistingDirReparse([string] $Dir) {
+    # 待创建目录链上最近的已存在父目录若为符号链接/重解析点则返回 $true，避免 New-Item 穿行联接。
+    $cur = $Dir
+    while ($cur) {
+        if (Test-Path -LiteralPath $cur) { return (Test-GPoolReparsePoint $cur) }
+        $parent = Split-Path -Parent $cur
+        if ($parent -eq $cur) { break }
+        $cur = $parent
+    }
+    return $false
+}
+
+function Write-GPoolTempThenMove([string] $TempPath, [string] $Path, [string] $Text) {
+    # 先写临时文件再替换目标（UTF-8 无 BOM）；任一步失败都删除临时文件，避免残留含敏感内容的临时文件。
+    try {
+        [System.IO.File]::WriteAllText($TempPath, $Text, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $TempPath -Destination $Path -Force -ErrorAction Stop
+    } catch {
+        $err = $_
+        try {
+            if ((-not (Test-GPoolReparsePoint $TempPath)) -and (Test-Path -LiteralPath $TempPath -PathType Leaf)) {
+                Remove-Item -LiteralPath $TempPath -Force -Confirm:$false -ErrorAction SilentlyContinue
+            }
+        } catch {}
+        throw $err
+    }
+}
+
 function Test-GPoolPortValue($Value) {
     if ($null -eq $Value) { return $false }
     if (-not (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [int16]))) { return $false }
@@ -81,6 +125,7 @@ function Format-GPoolProxyDisplay([string] $Url) {
 function Read-GPoolConfig([string] $Path, [int] $MaxBytes = 65536) {
     $result = @{}
     if (-not $Path) { return $result }
+    $Path = Resolve-GPoolFullPath $Path
     $dir = Split-Path -Parent $Path
     if ((Test-GPoolReparsePoint $dir) -or (Test-GPoolReparsePoint $Path)) {
         Write-Host "[提示] 已忽略 .sessions\config.json：目标或其目录为符号链接/重解析点。" -ForegroundColor Yellow
@@ -116,8 +161,10 @@ function Read-GPoolConfig([string] $Path, [int] $MaxBytes = 65536) {
 
 function Write-GPoolConfig([string] $Path, [hashtable] $Config, [int] $MaxBytes = 65536) {
     # 白名单写入：仅保存 proxy / port / proxy_prompt_dismissed 三项非敏感偏好，绝不写入 Token 或 Cookie。
+    if (-not $Path) { throw "未指定 .sessions\config.json 路径。" }
+    $Path = Resolve-GPoolFullPath $Path
     $dir = Split-Path -Parent $Path
-    if ((Test-GPoolReparsePoint $dir) -or (Test-GPoolReparsePoint $Path)) {
+    if ((Test-GPoolReparsePoint $dir) -or (Test-GPoolReparsePoint $Path) -or (Test-GPoolNearestExistingDirReparse $dir)) {
         throw "拒绝写入 .sessions\config.json：目标或其目录为符号链接/重解析点。"
     }
     if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
@@ -140,8 +187,7 @@ function Write-GPoolConfig([string] $Path, [hashtable] $Config, [int] $MaxBytes 
     if ($json.Length -gt $MaxBytes) { throw "配置内容超过 $MaxBytes 字节上限，已拒绝写入。" }
     $tmp = "$Path.tmp"
     if (Test-GPoolReparsePoint $tmp) { throw "拒绝写入 .sessions\config.json：临时文件为符号链接/重解析点。" }
-    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    Write-GPoolTempThenMove -TempPath $tmp -Path $Path -Text $json
 }
 
 function Resolve-GPoolPort([bool] $Explicit, [int] $CliPort, [hashtable] $Config, [int] $Default = 48963) {
@@ -260,22 +306,27 @@ function Get-GPoolJsonObjectProperty($Object, [string] $Name) {
 
 function Get-GPoolOpenCodeConfigPath {
     if ($env:GPOOL_OPENCODE_CONFIG -and $env:GPOOL_OPENCODE_CONFIG.Trim()) {
-        return $env:GPOOL_OPENCODE_CONFIG.Trim()
+        return (Resolve-GPoolFullPath $env:GPOOL_OPENCODE_CONFIG.Trim())
     }
-    return (Join-Path $HOME ".config\opencode\opencode.json")
+    return (Resolve-GPoolFullPath (Join-Path $HOME ".config\opencode\opencode.json"))
 }
 
 function Test-GPoolOpenCodeHasProvider([string] $Path) {
-    # 返回 $true 表示无需（或不宜）再询问：已含 gemini-web，或文件不可安全解析。
+    # 返回 $true 表示无需（或不宜）再询问：已含 gemini-web（v2 providers 或 1.x 单数 provider），或文件不可安全解析。
     try {
+        $Path = Resolve-GPoolFullPath $Path
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
         if (Test-GPoolReparsePoint $Path) { return $true }
         $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
         $root = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
         if ($null -eq $root -or -not ($root -is [System.Management.Automation.PSCustomObject])) { return $true }
-        $prov = $root.PSObject.Properties["providers"]
-        if (-not $prov -or $null -eq $prov.Value) { return $false }
-        return [bool] ($prov.Value.PSObject.Properties["gemini-web"])
+        foreach ($key in @("providers", "provider")) {
+            $prov = $root.PSObject.Properties[$key]
+            if (-not $prov -or $null -eq $prov.Value) { continue }
+            if (-not ($prov.Value -is [System.Management.Automation.PSCustomObject])) { continue }
+            if ($prov.Value.PSObject.Properties["gemini-web"]) { return $true }
+        }
+        return $false
     } catch {
         return $true
     }
@@ -286,9 +337,13 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
     if (-not $Path) { throw "未指定 OpenCode 配置文件路径。" }
     if ($Token -cnotmatch '^[0-9a-f]{64}$') { throw "本机 API Token 格式无效，已中止写入 OpenCode 配置。" }
     if ($Port -lt 1024 -or $Port -gt 65535) { throw "端口必须在 1024..65535 之间。" }
+    $Path = Resolve-GPoolFullPath $Path
     $dir = Split-Path -Parent $Path
     if ((Test-GPoolReparsePoint $Path) -or ($dir -and (Test-GPoolReparsePoint $dir))) {
         throw "拒绝写入 OpenCode 配置：$Path 或其所在目录为符号链接/重解析点。"
+    }
+    if ($dir -and (Test-GPoolNearestExistingDirReparse $dir)) {
+        throw "拒绝写入 OpenCode 配置：$Path 的待创建目录位于符号链接/重解析点之下，已中止且未做任何修改。"
     }
 
     $exists = Test-Path -LiteralPath $Path
@@ -308,6 +363,12 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
         }
     } else {
         $root = New-Object PSObject
+    }
+
+    if ($root.PSObject.Properties["provider"] -and -not $root.PSObject.Properties["providers"]) {
+        throw ("检测到 OpenCode 1.x 旧版单数 `"provider`" 配置结构（$Path），为避免写入不兼容字段已中止且未做任何修改。" +
+            "请手动在 `"provider`" 下添加 `"gemini-web`"：npm 填 `"@ai-sdk/openai-compatible`"，" +
+            "options.baseURL 填 http://127.0.0.1:$Port/v1，options.apiKey 填本机 Token（可用 .\gpool -CopyToken 静默复制）。")
     }
 
     $providers = Get-GPoolJsonObjectProperty $root "providers"
@@ -364,8 +425,7 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
     }
     $tmp = "$Path.gpool.tmp"
     if (Test-GPoolReparsePoint $tmp) { throw "拒绝写入：临时文件 $tmp 为符号链接/重解析点。" }
-    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $tmp -Destination $Path -Force
+    Write-GPoolTempThenMove -TempPath $tmp -Path $Path -Text $json
     return @{ Path = $Path; Backup = $backup; Created = (-not $exists) }
 }
 
@@ -458,6 +518,8 @@ if ($ShowToken) {
 }
 
 # -Proxy <url|direct>：保存/清除上游代理偏好（仅写入 .sessions\config.json 的非敏感字段）
+# 本次生效的代理只经 Start-PoolGateway 注入网关子进程环境，绝不修改当前 PowerShell 进程的 $env:GPOOL_PROXY。
+$CliProxy = ""
 if ($PSBoundParameters.ContainsKey("Proxy")) {
     $proxyArg = ""
     if ($null -ne $Proxy) { $proxyArg = $Proxy.Trim() }
@@ -476,7 +538,7 @@ if ($PSBoundParameters.ContainsKey("Proxy")) {
         $cfgEdit = Read-GPoolConfig -Path $ConfigFile -MaxBytes $ConfigMaxBytes
         $cfgEdit["proxy"] = $proxyArg
         Write-GPoolConfig -Path $ConfigFile -Config $cfgEdit -MaxBytes $ConfigMaxBytes
-        $env:GPOOL_PROXY = $proxyArg
+        $CliProxy = $proxyArg
         Write-Host "[已保存] 上游代理 $(Format-GPoolProxyDisplay $proxyArg) 已写入 .sessions\config.json，并用于本次运行。" -ForegroundColor Green
     } else {
         throw "-Proxy 仅支持 http / https / socks5 / socks5h 代理 URL（如 http://127.0.0.1:<PROXY_PORT>），或 direct / none 清除已保存的代理。"
@@ -602,10 +664,13 @@ try {
 
 Ensure-SessionsDir
 
-# 代理优先级：进程已有代理环境变量 > .sessions\config.json 合法 proxy > 直连
-$ProxyChoice = Resolve-GPoolProxy -EnvProxy (Get-GPoolEnvProxy) -Config $GPoolConfig
+# 代理优先级：本次 -Proxy <url> > 进程已有代理环境变量 > .sessions\config.json 合法 proxy > 直连
+if ($CliProxy) {
+    $ProxyChoice = @{ Source = "cli"; Url = $CliProxy }
+} else {
+    $ProxyChoice = Resolve-GPoolProxy -EnvProxy (Get-GPoolEnvProxy) -Config $GPoolConfig
+}
 if ($ProxyChoice.Source -eq "config") {
-    $env:GPOOL_PROXY = $ProxyChoice.Url
     Write-Host "[代理] 已启用 .sessions\config.json 中保存的上游代理 $(Format-GPoolProxyDisplay $ProxyChoice.Url)（可用 -Proxy direct 清除）。" -ForegroundColor DarkCyan
 }
 
@@ -766,7 +831,6 @@ function Invoke-SystemProxyOffer([string] $SystemProxy, [bool] $FirstRun) {
     if ($yes) {
         $cfgEdit["proxy"] = $SystemProxy
         Write-GPoolConfig -Path $ConfigFile -Config $cfgEdit -MaxBytes $ConfigMaxBytes
-        $env:GPOOL_PROXY = $SystemProxy
         Write-Host "[已保存] 上游代理 $shown 已写入 .sessions\config.json（可用 -Proxy direct 清除）。" -ForegroundColor Green
         return $true
     }
@@ -804,7 +868,7 @@ function Invoke-OpenCodeFirstAccountOffer {
     }
 }
 
-function Start-PoolGateway([array] $AccountsList, [string] $ActiveAlias) {
+function Start-PoolGateway([array] $AccountsList, [string] $ActiveAlias, [string] $ProxyUrl = "") {
     $payloadObj = @{
         token         = $ApiToken
         active        = $ActiveAlias
@@ -822,6 +886,10 @@ function Start-PoolGateway([array] $AccountsList, [string] $ActiveAlias) {
     $psi.WorkingDirectory = $PoolRoot
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
+    if ($ProxyUrl) {
+        # 仅对网关子进程生效（GPOOL_PROXY 优先级最高），不污染调用方 PowerShell 会话。
+        $psi.EnvironmentVariables["GPOOL_PROXY"] = $ProxyUrl
+    }
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.StandardInput.WriteLine($payload)
@@ -882,7 +950,7 @@ while ($true) {
     Show-GPoolBanner "正在激活槽位: $activeAlias (共 $($accounts.Count) 个)"
     Write-Host "[启动中] 正在以 [$activeAlias] 激活 Gemini Web Pool（备用号按需惰性激活）..." -ForegroundColor Cyan
     Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
-    $code = Start-PoolGateway -AccountsList $accounts -ActiveAlias $activeAlias
+    $code = Start-PoolGateway -AccountsList $accounts -ActiveAlias $activeAlias -ProxyUrl $ProxyChoice.Url
 
     if ($code -eq 0) {
         Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
