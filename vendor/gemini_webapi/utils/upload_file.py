@@ -2,17 +2,19 @@
 # AGPL-3.0 §5(a) summary: Replaced path-based file upload helper with a fail-closed PermissionError stub.
 # Modified 2026-12-11: removed unused _generate_random_name and parse_file_name helpers; added zero-disk
 # pure-bytes upload_file_bytes using curl_cffi.CurlMime over restricted SessionTransport without cookies.
+# Modified 2026-12-12: replaced generic check_response with cookieless upload response validation allowing
+# plain-text handles under text/html while rejecting HTML/verification bodies; catch curl_cffi Timeout.
 import io
 from pathlib import Path
 
 from curl_cffi import CurlMime
 from curl_cffi.requests import AsyncSession
-from curl_cffi.requests.exceptions import ReadTimeout, RequestException
+from curl_cffi.requests.exceptions import RequestException, Timeout
 
 from gemini_webapi.constants import DEFAULT_PUSH_ID, Endpoint, Headers
-from gemini_webapi.exceptions import APIError, TimeoutError
+from gemini_webapi.exceptions import APIError, TemporarilyBlockedError, TimeoutError
 
-from .local_transport import SessionTransport, check_response
+from .local_transport import SessionTransport, _HTML_START, _VERIFICATION
 
 _ALLOWED_UPLOAD_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 
@@ -77,20 +79,31 @@ async def upload_file_bytes(
                 },
                 multipart=mime,
             )
-        except ReadTimeout:
+        except Timeout:
             raise TimeoutError("The request timed out while uploading image data.") from None
         except RequestException:
             raise APIError("Image upload request failed.") from None
     finally:
         mime.close()
 
-    check_response(response)
-    if response.status_code != 200:
+    status = response.status_code
+    if status == 429:
+        raise TemporarilyBlockedError("Google rate-limited the image upload request.")
+    if status != 200:
         raise APIError(
-            f"Image upload failed with HTTP {response.status_code}.",
-            status_code=response.status_code,
+            f"Image upload failed with HTTP {status}.",
+            status_code=status,
         )
-    handle = (response.text or "").strip()
-    if not handle:
-        raise APIError("Image upload returned an empty handle.", status_code=response.status_code)
+    raw_text = response.text or ""
+    if _HTML_START.match(raw_text) or _VERIFICATION.search(raw_text):
+        raise APIError(
+            "Image upload returned an HTML or verification page instead of a handle.",
+            status_code=status,
+        )
+    handle = raw_text.strip()
+    if not handle or any(ch in handle for ch in ("\r", "\n", "\x00", "<")):
+        raise APIError(
+            "Image upload returned an invalid or empty handle.",
+            status_code=status,
+        )
     return handle

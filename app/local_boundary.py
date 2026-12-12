@@ -17,12 +17,6 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGES_PER_REQUEST = 4
 _MAX_IMAGE_B64_LEN = ((MAX_IMAGE_BYTES + 2) // 3) * 4
 ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
-IMAGE_MIME_EXTENSIONS = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-}
 MAX_TOOLS = 128
 NAME = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 CONTENT_TYPE = re.compile(r"^application/json(?:\s*;.*)?$", re.I)

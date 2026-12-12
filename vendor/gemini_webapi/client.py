@@ -6,7 +6,8 @@
 # isolation (inner[68]=2, model header [7]=1) and bounded async GzXR5e (DELETE_CONVERSATION) cleanup on exit;
 # stream_diag exit reporting; Stage 2B thorough slimming; optional zero-disk pure-bytes images upload via
 # upload_file_bytes into StreamGenerate req_file_data while keeping path-based files fail-closed.
-# Modified 2026-12-12: Scoped inner[68]=2 and model_header[7]=1 strictly to field 49=40 (needs_temp_cleanup) temporary chats.
+# Modified 2026-12-12: Scoped inner[68]=2 and model_header[7]=1 strictly to field 49=40 (needs_temp_cleanup) temporary chats;
+# catch curl_cffi.requests.exceptions.Timeout instead of unused ReadTimeout.
 import asyncio
 import builtins
 import codecs
@@ -22,7 +23,7 @@ from typing import Any
 
 import orjson as json
 from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Response
-from curl_cffi.requests.exceptions import ReadTimeout
+from curl_cffi.requests.exceptions import Timeout
 
 from .constants import (
     ARTIFACTS_RE,
@@ -1189,7 +1190,7 @@ class GeminiClient:
                         f"Full raw response received (parsed into {len(_parsed_full)} parts)"
                     )
 
-        except ReadTimeout:
+        except Timeout:
             raise TimeoutError(
                 "The request timed out while waiting for Gemini to respond. "
                 "Try increasing the 'timeout' value when initializing GeminiClient."
@@ -1389,7 +1390,7 @@ class GeminiClient:
                 logger.debug(
                     f"HTTP Request: POST {Endpoint.BATCH_EXEC} [{response.status_code}] (HTTP/{format_http_version(response.http_version)})"
                 )
-        except ReadTimeout:
+        except Timeout:
             raise TimeoutError(
                 "The request timed out while waiting for Gemini to respond. "
                 "Try increasing the 'timeout' value when initializing GeminiClient."
