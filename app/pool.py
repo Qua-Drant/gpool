@@ -398,6 +398,7 @@ class AccountPool:
         batch_coalesce_ms: float = BATCH_COALESCE_DEFAULT_MS,
         batch_coalesce_max_chars: int = BATCH_COALESCE_DEFAULT_MAX_CHARS,
         batch_coalesce_max_items: int = BATCH_COALESCE_DEFAULT_MAX_ITEMS,
+        batch_text_anchor: str = "",
     ):
         self.fixture_port = fixture_port
         self.auto_failover = auto_failover
@@ -460,6 +461,8 @@ class AccountPool:
         self.batch_coalesce_ms = float(batch_coalesce_ms)
         self.batch_coalesce_max_chars = max(1, int(batch_coalesce_max_chars))
         self.batch_coalesce_max_items = max(1, int(batch_coalesce_max_items))
+        # Exact line that ends the instruction header of single-text requests ("" = heuristic split).
+        self.batch_text_anchor = batch_text_anchor.rstrip() if isinstance(batch_text_anchor, str) else ""
         self._reserved_fallback_warned = False
         self._sched_waiters: list[asyncio.Event] = []
         # Interactive requests queued per account: background batch requests leave these accounts to them.
@@ -2040,6 +2043,7 @@ class AccountPool:
             "failed_requests": self.failed_requests,
             "queued_requests": self._queued_total,
             "batch_min_interval_s": self.batch_min_interval_s,
+            "batch_text_anchor_set": bool(self.batch_text_anchor),
             "reserved_accounts": sorted(self.reserved_aliases),
             "error_rate": err_rate,
             "success_rate": succ_rate,

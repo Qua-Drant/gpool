@@ -795,3 +795,113 @@ async def test_array_empty_output_for_a_non_empty_input_falls_back():
     for resp, items in zip(responses, batches):
         assert _reply_items(resp) == _expected(items)
     assert len(_all_prompts(ups)) == 3
+
+
+# ---- 11. Exact anchor line for single-text requests (GPOOL_BATCH_TEXT_ANCHOR) ----
+
+ANCHOR = "Now rewrite the following text:"
+OUTER_WRAPPER = [
+    "You are a helpful text assistant working inside a document tool.",
+    "",
+    "Follow the task description below exactly, keep the formatting of the text, and reply with the result "
+    "only, without any preface, notes or explanations about what was changed or why it was changed. Input:",
+    "",
+]
+
+
+def _nested(body: str, hint: str = "Section hint: methods") -> str:
+    inner = [
+        "Rule A: keep numbers, units and dates unchanged.",
+        "Rule B: keep formulas, symbols and code identifiers unchanged.",
+        "Rule C: keep proper names in their original spelling.",
+        hint,
+        "Reply with the rewritten text only.",
+        ANCHOR,
+    ]
+    return "\n".join(OUTER_WRAPPER + inner) + "\n\n" + body
+
+
+async def test_anchor_line_splits_nested_prompts_and_sends_inner_rules_once():
+    pool, ups = _make_pool(reply=_echo_merged, batch_text_anchor=ANCHOR)
+    requests = [("First body text.", "Section hint: methods"), ("Second body text.", "Section hint: results")]
+    responses = await _post_all(pool, [_nested(b, h) for b, h in requests])
+
+    assert [_text_of(r) for r in responses] == [f"R:{b}" for b, _ in requests]
+    prompts = _all_prompts(ups)
+    assert len(prompts) == 1
+    assert prompts[0].count("Rule A: keep numbers") == 1
+    merged = _merged_items(prompts[0])
+    assert [it["input"] for it in merged] == [b for b, _ in requests]
+    assert [it.get("context") for it in merged] == [h for _, h in requests]
+
+
+async def test_anchor_mode_merges_a_long_single_paragraph_body():
+    pool, ups = _make_pool(reply=_echo_merged, batch_text_anchor=ANCHOR)
+    bodies = ["Alpha " * 250, "Beta " * 250]
+    responses = await _post_all(pool, [_nested(b.strip()) for b in bodies])
+    assert [_text_of(r) for r in responses] == [f"R:{b.strip()}" for b in bodies]
+    assert len(_all_prompts(ups)) == 1
+
+
+async def test_anchor_mode_keeps_colon_lines_and_repeated_anchor_in_the_passage():
+    pool, ups = _make_pool(reply=_echo_merged, batch_text_anchor=ANCHOR)
+    bodies = ["Note:\nAlpha is positive.", f"We define loss L as:\nwhere:\n{ANCHOR}\nx is weight."]
+    responses = await _post_all(pool, [_nested(b) for b in bodies])
+    assert [_text_of(r) for r in responses] == [f"R:{b}" for b in bodies]
+    merged = _merged_items(_all_prompts(ups)[0])
+    assert [it["input"] for it in merged] == bodies
+    assert all(it.get("context") == "Section hint: methods" or "context" not in it for it in merged)
+    assert all(ANCHOR not in (it.get("context") or "") for it in merged)
+
+
+async def test_anchor_mode_passes_through_when_the_anchor_is_missing_or_outside_the_user_message():
+    pool, ups = _make_pool(reply=_echo_merged, batch_text_anchor=ANCHOR, coalesce_ms=300.0)
+    system = "\n".join(OUTER_WRAPPER + ["Rule A: keep numbers unchanged.", ANCHOR])
+    contents = [
+        _text_content("Heuristic body one."),  # would merge without an anchor
+        _text_content("Heuristic body two."),
+        {"model": MODEL, "stream": False, "messages": [
+            {"role": "system", "content": system}, {"role": "user", "content": "Plain passage one."}]},
+        {"model": MODEL, "stream": False, "messages": [
+            {"role": "system", "content": system}, {"role": "user", "content": "Plain passage two."}]},
+    ]
+    t0 = time.monotonic()
+    responses = await _post_all(pool, contents)
+    assert time.monotonic() - t0 < 0.3  # not held in a window
+    assert [_text_of(r) for r in responses] == ["single reply"] * 4
+    prompts = _all_prompts(ups)
+    assert len(prompts) == 4
+    assert all(_merged_items(p) is None for p in prompts)
+
+
+def test_parse_single_text_with_anchor_uses_the_first_exact_anchor_line():
+    from app.coalesce import parse_single_text
+
+    prompt = "[User]\n" + _nested(f"Body start.\n{ANCHOR}   \nBody end.")
+    parsed = parse_single_text(prompt, anchor=ANCHOR + "  ")
+    assert parsed is not None
+    assert parsed.lines[parsed.header_end - 1] == ANCHOR
+    assert "\n".join(parsed.lines[parsed.header_end:]).strip() == f"Body start.\n{ANCHOR}   \nBody end."
+    assert parse_single_text("[User]\n" + _text_content("x"), anchor=ANCHOR) is None
+
+
+@pytest.mark.parametrize(("anchor", "expected"), [("", False), (ANCHOR, True)])
+async def test_status_reports_only_whether_an_anchor_is_set(anchor, expected):
+    pool, _ = _make_pool(batch_text_anchor=anchor)
+    async with _http(pool) as http:
+        resp = await http.get("/v1/status", headers=HEADERS)
+    assert resp.json()["batch_text_anchor_set"] is expected
+    assert ANCHOR not in resp.text
+
+
+def test_text_anchor_env_is_read_without_trailing_blanks(monkeypatch):
+    from gemini_webapi.constants import COOKIE_1PSID, COOKIE_1PSIDTS
+
+    from app.__main__ import _build_pool_from_payload
+
+    monkeypatch.setenv("GPOOL_BATCH_TEXT_ANCHOR", ANCHOR + "  ")
+    payload = {"accounts": [{"alias": "main", "cookie": json.dumps({COOKIE_1PSID: "p", COOKIE_1PSIDTS: "t"})}]}
+    pool, _ = _build_pool_from_payload(48963, payload)
+    assert pool.batch_text_anchor == ANCHOR
+    monkeypatch.delenv("GPOOL_BATCH_TEXT_ANCHOR")
+    assert _build_pool_from_payload(48963, payload)[0].batch_text_anchor == ""

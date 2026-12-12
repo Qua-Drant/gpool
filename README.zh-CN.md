@@ -232,6 +232,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_BATCH_COALESCE_MS` | `250` | 限定账号非流式请求的微批聚合窗口（毫秒）。设为 `<= 0` 关闭聚合。 |
 | `GPOOL_BATCH_COALESCE_MAX_CHARS` | `12000` | 合并后提示词的字符上限；窗口达到上限即立即发送。 |
 | `GPOOL_BATCH_COALESCE_MAX_ITEMS` | `48` | 合并条目数上限；窗口达到上限即立即发送。 |
+| `GPOOL_BATCH_TEXT_ANCHOR` | *（未设置）* | 可选，单段请求规则头的结束行（逐字匹配整行，忽略行尾空白），适用于提示词是两层嵌套的客户端。设置后，规则头止于最后一条用户消息里第一次出现的该行，其后全部是正文；不含该行的请求不按单段聚合。未设置时，按启发式寻找规则头结束行。`GET /v1/status` 只报 `batch_text_anchor_set`，不回显该行内容。 |
 | `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` | *（未设置）* | 可选，逗号分隔的按账号并发上限覆写（`alias=1..4`，别名忽略大小写，如 `batch=1`，同时封顶常规调度与单号自适应恢复上限；非法或非正条目记警告并忽略）。 |
 | `GPOOL_TOOL_OUTPUT_KEEP_RECENT` | `3` | 长对话翻译时完整保留的最近工具输出条数；更早的超长工具输出会保留头尾并插入省略标记。设为 `<= 0`（如 `0`）可关闭截断。 |
 | `GPOOL_TOOL_OUTPUT_MAX_CHARS` | `3600` | 超出 `GPOOL_TOOL_OUTPUT_KEEP_RECENT` 的更早工具输出触发头尾截断的字符阈值与长度上限（头尾各最多 1500 字并附省略标记）。设为 `<= 0` 可关闭截断。 |

@@ -5,8 +5,9 @@ Two request shapes are merged into one upstream generation when several of them 
 
 * JSON array requests: the prompt ends with a top-level ``[{"id": int, "input": str, ...}]`` array. The items of
   all requests are renumbered ``0..M-1`` behind the shared prompt lines and the reply is split back by id.
-* Single-text requests sharing an instruction header: the last user message holds an instruction header ending
-  in an instruction line (a line ending with ``:``) followed by one short passage. The passages become one JSON
+* Single-text requests sharing an instruction header: the last user message holds an instruction header followed
+  by one passage. The header ends at the configured anchor line (``batch_text_anchor``) when one is set, otherwise
+  at an instruction line (a line ending with ``:``) found heuristically. The passages become one JSON
   array behind a single copy of the shared header.
 
 In both shapes, prompt lines a request does not share travel with its own items as ``context``, so no instruction
@@ -65,6 +66,7 @@ class TextPrompt:
     lines: list[str]
     user_start: int  # index of the first line of the last user message
     header_end: int  # lines[:header_end] is the header; its last line is the instruction line
+    anchored: bool = False  # the header ends at the configured anchor line, so the boundary is certain
 
 
 @dataclass(frozen=True)
@@ -133,11 +135,13 @@ def _last_user_start(prompt: str) -> int | None:
     return start
 
 
-def parse_single_text(prompt: str) -> TextPrompt | None:
+def parse_single_text(prompt: str, *, anchor: str = "") -> TextPrompt | None:
     """Split the last user message into an instruction header and one short passage, or None.
 
-    The header ends at the first instruction line inside the last user message at which the prompt up to that line
-    reaches TEXT_MIN_HEADER_CHARS; nothing after it is searched, so colon lines inside the passage stay there.
+    With an ``anchor`` the header ends at the first line of the last user message equal to it (trailing blanks
+    ignored), and a prompt without that line is not a single-text request. Without one, the header ends at the
+    first instruction line inside the last user message at which the prompt up to that line reaches
+    TEXT_MIN_HEADER_CHARS. Nothing after the header end is searched, so the passage stays whole.
     """
     text = prompt or ""
     start = _last_user_start(text)
@@ -145,6 +149,13 @@ def parse_single_text(prompt: str) -> TextPrompt | None:
         return None
     lines = text.split("\n")
     user_start = text.count("\n", 0, start)
+    anchor = anchor.rstrip()
+    if anchor:
+        idx = next((i for i in range(user_start, len(lines)) if lines[i].rstrip() == anchor), None)
+        if idx is None:
+            return None
+        body = "\n".join(lines[idx + 1:]).strip()
+        return TextPrompt(lines, user_start, idx + 1, anchored=True) if _short_or_single(body) else None
     for idx in range(user_start, len(lines) - 1):
         if not _is_instruction_line(lines[idx]) or len("\n".join(lines[:idx + 1])) < TEXT_MIN_HEADER_CHARS:
             continue
@@ -228,6 +239,7 @@ def _text_plan(shapes: list[TextPrompt]) -> _Plan | None:
     heads = [shape.lines[:shape.header_end] for shape in shapes]
     common = _common_lines(heads)
     anchors = {head[-1] for head in heads}
+    anchored = all(shape.anchored for shape in shapes)
     if len(anchors) != 1 or not common or common[-1] not in anchors or not _shares_enough(common, heads):
         return None
     items: list[list[dict[str, Any]]] = []
@@ -235,12 +247,13 @@ def _text_plan(shapes: list[TextPrompt]) -> _Plan | None:
         unshared = _unshared(common, head)
         if unshared is None or (unshared and unshared[-1] == len(head) - 1):
             return None
-        # Lines after an earlier instruction line in the user message may be passage text: do not merge.
-        first_instruction = next(
-            (pos for pos in range(shape.user_start, len(head) - 1) if _is_instruction_line(head[pos])), None
-        )
-        if first_instruction is not None and any(pos > first_instruction for pos in unshared):
-            return None
+        if not anchored:
+            # Heuristic split: lines after an earlier instruction line may be passage text, so do not merge.
+            first_instruction = next(
+                (pos for pos in range(shape.user_start, len(head) - 1) if _is_instruction_line(head[pos])), None
+            )
+            if first_instruction is not None and any(pos > first_instruction for pos in unshared):
+                return None
         item: dict[str, Any] = {"id": 0, "input": "\n".join(shape.lines[shape.header_end:]).strip()}
         if unshared:
             item["context"] = "\n".join(head[pos] for pos in unshared)
@@ -307,14 +320,14 @@ def split_coalesced_output(
     return [json.dumps(part, ensure_ascii=False) for part in parts]
 
 
-def classify(prompt: str, max_chars: int) -> tuple[str, Any] | None:
+def classify(prompt: str, max_chars: int, *, text_anchor: str = "") -> tuple[str, Any] | None:
     """The coalescing shape of a prompt, or None when it must pass through at once."""
     if len(prompt) > max_chars:
         return None
     array = parse_trailing_array(prompt)
     if array is not None:
         return ARRAY, array
-    text = parse_single_text(prompt)
+    text = parse_single_text(prompt, anchor=text_anchor)
     return (TEXT, text) if text is not None else None
 
 
@@ -388,7 +401,9 @@ class BatchCoalescer:
         window_s = float(getattr(service, "batch_coalesce_ms", 0.0) or 0.0) / 1000.0
         max_chars = int(getattr(service, "batch_coalesce_max_chars", 0) or 0)
         max_items = int(getattr(service, "batch_coalesce_max_items", 0) or 0)
-        shape = classify(bundle.prompt, max_chars) if window_s > 0.0 and max_chars > 0 and max_items > 0 else None
+        text_anchor = str(getattr(service, "batch_text_anchor", "") or "")
+        enabled = window_s > 0.0 and max_chars > 0 and max_items > 0
+        shape = classify(bundle.prompt, max_chars, text_anchor=text_anchor) if enabled else None
         if shape is None:
             return await alone()
         kind, parsed = shape

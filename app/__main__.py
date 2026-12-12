@@ -335,6 +335,7 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
         batch_coalesce_ms=coalesce_ms,
         batch_coalesce_max_chars=coalesce_max_chars,
         batch_coalesce_max_items=coalesce_max_items,
+        batch_text_anchor=os.environ.get("GPOOL_BATCH_TEXT_ANCHOR", "").rstrip(),
     )
     accounts = payload.get("accounts")
     preferred = str(payload.get("active") or "").strip()
