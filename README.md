@@ -20,21 +20,26 @@
 
 ## 5-Minute Quick Start
 
-### 1. Clone & Set Up `.venv` (with Vendored Client)
+### 1. Clone & Launch with One Command
 
 ```powershell
 git clone https://github.com/Qua-Drant/gpool.git
 cd gpool
-.\scripts\setup.ps1
+.\gpool
 ```
 
-`.\scripts\setup.ps1` creates `.venv`, removes any legacy standalone `gemini-webapi` distribution if present, and performs a single-step editable install of `gpool` (which directly maps both `app` and the hardened local `.\vendor\gemini_webapi`) with `dev` test dependencies. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`.)*
+`.\gpool` (`gpool.cmd`, also double-clickable) runs `Start-GeminiPool.ps1` with `-ExecutionPolicy Bypass` for that process only, so you never need to change your machine's execution policy. When `.venv` is missing it bootstraps itself by calling `.\scripts\setup.ps1`, which creates `.venv`, removes any legacy standalone `gemini-webapi` distribution if present, and performs a single-step editable install of `gpool` runtime dependencies (directly mapping `app` and the hardened local `.\vendor\gemini_webapi`). Contributors who want to run `pytest` should use `.\scripts\setup.ps1 -Dev` to also install the `dev` test dependencies. *(Manual equivalent: `python -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`.)*
+
+> [!NOTE]
+> `.venv\Scripts\gpool.exe` is an internal entry point that only accepts a session payload piped in by the launcher. Started by hand in a terminal it prints a short hint and exits with code `2` instead of waiting on a blank screen; always start `gpool` with `.\gpool` (or `.\Start-GeminiPool.ps1`).
 
 ### 2. First Launch & Isolated Chrome Sign-In
 
 ```powershell
-.\Start-GeminiPool.ps1
+.\gpool
 ```
+
+**Proxy reuse**: `gpool` connects directly by default. On the first run (no account saved yet), if no proxy environment variable or saved proxy is set and Windows has a system proxy enabled, `gpool` reads it (read-only) and asks `[Y/n]` whether to save it as the upstream proxy in `.sessions\config.json`. Answering `N` is remembered so you are not asked again. If a later start fails with `ExitCode=11` (upstream connection failure), the same question is asked once and the gateway retries automatically one time after you accept. You can also set or clear the saved proxy at any time with `.\gpool -Proxy http://127.0.0.1:<PROXY_PORT>` or `.\gpool -Proxy direct`.
 
 On first launch, `gpool` generates a random 64-hex local API token (encrypted with DPAPI to `.sessions\.token.sec`, never printed by default) and opens an **isolated Chrome profile** (`chrome-profile/` for `main`, `profiles/<alias>/` for additional slots; your daily Chrome profile is untouched, and DBSC is disabled only inside that isolated profile):
 
@@ -43,7 +48,7 @@ On first launch, `gpool` generates a random 64-hex local API token (encrypted wi
 3. Click the newest `app` document request and copy its **`Cookie`** request header value (must include `__Secure-1PSID`).
 4. Return to the `gpool` terminal and press **`Enter`** — the cookie is read silently from the clipboard with zero console echo, cleared from the clipboard, and DPAPI-encrypted to `.sessions\<alias>.sec`.
 
-To add extra slots later, run `.\Start-GeminiPool.ps1 -Add work` or press **`F2`** inside the TUI.
+To add extra slots later, run `.\gpool -Add work` or press **`F2`** inside the TUI. After your first account is saved, `gpool` also offers once (`[Y/n]`) to write the OpenCode client settings for you when OpenCode is detected on this machine.
 
 ### 3. Verify Connectivity (with Local Token)
 
@@ -68,11 +73,26 @@ $body = @{
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions" -Headers $headers -ContentType "application/json" -Body $body
 ```
 
-### 4. Connect OpenCode (Brief Guide)
+### 4. Connect OpenCode and Other Clients
+
+**One command (recommended):**
+
+```powershell
+.\gpool -SetupOpenCode
+```
+
+This merges only the `providers."gemini-web"` entry into `~/.config/opencode/opencode.json` (base URL, your local token, disabled timeouts, and the four standard models; it adds top-level `model` / `small_model` only when they are missing). Every other provider and custom field is kept as-is, the previous file is backed up to `opencode.json.bak`, the result is written as UTF-8 without BOM, and the token is never printed. If the existing file is not a valid JSON object, nothing is changed and the command stops with an error. Set `GPOOL_OPENCODE_CONFIG` to target a different file.
+
+**Other OpenAI-compatible clients:** open the dashboard settings view (`[4]`), select **Copy client params** (`复制客户端接入参数`) and press **`Enter`**; `Base URL: http://127.0.0.1:<port>/v1` and `API Key: <token>` are copied to the clipboard without the token ever being shown on screen.
+
+> [!IMPORTANT]
+> Always enter `127.0.0.1` in clients, not `localhost`: `gpool` listens on IPv4 loopback only and strictly checks the `Host` header, so `localhost` (which may resolve to `::1`) fails to connect or is rejected.
+
+**Manual setup:**
 
 1. Copy your local token silently to the clipboard:
    ```powershell
-   .\Start-GeminiPool.ps1 -CopyToken
+   .\gpool -CopyToken
    ```
 2. Add the `gemini-web` provider to `~/.config/opencode/opencode.json` and paste your token into `<YOUR_GPOOL_TOKEN>`:
 
@@ -104,7 +124,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 
 > [!TIP]
 > **OpenCode 1.x**: The `provider` + `npm: "@ai-sdk/openai-compatible"` + `options.baseURL` / `options.apiKey` format works identically against `http://127.0.0.1:48963/v1`.
-> **Optional `$PROFILE` alias**: `function gpool { & "<path-to-gpool>\Start-GeminiPool.ps1" @args }`
+> **Optional `$PROFILE` alias**: `function gpool { & "<path-to-gpool>\gpool.cmd" @args }`
 
 ---
 
@@ -120,7 +140,13 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `-CopyToken` | Copy the local 64-hex API token silently to the clipboard and exit (zero console echo). |
 | `-ShowToken` | Print the local 64-hex API token to stdout and exit. |
 | `-NoTui` | Disable the interactive TUI and run in plain-text log mode. |
-| `-Port <1024..65535>` | Override the local loopback port (default: `48963`). |
+| `-Port <1024..65535>` | Override the local loopback port. Precedence: explicit `-Port` > valid `port` in `.sessions\config.json` > default `48963`. |
+| `-Proxy <url\|direct>` | Save an upstream proxy (`http`, `https`, `socks5`, `socks5h`, e.g. `http://127.0.0.1:<PROXY_PORT>`) to `.sessions\config.json` and use it for this run; `direct` (or `none`) clears the saved proxy. Proxy precedence: process `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` > saved `proxy` > direct. |
+| `-SetupOpenCode` | Merge the `gemini-web` provider into the OpenCode config (backup `.bak`, other providers kept, token never printed), then exit. |
+
+`.sessions\config.json` stores only non-sensitive preferences (`proxy`, `port`, `proxy_prompt_dismissed`), never tokens or cookies; symlinks/reparse points and files over 64 KB are refused.
+
+Setup script (`scripts\setup.ps1`): `-Dev` also installs the `dev` test dependencies (needed for `pytest`); `-Recreate` rebuilds `.venv`; `-Python <path>` picks the base interpreter.
 
 ### Loopback API Endpoints & Models
 
@@ -147,7 +173,7 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 - **`[1]` Overview (`总览`)** — 3D logo, account pool with 5h usage bars, live telemetry & 60s Braille waveform, and live request stream.
 - **`[2]` Account Pool (`账号池`)** — Expanded dual-window (`5h` + `weekly`) quota bars, reset timestamps, and viewport scrolling.
 - **`[3]` Live Logs (`日志`)** — Scrollable in-memory stream (up to 40 recent entries + active `LIVE` rows).
-- **`[4]` Settings (`设置`)** — Interactive toggles for scheduling, failover, quota sync, account renewal, and hotkey reference.
+- **`[4]` Settings (`设置`)** — Interactive toggles for scheduling, failover, quota sync, account renewal, **copy client params** (Base URL + API key to the clipboard, `Enter` only, token never shown), and hotkey reference.
 
 | Key | Action |
 | --- | --- |
@@ -155,7 +181,7 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 | `↑` / `↓` (`k` / `j`) | Move selection cursor (Account Pool / Settings) or scroll Live Logs |
 | `PgUp` / `PgDn` / `Home` / `End` | Page scroll or jump to newest/oldest entry in Live Logs (`[3]`) |
 | `Enter` | Hot-switch to selected account (`[1]`/`[2]`) or run selected setting (`[4]`) |
-| `Space` | Hot-switch selected account (`[1]`/`[2]`) or toggle switches in `[4]` *(does not trigger account renewal item)* |
+| `Space` | Hot-switch selected account (`[1]`/`[2]`) or toggle switches in `[4]` *(does not trigger the account renewal or copy client params items)* |
 | `Esc` | Cancel pending exit confirmation, or return to Overview (`[1]`) |
 | `F1` | Jump to Settings & Hotkey Help (`[4]`) |
 | `F2` / `A` | Add a new account or renew the currently selected slot via isolated Chrome *(double-press within 3s if streaming)* |
@@ -211,7 +237,7 @@ All checks run completely offline with zero Google credentials or external netwo
 # 1. Offline loopback security & clean-shutdown probe
 .\.venv\Scripts\python.exe -B -m app --offline-probe
 
-# 2. Full unit & integration test suite
+# 2. Full unit & integration test suite (requires .\scripts\setup.ps1 -Dev)
 .\.venv\Scripts\pytest.exe -q
 
 # 3. Offline performance regression benchmark (streaming, 200 KB inbound, E2E)
@@ -229,11 +255,15 @@ All checks run completely offline with zero Google credentials or external netwo
 
 - **Expired cookie / `EXPIRED` or verification challenge**: Select the affected slot with `↑` / `↓` in the TUI and press **`F2`** (it pre-selects that slot automatically), or run `.\Start-GeminiPool.ps1 -Account <alias> -Refresh` to sign in and re-capture cookies in isolated Chrome.
 - **Model unavailable or skipped on a specific account**: `gpool` inspects each account's web chat policy rather than guessing from errors. If a model appears in the account list but has no chat policy entry (for example, a Plus slot without `gemini-neon` or a Pro slot without `gemini-carbon`), that slot marks the model locked and multi-account routing skips it automatically. Check `GET /v1/models` or switch to / add an account with access.
-- **Upstream connection timeouts behind a local proxy**: `gpool` connects directly by default and never auto-probes local ports. Set your proxy explicitly before starting:
+- **Upstream connection timeouts behind a local proxy**: `gpool` connects directly by default and never auto-probes local ports. Save your proxy once (or accept the system-proxy prompt), or set it for the current shell only:
   ```powershell
+  .\gpool -Proxy http://127.0.0.1:<PROXY_PORT>
+  # Or for the current shell only:
   $env:GPOOL_PROXY = "http://127.0.0.1:<PROXY_PORT>"
-  .\Start-GeminiPool.ps1
+  .\gpool
   ```
+- **`gpool.exe` shows a hint and exits with code `2`**: `.venv\Scripts\gpool.exe` is only for the launcher's piped session payload. Start with `.\gpool` instead.
+- **Client cannot connect with `localhost`**: Use `http://127.0.0.1:<port>/v1` as the base URL.
 - **Missing symbols or import errors after `git pull`**: When `vendor/gemini_webapi` or `pyproject.toml` changes, refresh the editable install (or rebuild `.venv`):
   ```powershell
   .\scripts\setup.ps1

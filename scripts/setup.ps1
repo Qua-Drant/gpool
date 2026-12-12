@@ -1,6 +1,7 @@
 param(
     [string] $Python = "",
-    [switch] $Recreate
+    [switch] $Recreate,
+    [switch] $Dev
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,13 +70,22 @@ if ($hasLegacyVendorDist -and $hasLegacyVendorDist.Trim() -eq "1") {
     }
 }
 
-Write-Host "[setup] Installing gpool (with vendored gemini_webapi) and dev/test dependencies ..." -ForegroundColor Cyan
-& $VenvPy -m pip install --disable-pip-version-check -e "${RepoRoot}[dev]"
+if ($Dev) {
+    Write-Host "[setup] Installing gpool (with vendored gemini_webapi) and dev/test dependencies ..." -ForegroundColor Cyan
+    & $VenvPy -m pip install --disable-pip-version-check -e "${RepoRoot}[dev]"
+} else {
+    Write-Host "[setup] Installing gpool runtime dependencies (with vendored gemini_webapi) ..." -ForegroundColor Cyan
+    & $VenvPy -m pip install --disable-pip-version-check -e "${RepoRoot}"
+}
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install gpool dependencies (exit code $LASTEXITCODE)."
 }
 
 Write-Host "[setup] Done. Next steps:" -ForegroundColor Green
-Write-Host "  1. Offline probe: .\.venv\Scripts\python.exe -B -m app --offline-probe"
-Write-Host "  2. Run tests:     .\.venv\Scripts\pytest.exe -q"
-Write-Host "  3. Start gateway: .\Start-GeminiPool.ps1"
+Write-Host "  1. Start gateway: .\gpool.cmd   (or .\Start-GeminiPool.ps1)"
+Write-Host "  2. Offline probe: .\.venv\Scripts\python.exe -B -m app --offline-probe"
+if ($Dev) {
+    Write-Host "  3. Run tests:     .\.venv\Scripts\pytest.exe -q"
+} else {
+    Write-Host "  3. Run tests:     re-run .\scripts\setup.ps1 -Dev first (installs pytest), then .\.venv\Scripts\pytest.exe -q"
+}

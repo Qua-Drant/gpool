@@ -23,6 +23,13 @@ from .pool import AccountPool, parse_account_concurrency_overrides, parse_accoun
 from .tui import DashboardTUI
 
 HOST = "127.0.0.1"
+EXIT_USAGE = 2
+INTERACTIVE_ENTRY_HINT = (
+    "[gpool] This entry point only accepts a session payload piped in by the launcher.\n"
+    "        Run .\\gpool.cmd (or .\\Start-GeminiPool.ps1) from the repository root instead.\n"
+    "[gpool] 该入口仅供启动器通过管道注入会话使用，直接运行会一直等待输入。\n"
+    "        请在仓库根目录运行 .\\gpool.cmd（或 .\\Start-GeminiPool.ps1）启动。\n"
+)
 EXIT_AUTH_REQUIRED = 10
 EXIT_STARTUP_TRANSIENT = 11
 _AUTH_FAILURE_STATUSES = frozenset({
@@ -365,7 +372,7 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
     server = uvicorn.Server(config)
 
     use_tui = (not no_tui) and bool(payload.get("tui", True)) and sys.stdout.isatty()
-    tui = DashboardTUI(pool, server) if use_tui else None
+    tui = DashboardTUI(pool, server, token=token) if use_tui else None
     if not use_tui:
         models = [m.model_name for m in (pool.client.list_models() or []) if m.is_available]
         print(
@@ -421,6 +428,21 @@ def main() -> int:
 
     if args.offline_probe:
         return asyncio.run(_run_offline_probe())
+
+    stdin = sys.stdin
+    if stdin is not None and stdin.isatty():
+        # Launched by hand (e.g. .venv\Scripts\gpool.exe): never block on readline() in front of a blank screen.
+        try:
+            print(INTERACTIVE_ENTRY_HINT, end="", file=sys.stderr, flush=True)
+        except UnicodeError:
+            ascii_hint = "".join(ln for ln in INTERACTIVE_ENTRY_HINT.splitlines(keepends=True) if ln.isascii())
+            try:
+                print(ascii_hint, end="", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        except (OSError, ValueError):
+            pass
+        return EXIT_USAGE
 
     raw_line = sys.stdin.readline()
     if not raw_line:

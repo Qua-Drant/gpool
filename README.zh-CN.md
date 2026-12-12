@@ -20,21 +20,26 @@
 
 ## 5 分钟快速上手
 
-### 1. 克隆仓库并安装依赖（含本地 `./vendor`）
+### 1. 克隆仓库并一条命令启动
 
 ```powershell
 git clone https://github.com/Qua-Drant/gpool.git
 cd gpool
-.\scripts\setup.ps1
+.\gpool
 ```
 
-`.\scripts\setup.ps1` 会自动创建独立 `.venv`、安全清理历史遗留的独立 `gemini-webapi` 发行版（如有），并单步可编辑安装 `gpool`（直接映射仓内 `app` 与加固版 `.\vendor\gemini_webapi`）及 `dev` 测试依赖。*（手动等效步骤：`python -m venv .venv`，再执行 `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`。）*
+`.\gpool`（即根目录 `gpool.cmd`，也可直接双击）仅对本次进程以 `-ExecutionPolicy Bypass` 运行 `Start-GeminiPool.ps1`，无需修改本机执行策略。检测到 `.venv` 不存在时会自动调用 `.\scripts\setup.ps1` 完成自举：创建独立 `.venv`、安全清理历史遗留的独立 `gemini-webapi` 发行版（如有），并单步可编辑安装 `gpool` 运行时依赖（直接映射仓内 `app` 与加固版 `.\vendor\gemini_webapi`）。需要运行 `pytest` 的开发者请执行 `.\scripts\setup.ps1 -Dev` 额外安装 `dev` 测试依赖。*（手动等效步骤：`python -m venv .venv`，再执行 `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`。）*
+
+> [!NOTE]
+> `.venv\Scripts\gpool.exe` 是仅供启动器通过管道注入会话的内部入口；在终端里直接运行会立即给出提示并以退出码 `2` 结束（不再黑屏等待）。请始终用 `.\gpool`（或 `.\Start-GeminiPool.ps1`）启动。
 
 ### 2. 首次启动与隔离 Chrome 登录录入
 
 ```powershell
-.\Start-GeminiPool.ps1
+.\gpool
 ```
+
+**系统代理确认复用**：`gpool` 默认直连。首次运行（尚无任何账号）时，若当前进程未设代理环境变量、`.sessions\config.json` 也未保存代理，且 Windows 系统代理处于开启状态，`gpool` 会只读读取该系统代理并询问 `检测到当前 Windows 系统代理为 <url>，是否将其保存为 gpool 上游代理？[Y/n]`；回车或 `Y` 即写入 `.sessions\config.json`，选 `N` 会被记住、之后不再打扰。之后若启动因 `ExitCode=11`（连接上游失败）退出，也会询问一次，确认后自动重试启动 1 次。也可随时用 `.\gpool -Proxy http://127.0.0.1:<PROXY_PORT>` 保存代理，或 `.\gpool -Proxy direct` 清除。
 
 首次启动会自动生成随机 64 位本地 API Token（经 DPAPI 加密写入 `.sessions\.token.sec`，默认不明文回显），并在尚无账号时拉起**独立隔离 Chrome**（`main` 使用 `chrome-profile/`，其余槽位使用 `profiles/<别名>/`，不触碰日常浏览器配置，仅在该隔离目录内禁用 DBSC）：
 
@@ -43,7 +48,7 @@ cd gpool
 3. 点击最新一条 `app` 文档请求，复制请求头中的 **`Cookie`** 值（需包含 `__Secure-1PSID`）。
 4. 切回 `gpool` 终端直接按 **`Enter`** — 脚本零明文回显读取剪贴板、随即清空剪贴板，并经 DPAPI 加密存入 `.sessions\<别名>.sec`。
 
-后续新增备用号可执行 `.\Start-GeminiPool.ps1 -Add work`，或在看板内直接按 **`F2`**。
+后续新增备用号可执行 `.\gpool -Add work`，或在看板内直接按 **`F2`**。首个账号录入成功后，若检测到本机已安装 OpenCode，还会询问一次（`[Y/n]`）是否自动写入 OpenCode 接入配置。
 
 ### 3. 带本机 Token 的连通自检
 
@@ -68,11 +73,26 @@ $body = @{
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions" -Headers $headers -ContentType "application/json" -Body $body
 ```
 
-### 4. 接入 OpenCode（简明指引）
+### 4. 接入 OpenCode 与其他客户端
+
+**一键接入（推荐）：**
+
+```powershell
+.\gpool -SetupOpenCode
+```
+
+该命令只增量合并 `~/.config/opencode/opencode.json` 中的 `providers."gemini-web"`（Base URL、本机 Token、关闭超时与 4 个标准模型；仅当原文件缺少顶层 `model` / `small_model` 时才补默认值），完整保留其他 provider 与自定义字段，写入前将原文件备份为 `opencode.json.bak`，以 UTF-8 无 BOM 写回，全程不回显 Token。若原文件不是合法 JSON 对象，则报错退出且不做任何修改。可用环境变量 `GPOOL_OPENCODE_CONFIG` 指定其他目标文件。
+
+**其他 OpenAI 兼容客户端**：在看板设置页（`[4]`）选中「复制客户端接入参数」并按 **`Enter`**，即把 `Base URL: http://127.0.0.1:<端口>/v1` 与 `API Key: <Token>` 复制到剪贴板，界面不显示 Token 明文。
+
+> [!IMPORTANT]
+> 客户端里请填写 `127.0.0.1`，不要填 `localhost`：`gpool` 只监听 IPv4 回环并严格校验 `Host` 请求头，`localhost` 可能解析到 `::1` 而连接失败或被拒绝。
+
+**手动配置：**
 
 1. 将本地随机 Token 静默复制到剪贴板：
    ```powershell
-   .\Start-GeminiPool.ps1 -CopyToken
+   .\gpool -CopyToken
    ```
 2. 编辑 `~/.config/opencode/opencode.json`，将 `<YOUR_GPOOL_TOKEN>` 替换为剪贴板中的 Token：
 
@@ -104,7 +124,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 
 > [!TIP]
 > **OpenCode 1.x**：`provider` + `npm: "@ai-sdk/openai-compatible"` + `options.baseURL` / `options.apiKey` 同样可直接对接 `http://127.0.0.1:48963/v1`。
-> **可选 `$PROFILE` 快捷命令**：`function gpool { & "<path-to-gpool>\Start-GeminiPool.ps1" @args }`
+> **可选 `$PROFILE` 快捷命令**：`function gpool { & "<path-to-gpool>\gpool.cmd" @args }`
 
 ---
 
@@ -120,7 +140,13 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `-CopyToken` | 将 64 位本地 API Token 静默复制到剪贴板后退出（零明文回显）。 |
 | `-ShowToken` | 显式输出 64 位本地 API Token 到标准输出并退出。 |
 | `-NoTui` | 关闭交互式 TUI，改为纯文本日志模式运行。 |
-| `-Port <1024..65535>` | 自定义本地回环监听端口（默认 `48963`）。 |
+| `-Port <1024..65535>` | 自定义本地回环监听端口。优先级：命令行显式 `-Port` > `.sessions\config.json` 中合法 `port` > 默认 `48963`。 |
+| `-Proxy <url\|direct>` | 将上游代理（`http`、`https`、`socks5`、`socks5h`，如 `http://127.0.0.1:<PROXY_PORT>`）保存到 `.sessions\config.json` 并用于本次运行；`direct`（或 `none`）清除已保存的代理。代理优先级：进程环境变量 `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` > 已保存的 `proxy` > 直连。 |
+| `-SetupOpenCode` | 将 `gemini-web` 增量合并进 OpenCode 配置（生成 `.bak` 备份、保留其他 provider、不回显 Token）后退出。 |
+
+`.sessions\config.json` 仅保存非敏感偏好（`proxy`、`port`、`proxy_prompt_dismissed`），绝不保存 Token 或 Cookie；拒绝读写符号链接/重解析点与超过 64 KB 的文件。
+
+安装脚本（`scripts\setup.ps1`）：`-Dev` 额外安装 `dev` 测试依赖（运行 `pytest` 必需）；`-Recreate` 重建 `.venv`；`-Python <路径>` 指定基础解释器。
 
 ### 本地 API 端点与模型名
 
@@ -147,7 +173,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 - **`[1]` 总览** — 3D Logo、账号池与 5h 实心/虚框进度条、实时遥测与 60s Braille 点阵波形、实时请求流。
 - **`[2]` 账号池** — 展开展示 5 小时与本周双窗口额度、复位时间，并支持视口滚动与范围提示。
 - **`[3]` 日志** — 可滚动查看最近 40 条纯内存请求日志与置顶 `LIVE` 流式任务。
-- **`[4]` 设置** — 交互式切换多号轮流、自动切号、立即同步额度、账号续期及快捷键帮助。
+- **`[4]` 设置** — 交互式切换多号轮流、自动切号、立即同步额度、账号续期、**复制客户端接入参数**（Base URL 与 API Key 复制到剪贴板，仅 `Enter` 触发，界面不显示 Token）及快捷键帮助。
 
 | 快捷键 | 功能 |
 | --- | --- |
@@ -155,7 +181,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `↑` / `↓`（`k` / `j`） | 在账号池或设置页移动选中光标，或在日志页逐行滚动 |
 | `PgUp` / `PgDn` / `Home` / `End` | 在日志页（`[3]`）整页翻动或直达最新/最早记录 |
 | `Enter` | 热切换至选中账号（`[1]`/`[2]`），或执行/切换选中设置项（`[4]`） |
-| `Space` | 热切换选中账号（`[1]`/`[2]`），或在设置页（`[4]`）切换开关 *（故意不触发第 4 项“添加/续期账号”防误触）* |
+| `Space` | 热切换选中账号（`[1]`/`[2]`），或在设置页（`[4]`）切换开关 *（故意不触发“添加/续期账号”与“复制客户端接入参数”两项，防误触）* |
 | `Esc` | 取消待确认的退出/续期提示，或从其他页返回「总览（`[1]`）」 |
 | `F1` | 打开「设置与快捷键帮助（`[4]`）」 |
 | `F2` / `A` | 添加新账号或续期当前高亮选中的槽位 *（自动预填该槽位；有流式请求时 3 秒内再按一次确认）* |
@@ -211,7 +237,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 # 1. 离线回环边界与安全退出自检
 .\.venv\Scripts\python.exe -B -m app --offline-probe
 
-# 2. 全量单元与集成测试套件
+# 2. 全量单元与集成测试套件（需先运行 .\scripts\setup.ps1 -Dev）
 .\.venv\Scripts\pytest.exe -q
 
 # 3. 离线性能回归基准（250 帧流式、200 KB 入站翻译、端到端模拟）
@@ -229,11 +255,15 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 
 - **Cookie 失效（状态变为 `EXPIRED` 或触发验证）**：在看板内用 `↑` / `↓` 选中对应槽位后直接按 **`F2`**（会自动带入该槽位名），或在终端运行 `.\Start-GeminiPool.ps1 -Account <别名> -Refresh`，在隔离 Chrome 中重新取 Cookie 即可。
 - **某账号调用指定模型不可用 / 被自动跳过**：`gpool` 以账号的模型列表加网页对话策略为准；若某模型虽在列表里但对话策略未开放聊天入口（例如 Plus 账号未开放 `gemini-neon`、Pro 账号未开放 `gemini-carbon`），该槽位会将其标记锁定并在多号路由时自动跳过。可通过 `GET /v1/models` 查看当前账号可用模型，或切换到有权限的槽位。
-- **需要走本机代理才能访问上游**：`gpool` 默认直连且不自动探测本机端口，请在启动前显式传入占位代理环境变量：
+- **需要走本机代理才能访问上游**：`gpool` 默认直连且不自动探测本机端口。可一次性保存代理（或在系统代理询问时选 `Y`），也可只对当前窗口临时设置：
   ```powershell
+  .\gpool -Proxy http://127.0.0.1:<PROXY_PORT>
+  # 或仅对当前窗口生效：
   $env:GPOOL_PROXY = "http://127.0.0.1:<PROXY_PORT>"
-  .\Start-GeminiPool.ps1
+  .\gpool
   ```
+- **直接运行 `gpool.exe` 只打印提示并以退出码 `2` 结束**：`.venv\Scripts\gpool.exe` 仅供启动器管道注入会话，请改用 `.\gpool` 启动。
+- **客户端填 `localhost` 连不上**：Base URL 请填写 `http://127.0.0.1:<端口>/v1`。
 - **拉取更新（`git pull`）后出现导入报错或特性未生效**：若更新涉及 `vendor/gemini_webapi` 或 `pyproject.toml` 依赖变更，请重新执行安装脚本刷新可编辑安装并清理旧副本：
   ```powershell
   .\scripts\setup.ps1
