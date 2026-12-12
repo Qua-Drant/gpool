@@ -53,6 +53,33 @@ class UIState:
     pending_exit_notice: str = ""
     interactive_notice: str = ""
     interactive_notice_until: float = 0.0
+    anchor: dict[str, Any] | None = None
+    anchor_offset: int = 0
+    anchor_lost: bool = False
+
+    def reset_log_scroll(self) -> None:
+        self.log_scroll = 0
+        self.anchor = None
+        self.anchor_offset = 0
+        self.anchor_lost = False
+
+    def follow_history(self, logs: list[dict[str, Any]]) -> None:
+        if not self.log_scroll or not logs:
+            self.reset_log_scroll()
+            return
+        # The pool copies the ring into a list but preserves event identities.
+        if self.anchor is not None and self.log_scroll == self.anchor_offset:
+            index = next((i for i, entry in enumerate(logs) if entry is self.anchor), None)
+            if index is None:
+                self.anchor_lost = True
+                self.log_scroll = len(logs) - 1
+            else:
+                self.log_scroll = index
+        else:
+            self.anchor_lost = False
+        self.log_scroll = min(self.log_scroll, len(logs) - 1)
+        self.anchor_offset = self.log_scroll
+        self.anchor = logs[self.log_scroll]
 
     def clamp(self, snap: dict[str, Any]) -> None:
         n_acc = len(snap.get("accounts") or [])
@@ -143,14 +170,20 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
     spin_badge = f"  {pal.CYAN}{SPINNER_FRAMES[ui.tick % len(SPINNER_FRAMES)]}{pal.RESET}" if anim_live else ""
     up_str = fmt_uptime(int(snap.get("uptime_s") or 0))
     rpm = snap.get("rpm", 0)
-    health = snap.get("pool_health_pct", 100.0)
+    # The shared ring also contains system events and intermediate failovers.
+    codes = [
+        r["status_code"] for r in snap.get("recent_logs") or []
+        if r.get("method") == "POST" and r.get("status_code")
+    ]
+    successes = sum(200 <= code < 400 for code in codes)
+    history = f"缓存POST成功 {successes}/{len(codes)}" if codes else "缓存POST暂无"
     port = snap.get("port", 48963)
 
     tabs_lbl, tabs_und = _render_tabs_pair(pal, ui.active_tab, compact=(w < 100))
     tabs_w = vis_width(tabs_lbl)
 
     lines: list[str] = []
-    if h >= 28 and w >= 98:
+    if h >= 28 and w >= 98 and ui.active_tab != 3:
         logo = render_3d_logo(pal)
         logo_w = 43
         right_w = max(24, w - logo_w - 2)
@@ -159,8 +192,7 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
         r2 = f"{breath_dot}•{pal.RESET} {st_col}{pal.BOLD}{st}{pal.RESET} {pal.DIM}:{port}{pal.RESET}{spin_badge}"
         r3 = (
             f"{pal.DIM}运行:{pal.RESET} {pal.TEXT}{up_str}{pal.RESET}  {pal.BORDER}|{pal.RESET}  "
-            f"{pal.DIM}RPM:{pal.RESET} {pal.TEXT}{rpm}{pal.RESET}  {pal.BORDER}|{pal.RESET}  "
-            f"{pal.DIM}可用率:{pal.RESET} {pal.MINT}{health:.1f}%{pal.RESET}"
+            f"{pal.DIM}{history}{pal.RESET}"
         )
         pad_tab = " " * max(0, right_w - tabs_w)
         r4 = pad_tab + tabs_lbl
@@ -173,7 +205,7 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
         brand = (
             f"{pal.CYAN}{pal.BOLD}GPOOL{pal.RESET} {breath_dot}•{pal.RESET} "
             f"{st_col}{st}{pal.RESET} {pal.DIM}:{port}{pal.RESET}{spin_badge} "
-            f"{pal.DIM}运行:{up_str} 可用率:{health:.0f}%{pal.RESET}"
+            f"{pal.DIM}{history}{pal.RESET}"
         )
         left_budget = max(20, w - tabs_w - 1)
         lines.append(f"{fit_ansi(brand, left_budget)} {tabs_lbl}")
@@ -186,11 +218,10 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
     q_used_s = quantize_usage_pct(p5_used)[1] if p5_used is not None else "-"
     cr5 = fmt_credits(c5.get("remaining_credits"))
     q_pill = f"{q_used_s} (余{cr5})" if (cr5 and w >= 108) else q_used_s
-    p95 = fmt_latency(snap.get("p95_latency_s") or snap.get("avg_latency_s"))
+    p95 = fmt_latency(snap.get("p95_latency_s"))
 
     if w >= 100:
         summary = (
-            f"{pal.BORDER}[{pal.DIM}代理: {st_col}{st} •{pal.BORDER}] "
             f"[{pal.DIM}账号: {pal.MINT}{snap.get('active_accounts', 0)}/{snap.get('total_accounts', 0)} 活跃{pal.BORDER}] "
             f"[{pal.DIM}RPM: {pal.TEXT}{rpm}{pal.BORDER}] "
             f"[{pal.DIM}P95延迟: {pal.AMBER}{p95}{pal.BORDER}] "
@@ -199,13 +230,19 @@ def _render_header(pal: Palette, snap: dict[str, Any], ui: UIState, w: int, h: i
         )
     else:
         summary = (
-            f"{pal.BORDER}[{st_col}{st} •{pal.BORDER}] "
             f"[{pal.MINT}{snap.get('active_accounts', 0)}/{snap.get('total_accounts', 0)}活跃{pal.BORDER}] "
             f"[{pal.DIM}RPM:{pal.TEXT}{rpm}{pal.BORDER}] "
             f"[{pal.DIM}P95:{pal.AMBER}{p95}{pal.BORDER}] "
             f"[{pal.DIM}已用:{pal.CYAN}{q_used_s}{pal.BORDER}] "
             f"[{pal.DIM}总:{pal.TEXT}{snap.get('total_requests', 0)}{pal.BORDER}]{pal.RESET}"
         )
+    live = snap.get("in_flight") or []
+    if live:
+        counts = " ".join(
+            f"{label}{sum(r.get('phase') == phase for r in live)}"
+            for phase, label in (("queue", "排队"), ("ttft", "等首字"), ("output", "输出"))
+        )
+        summary = f"{pal.CYAN}{counts}{pal.RESET}  {summary}"
     lines.append(fit_ansi(summary, w))
     return lines
 
@@ -217,6 +254,8 @@ def _status_cell(pal: Palette, acc: dict[str, Any], tick: int) -> str:
     if st == "ACTIVE":
         if needs_renew:
             return f"{pal.CORAL}! 需续期{pal.RESET}"
+        if acc.get("model_cooldowns"):
+            return f"{pal.AMBER}模型冷却×{len(acc['model_cooldowns'])}{pal.RESET}"
         return f"{pal.MINT}• ACTIVE{pal.RESET}"
     if st == "COOL":
         if needs_renew:
@@ -240,15 +279,7 @@ def _quota_cell(pal: Palette, acc: dict[str, Any], bar_len: int) -> str:
         _, pct_lbl, _ = quantize_usage_pct(p5, bar_len)
         bar = progress_bar(pal, p5, bar_len)
         return f"{bar} {pal.TEXT}{pct_lbl:>3}{pal.RESET}"
-    fb = q.get("fallback") or []
-    if fb:
-        rem, tot = fb[0].get("remaining"), fb[0].get("total")
-        if tot == 0 and rem == 0:
-            return f"{progress_bar(pal, 0, bar_len)} {pal.MINT}0%{pal.RESET}"
-    st = acc.get("status", "IDLE")
-    if st == "IDLE":
-        return f"{progress_bar(pal, None, bar_len)} {pal.DIM}待命{pal.RESET}"
-    return f"{progress_bar(pal, None, bar_len)} {pal.DIM}同步中{pal.RESET}"
+    return f"{pal.DIM}额度未知{pal.RESET}"
 
 
 def _route_cell(pal: Palette, acc: dict[str, Any], tick: int) -> str:
@@ -382,28 +413,25 @@ def _render_account_pool_box(pal: Palette, snap: dict[str, Any], ui: UIState, wi
     return lines
 
 
+def _redact_model_url(value: object) -> str:
+    # The request's model field is client supplied, including on local responses.
+    name = str(value)
+    return "-" if "://" in name else name
+
+
 def _render_telemetry_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int, body_rows: int) -> list[str]:
     lines = [box_top(pal, "实时遥测与健康 | LIVE TELEMETRY", width)]
     inner = max(24, width - 4)
 
-    rpm = int(snap.get("rpm") or 0)
-    rpm_cap = max(12, int(snap.get("total_accounts", 1)) * 12)
     tkn_s = float(snap.get("tokens_per_sec") or 0.0)
     tkn_str = f"{tkn_s / 1000.0:.1f}k" if tkn_s >= 1000 else f"{int(round(tkn_s))}"
-    bar_len = max(8, min(14, inner - 32))
-    thr_pct = min(100.0, (rpm / rpm_cap) * 100.0) if rpm_cap > 0 else 0.0
-    line_thr = (
-        f"{pal.TEXT}吞吐:{pal.RESET} {progress_bar(pal, thr_pct, bar_len)} "
-        f"{pal.CYAN}{rpm} req/m{pal.RESET} {pal.BORDER}|{pal.RESET} {pal.DIM}~{tkn_str} tkn/s{pal.RESET}"
-    )
+    line_thr = f"{pal.TEXT}估计输出速率: {pal.CYAN}~{tkn_str} tkn/s{pal.RESET}"
 
     err_rate = float(snap.get("error_rate") or 0.0)
-    succ_rate = float(snap.get("success_rate") or 100.0)
-    p95_s = fmt_latency(snap.get("p95_latency_s") or snap.get("avg_latency_s"))
+    total = int(snap.get("total_requests") or 0)
     line_qual = (
-        f"{pal.TEXT}错误率:{pal.RESET} {pal.MINT if err_rate < 1 else pal.CORAL}{err_rate:.1f}%{pal.RESET} "
-        f"{pal.DIM}(成功 {succ_rate:.1f}%){pal.RESET} {pal.BORDER}|{pal.RESET} "
-        f"{pal.TEXT}P95:{pal.RESET} {pal.AMBER}{p95_s}{pal.RESET}"
+        f"{pal.TEXT}本次运行失败率:{pal.RESET} {pal.MINT if err_rate < 1 else pal.CORAL}{err_rate:.1f}%{pal.RESET} "
+        f"{pal.DIM}共{total}次{pal.RESET}"
     )
 
     # Heartbeat indicator: steady calm when idle, pulses actively only while routing conversations
@@ -439,7 +467,7 @@ def _render_telemetry_box(pal: Palette, snap: dict[str, Any], ui: UIState, width
 
     mdist = snap.get("model_distribution") or []
     if mdist:
-        dist_s = ", ".join(f"{m['name']} ({m['pct']}%)" for m in mdist[:3])
+        dist_s = ", ".join(f"{_redact_model_url(m['name'])} ({m['pct']}%)" for m in mdist[:3])
         line_dist = f"{pal.DIM}模型分布:{pal.RESET} {pal.TEXT}{dist_s}{pal.RESET}"
     else:
         keep_s = snap.get("keepalive_in_s")
@@ -494,7 +522,7 @@ def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
     method = str(entry.get("method", "POST"))
     path = str(entry.get("path", "/v1/chat/completions"))
     acc = str(entry.get("account", "-"))
-    model = str(entry.get("model", "-"))
+    model = _redact_model_url(entry.get("model", "-"))
     code = int(entry.get("status_code") or 200)
     st_txt = str(entry.get("status") or "ok")
     tot = entry.get("total_s")
@@ -560,12 +588,21 @@ def _format_log_entry(pal: Palette, entry: dict[str, Any], width: int) -> str:
     )
 
 
+_ERROR_LABELS = {
+    (503, "gateway_queue_full"): "本机队满",
+    (503, "gateway_queue_timeout"): "排队超时",
+    (503, "upstream_overloaded"): "上游过载",
+    (499, "client_disconnected"): "客户端断开",
+}
+
+
 def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int, max_rows: int, *, scrollable: bool = False) -> list[str]:
     logs = list(reversed(snap.get("recent_logs") or []))
     in_flights = snap.get("in_flight") or []
     live_shown = min(len(in_flights), max_rows)
     hist_capacity = max(0, max_rows - live_shown)
     if scrollable:
+        ui.follow_history(logs)
         ui.last_log_page_size = max(1, hist_capacity)
 
     right_tag = ""
@@ -577,12 +614,15 @@ def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int
             end = min(len(logs), start + hist_capacity)
             right_tag = f"{pal.DIM}显示 {start + 1}-{end} / {len(logs)} (↑/↓ 滚动, C 清空){pal.RESET}"
 
+    if scrollable and ui.anchor_lost:
+        right_tag = f"{pal.AMBER}超出缓存 · Home 跟随最新{pal.RESET}"
+
     lines = [box_top(pal, "实时请求流 | LIVE REQUEST STREAM", width, right_tag=right_tag)]
     rows: list[str] = []
     spin = SPINNER_FRAMES[ui.tick % len(SPINNER_FRAMES)]
     for inf in in_flights[:max_rows]:
-        inf_acc = str(inf.get("account", "-"))
-        inf_model = str(inf.get("model", "-"))
+        inf_acc = "待分配" if inf.get("phase") == "queue" else str(inf.get("account", "-"))
+        inf_model = _redact_model_url(inf.get("model", "-"))
         phase_s = _format_live_phase(pal, inf, wide=width >= 106)
         if width >= 106:
             a_col = fit_ansi(f"{pal.WHITE}{inf_acc}{pal.RESET}", 7)
@@ -606,6 +646,9 @@ def _render_logs_box(pal: Palette, snap: dict[str, Any], ui: UIState, width: int
     for entry in logs[offset:]:
         if len(rows) >= max_rows:
             break
+        label = _ERROR_LABELS.get((entry.get("status_code"), entry.get("status")))
+        if label:
+            entry = dict(entry, status=label)
         rows.append(_format_log_entry(pal, entry, width))
 
     if not rows:
@@ -624,6 +667,8 @@ def _format_detail_quota(
     reset_str: str,
     col_w: int,
 ) -> str:
+    if used_pct is None:
+        return f"{pal.DIM}额度未知 @{reset_str}{pal.RESET}"
     if col_w >= 30:
         bar_len = 8
     elif col_w >= 26:
@@ -647,6 +692,9 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
     start, end = _sync_account_scroll(ui, len(accounts), list_rows)
 
     title = "账号池详情与双窗口额度 | ACCOUNTS DETAIL"
+    all_reserved = bool(accounts) and all(row.get("reserved") for row in accounts)
+    if any(row.get("reserved") for row in accounts):
+        title = "账号池 · " + ("全保留回退默认池" if all_reserved else "保留号不进默认池")
     if len(accounts) > list_rows:
         range_tag = f"{pal.CYAN}第 {start + 1}-{end} / {len(accounts)} 个{pal.RESET}"
         full_tag = f"{range_tag} {pal.BORDER}|{pal.RESET} {pal.DIM}↑/↓ 选号 | Enter 设为当前 | F2 续期{pal.RESET}"
@@ -706,8 +754,11 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
 
         tier_raw = (acc.get("tier") or q.get("tier") or "-").upper()
         tier_col = pal.PURPLE if tier_raw == "ULTRA" else (pal.CYAN if tier_raw == "PRO" else pal.DIM)
+        scope = ""
+        if acc.get("reserved"):
+            scope = "回退" if all_reserved else "保留"
         row_s = _drow(
-            f"{ptr}{pal.WHITE}{pal.BOLD if is_sel else ''}{acc.get('alias', '-')}{pal.RESET}",
+            f"{ptr}{pal.AMBER}{scope}{pal.WHITE}{pal.BOLD if is_sel else ''}{acc.get('alias', '-')}{pal.RESET}",
             f"{tier_col}{tier_raw}{pal.RESET}",
             _status_cell(pal, acc, ui.tick),
             txt5,
@@ -721,7 +772,8 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
     lines.append(box_row(pal, f"{pal.BORDER}{'─' * inner}{pal.RESET}", w))
     if accounts:
         sel = accounts[min(ui.selected_account, len(accounts) - 1)]
-        upd = (sel.get("quota") or {}).get("updated_at") or "待同步"
+        stamp = (sel.get("quota") or {}).get("updated_at")
+        cache = f"缓存时间 {stamp}" if stamp else "未同步"
         renew_accounts = _renew_needed_accounts(snap)
         sel_needs_renew = bool(sel.get("needs_renew")) or sel.get("status") == "EXPIRED"
         if sel_needs_renew:
@@ -745,17 +797,16 @@ def _render_accounts_detail_view(pal: Palette, snap: dict[str, Any], ui: UIState
             else:
                 det = (
                     f"{pal.CORAL}{pal.BOLD}! {hint_s}{pal.RESET} "
-                    f"{pal.BORDER}|{pal.RESET} {pal.DIM}选中[{sel.get('alias')}] 同步:{upd}{pal.RESET}"
+                    f"{pal.BORDER}|{pal.RESET} {pal.DIM}选中[{sel.get('alias')}]{pal.RESET}"
                 )
         else:
             det = (
                 f"{pal.CYAN}选中槽位 [{sel.get('alias')}]:{pal.RESET} "
                 f"{pal.DIM}总请求 {pal.TEXT}{sel.get('total_requests', 0)}{pal.DIM} | "
                 f"平均延迟 {pal.AMBER}{fmt_latency(sel.get('avg_latency_s'))}{pal.DIM} | "
-                f"成功率 {pal.MINT}{sel.get('success_rate') if sel.get('success_rate') is not None else '-'}%{pal.DIM} | "
-                f"最近同步 {pal.TEXT}{upd}{pal.RESET}"
+                f"成功率 {pal.MINT}{sel.get('success_rate') if sel.get('success_rate') is not None else '-'}%{pal.RESET}"
             )
-        lines.append(box_row(pal, det, w))
+        lines.append(box_row(pal, f"{pal.DIM}{cache}{pal.RESET} | {det}", w))
     else:
         lines.append(box_row(pal, f"{pal.DIM}暂无账号，按 F2 添加第一个 Google 账号{pal.RESET}", w))
     lines.append(box_bottom(pal, w))
@@ -931,7 +982,7 @@ def render_frame(
             out.extend(_render_telemetry_box(palette, snap, state, w, met_body))
 
         rem_logs = h - len(out) - footer_h - 2
-        log_rows = max(2, min(10, rem_logs))
+        log_rows = max(2, rem_logs)
         out.extend(_render_logs_box(palette, snap, state, w, log_rows, scrollable=False))
 
     elif state.active_tab == 2:

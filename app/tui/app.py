@@ -390,8 +390,7 @@ class DashboardTUI:
     def _switch_tab(self, tab: int, notice: str | None = None) -> None:
         self._clear_pending_exit()
         self.ui.active_tab = max(1, min(4, tab))
-        if self.ui.active_tab == 3:
-            self.ui.log_scroll = 0
+        self.ui.reset_log_scroll()
         if notice is not None:
             self.pool.last_notice = notice
         self._dirty.set()
@@ -446,7 +445,7 @@ class DashboardTUI:
                 elif vk == VK_NEXT:
                     self.ui.log_scroll = min(max_scroll, self.ui.log_scroll + page)
                 elif vk == VK_HOME:
-                    self.ui.log_scroll = 0
+                    self.ui.reset_log_scroll()
                 else:
                     self.ui.log_scroll = max_scroll
                 self._dirty.set()
@@ -560,7 +559,7 @@ class DashboardTUI:
             self._clear_pending_exit()
             self.pool.clear_logs()
             self._mark_interactive_notice()
-            self.ui.log_scroll = 0
+            self.ui.reset_log_scroll()
             self._dirty.set()
             return
 
