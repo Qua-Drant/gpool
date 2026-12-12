@@ -6,7 +6,8 @@
 # isolation (inner[68]=2, model header [7]=1) and bounded async GzXR5e (DELETE_CONVERSATION) cleanup on exit;
 # stream_diag exit reporting; Stage 2B thorough slimming; optional zero-disk pure-bytes images upload via
 # upload_file_bytes into StreamGenerate req_file_data while keeping path-based files fail-closed.
-# Modified 2026-12-12: catch curl_cffi.requests.exceptions.Timeout instead of unused ReadTimeout.
+# Modified 2026-12-12: Scoped inner[68]=2 and model_header[7]=1 strictly to field 49=40 (needs_temp_cleanup) temporary chats;
+# catch curl_cffi.requests.exceptions.Timeout instead of unused ReadTimeout.
 import asyncio
 import builtins
 import codecs
@@ -866,11 +867,6 @@ class GeminiClient:
                 inner_req_list[TEMPORARY_CHAT_FLAG_INDEX] = 1
             inner_req_list[53] = 0
             inner_req_list[61] = []
-            inner_req_list[TEMPORARY_MEMORY_FLAG_INDEX] = (
-                TEMPORARY_MEMORY_FLAG_ISOLATED
-                if temporary
-                else TEMPORARY_MEMORY_FLAG_DEFAULT
-            )
             inner_req_list[79] = 1
             inner_req_list[80] = 2 if extended_thinking else 1
 
@@ -878,23 +874,12 @@ class GeminiClient:
             inner_req_list[59] = uuid_val
 
             model_headers = selected.model_header.copy() if selected else {}
+            model_header: Any = None
             if MODEL_HEADER_KEY in model_headers:
                 model_header = json.loads(model_headers[MODEL_HEADER_KEY])
                 model_number = model_header[-1] if model_header else None
                 if isinstance(model_number, int):
                     inner_req_list[79] = model_number
-                if (
-                    isinstance(model_header, list)
-                    and len(model_header) > MODEL_HEADER_TEMPORARY_FLAG_INDEX
-                ):
-                    model_header[MODEL_HEADER_TEMPORARY_FLAG_INDEX] = (
-                        MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
-                        if temporary
-                        else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
-                    )
-                model_header.append(2 if extended_thinking else 1)
-                model_header.append(self._sessionid)
-                model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
 
             inner_req_list[TOOL_FLAG_INDEX] = MODEL_TOOL_FLAGS.get(inner_req_list[79])
 
@@ -902,6 +887,24 @@ class GeminiClient:
                 temporary
                 and inner_req_list[TOOL_FLAG_INDEX] == TOOL_FLAG_REQUIRING_TEMP_CLEANUP
             )
+            inner_req_list[TEMPORARY_MEMORY_FLAG_INDEX] = (
+                TEMPORARY_MEMORY_FLAG_ISOLATED
+                if needs_temp_cleanup
+                else TEMPORARY_MEMORY_FLAG_DEFAULT
+            )
+            if MODEL_HEADER_KEY in model_headers:
+                if (
+                    isinstance(model_header, list)
+                    and len(model_header) > MODEL_HEADER_TEMPORARY_FLAG_INDEX
+                ):
+                    model_header[MODEL_HEADER_TEMPORARY_FLAG_INDEX] = (
+                        MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
+                        if needs_temp_cleanup
+                        else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
+                    )
+                model_header.append(2 if extended_thinking else 1)
+                model_header.append(self._sessionid)
+                model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
 
             request_headers = {
                 **Headers.GEMINI.value,

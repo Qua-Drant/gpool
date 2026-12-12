@@ -4,6 +4,7 @@
 # (TEMPORARY_MEMORY_FLAG_INDEX=68, MODEL_HEADER_TEMPORARY_FLAG_INDEX=7), optional temporary flag
 # support in build_model_header, Endpoint.UPLOAD and Headers.UPLOAD for zero-disk in-memory image
 # uploads, and removed deprecated Model enum, loguru import, and unused RPC/Field/Endpoint constants.
+# Modified 2026-12-12: Scoped inner[68]=2 and build_model_header temporary flag [7]=1 to field 49=40 models only.
 import re
 from enum import Enum, IntEnum, StrEnum
 
@@ -24,7 +25,9 @@ MODEL_HEADER_TEMPORARY_FLAG_ISOLATED = 1
 # 4 Neon (3) and 4 Carbon (8) answer with canned "I'm just a language model" or "I seem to be
 # encountering an error" replies (same finding upstream: HanaokaYuzu/Gemini-API#385).
 # Carrying 49=40 causes the server to ignore field 45 (temporary chat), so temporary requests with
-# this tool flag require best-effort post-exit deletion via GRPC.DELETE_CONVERSATION.
+# this tool flag require inner[68]=2, model_header[7]=1, and best-effort post-exit deletion via
+# GRPC.DELETE_CONVERSATION. Non-40 models (e.g. 4 Hydrogen) honor field 45 natively and stay on
+# inner[68]=1 / model_header[7]=0.
 TOOL_FLAG_REQUIRING_TEMP_CLEANUP = 40
 MODEL_TOOL_FLAGS: dict[int, int] = {
     3: TOOL_FLAG_REQUIRING_TEMP_CLEANUP,
@@ -74,6 +77,7 @@ def build_model_header(
     temp_flag = (
         MODEL_HEADER_TEMPORARY_FLAG_ISOLATED
         if temporary
+        and MODEL_TOOL_FLAGS.get(model_number) == TOOL_FLAG_REQUIRING_TEMP_CLEANUP
         else MODEL_HEADER_TEMPORARY_FLAG_DEFAULT
     )
     return {

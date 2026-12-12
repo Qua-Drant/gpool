@@ -7,8 +7,11 @@ Covers:
 2. Non-49=40 models (4 Hydrogen mode=1, Auto mode=6, default model) and temporary=False never send GzXR5e.
 3. GzXR5e 500 errors, timeouts, task-cap saturation, and client.close() cancellation never fail user
    responses, never close the shared client, never trip or cool down GeminiService, and leak zero tasks.
-4. Temporary session memory-isolation flags: inner[68] (2 vs 1) and x-goog-ext-525001261-jspb[7]
-   (1 vs 0) with strict [0..16] slot count/order, plus AGPL §5(a) header, constant, and call-site guards.
+4. Temporary session memory-isolation flags: inner[68]=2 and x-goog-ext-525001261-jspb[7]=1 are
+   scoped strictly to temporary requests carrying field 49=40 (4 Neon mode=3, 4 Carbon mode=8), while
+   non-49=40 models (4 Hydrogen mode=1, Auto mode=6, default model) and temporary=False stay on
+   inner[68]=1 and model_header[7]=0 with strict [0..16] slot count/order, plus AST, AGPL §5(a),
+   constant, and call-site guards.
 """
 
 from __future__ import annotations
@@ -652,21 +655,29 @@ async def test_cleanup_task_cap_bounds_concurrent_tasks(iso_upstream, iso_servic
 
 @pytest.mark.parametrize("model_number", [1, 3, 6, 8])
 @pytest.mark.parametrize("temporary", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
 async def test_temporary_memory_isolation_flags_and_model_header_layout(
-    iso_upstream, iso_service, model_number: int, temporary: bool
+    iso_upstream, iso_service, model_number: int, temporary: bool, stream: bool
 ):
     up: _IsolationUpstream = iso_upstream.upstream
     client = iso_service.client
     model = _model(model_number)
+    has_tool_flag_40 = model_number in (3, 8)
+    needs_40_isolation = temporary and has_tool_flag_40
 
-    await client.generate_content("hello", model=model, temporary=temporary)
+    if not stream:
+        await client.generate_content("hello", model=model, temporary=temporary)
+    else:
+        async for _ in client.generate_content_stream("hello", model=model, temporary=temporary):
+            pass
 
     req = up.generate_requests[-1]
     inner = req["inner"]
     header = req["model_header"]
 
     assert inner[45] == (1 if temporary else None)
-    assert inner[68] == (2 if temporary else 1)
+    assert inner[49] == (40 if has_tool_flag_40 else None)
+    assert inner[68] == (2 if needs_40_isolation else 1)
     assert inner[79] == model_number
 
     assert isinstance(header, list)
@@ -675,7 +686,7 @@ async def test_temporary_memory_isolation_flags_and_model_header_layout(
     assert header[1:4] == [None, None, None]
     assert header[4] == model.model_id
     assert header[5:7] == [None, None]
-    assert header[7] == (1 if temporary else 0)
+    assert header[7] == (1 if needs_40_isolation else 0)
     assert header[8] == [4, 5, 6, 8]
     assert header[9:11] == [None, None]
     assert header[11] == model.capacity
@@ -684,35 +695,118 @@ async def test_temporary_memory_isolation_flags_and_model_header_layout(
     assert header[15] == 1
     assert header[16] == client._sessionid
 
+    if needs_40_isolation:
+        assert await up.wait_for_deletes(1) == [req["cid_assigned"]]
+        await _wait_tasks_empty(client)
+    else:
+        await asyncio.sleep(0.05)
+        assert up.delete_cids == []
+
 
 @pytest.mark.parametrize("temporary", [True, False])
-async def test_default_model_sets_inner_68_without_injecting_model_header(
-    iso_upstream, iso_service, temporary: bool
+@pytest.mark.parametrize("stream", [False, True])
+async def test_default_model_keeps_baseline_inner_68_without_injecting_model_header(
+    iso_upstream, iso_service, temporary: bool, stream: bool
 ):
     up: _IsolationUpstream = iso_upstream.upstream
     client = iso_service.client
 
-    await client.generate_content("hello", model=None, temporary=temporary)
+    if not stream:
+        await client.generate_content("hello", model=None, temporary=temporary)
+    else:
+        async for _ in client.generate_content_stream("hello", model=None, temporary=temporary):
+            pass
 
     req = up.generate_requests[-1]
     assert req["inner"][45] == (1 if temporary else None)
-    assert req["inner"][68] == (2 if temporary else 1)
+    assert req["inner"][49] is None
+    assert req["inner"][68] == 1
     assert req["model_header"] is None
 
 
+@pytest.mark.parametrize("model_number", [1, 3, 6, 8])
 @pytest.mark.parametrize("temporary", [True, False])
-async def test_dict_model_sets_header_slot_7_and_inner_68(iso_upstream, iso_service, temporary: bool):
+async def test_dict_model_scopes_header_slot_7_and_inner_68_to_field_49_40(
+    iso_upstream, iso_service, model_number: int, temporary: bool
+):
     up: _IsolationUpstream = iso_upstream.upstream
     client = iso_service.client
-    model = {"model_name": "gemini-carbon-dict", "model_header": build_model_header("fixture08", 2, 8)}
+    needs_40_isolation = temporary and model_number in (3, 8)
+    model = {
+        "model_name": f"gemini-dict-{model_number}",
+        "model_header": build_model_header(f"fixture{model_number:02d}", 2, model_number),
+    }
 
     await client.generate_content("hello", model=model, temporary=temporary)
 
     req = up.generate_requests[-1]
-    assert req["inner"][68] == (2 if temporary else 1)
+    assert req["inner"][45] == (1 if temporary else None)
+    assert req["inner"][49] == (40 if model_number in (3, 8) else None)
+    assert req["inner"][68] == (2 if needs_40_isolation else 1)
     assert len(req["model_header"]) == 17
-    assert req["model_header"][7] == (1 if temporary else 0)
-    assert req["model_header"][14] == 8
+    assert req["model_header"][7] == (1 if needs_40_isolation else 0)
+    assert req["model_header"][14] == model_number
+
+
+async def test_dict_model_non_40_normalizes_pre_tainted_header_slot_7_back_to_zero(
+    iso_upstream, iso_service
+):
+    up: _IsolationUpstream = iso_upstream.upstream
+    client = iso_service.client
+    tainted_header = build_model_header("fixture01", 2, 1)
+    raw_list = json.loads(tainted_header[MODEL_HEADER_KEY])
+    raw_list[7] = 1
+    tainted_header[MODEL_HEADER_KEY] = json.dumps(raw_list)
+    model = {"model_name": "gemini-hydrogen-tainted-dict", "model_header": tainted_header}
+
+    await client.generate_content("hello", model=model, temporary=True)
+
+    req = up.generate_requests[-1]
+    assert req["inner"][45] == 1
+    assert req["inner"][49] is None
+    assert req["inner"][68] == 1
+    assert len(req["model_header"]) == 17
+    assert req["model_header"][7] == 0
+    assert req["model_header"][14] == 1
+
+
+@pytest.mark.parametrize(
+    ("model_name", "expected_mode", "expect_40_isolation"),
+    [
+        ("gemini-4-hydrogen", 1, False),
+        ("gemini-auto", 6, False),
+        ("gemini-4-neon", 3, True),
+        ("gemini-4-carbon", 8, True),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generation_entry_points_wire_protocol_flags_by_model(
+    iso_upstream, iso_service, model_name: str, expected_mode: int, expect_40_isolation: bool, stream: bool
+):
+    up: _IsolationUpstream = iso_upstream.upstream
+    res = await _run_turn(
+        iso_service,
+        model_name,
+        [{"role": "user", "content": "Wire check"}],
+        stream=stream,
+    )
+    assert res.text.startswith("Answer ")
+
+    req = up.generate_requests[-1]
+    assert req["inner"][45] == 1
+    assert req["inner"][49] == (40 if expect_40_isolation else None)
+    assert req["inner"][68] == (2 if expect_40_isolation else 1)
+    assert req["inner"][79] == expected_mode
+    assert len(req["model_header"]) == 17
+    assert req["model_header"][7] == (1 if expect_40_isolation else 0)
+    assert req["model_header"][14] == expected_mode
+
+    if expect_40_isolation:
+        assert await up.wait_for_deletes(1) == [req["cid_assigned"]]
+        await _wait_tasks_empty(iso_service.client)
+    else:
+        await asyncio.sleep(0.05)
+        assert up.delete_cids == []
 
 
 def test_constants_and_agpl_headers_and_generation_call_sites():
@@ -730,18 +824,62 @@ def test_constants_and_agpl_headers_and_generation_call_sites():
     assert 0 < gemini_client.TEMP_CLEANUP_TIMEOUT_S <= 15.0
     assert 1 <= gemini_client.TEMP_CLEANUP_MAX_TASKS <= 128
 
-    # build_model_header preserves default [7]=0 and supports temporary=True -> [7]=1 without adding slots.
-    hdr_default = json.loads(build_model_header("m1", 2, 8)[MODEL_HEADER_KEY])
-    hdr_temp = json.loads(build_model_header("m1", 2, 8, temporary=True)[MODEL_HEADER_KEY])
-    assert len(hdr_default) == 15 and hdr_default[7] == 0
-    assert len(hdr_temp) == 15 and hdr_temp[7] == 1
+    # build_model_header scopes temporary=True -> [7]=1 strictly to field 49=40 models (3, 8);
+    # non-40 models (1, 6) and temporary=False always emit [7]=0 without adding slots.
+    for mode in (1, 3, 6, 8):
+        hdr_default = json.loads(build_model_header("m1", 2, mode)[MODEL_HEADER_KEY])
+        hdr_temp = json.loads(build_model_header("m1", 2, mode, temporary=True)[MODEL_HEADER_KEY])
+        assert len(hdr_default) == 15 and hdr_default[7] == 0
+        assert len(hdr_temp) == 15 and hdr_temp[7] == (1 if mode in (3, 8) else 0)
 
-    # AGPL-3.0 §5(a) modification notices in vendor headers reflect the 2026-12-11 isolation & cleanup changes.
+    # AGPL-3.0 §5(a) modification notices in vendor headers reflect the 2026-12-11 and 2026-12-12 changes.
     for rel in ("vendor/gemini_webapi/constants.py", "vendor/gemini_webapi/client.py"):
         head = "\n".join((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines()[:15])
         assert "AGPL-3.0 §5(a)" in head, f"Missing AGPL header in {rel}"
         assert "2026-12-11" in head, f"Missing 2026-12-11 notice in {rel}"
+        assert "2026-12-12" in head, f"Missing 2026-12-12 notice in {rel}"
         assert "68" in head or "isolation" in head.lower() or "memory" in head.lower(), f"Missing isolation summary in {rel}"
+
+    # Deterministic static AST anti-regression guard: inner[68] and model_header[7] in
+    # GeminiClient._generate must be gated on needs_temp_cleanup (computed after TOOL_FLAG_INDEX),
+    # never on bare `temporary`.
+    client_tree = ast.parse((REPO_ROOT / "vendor/gemini_webapi/client.py").read_text(encoding="utf-8"))
+    gen_fn = next(
+        node
+        for node in ast.walk(client_tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_generate"
+    )
+    needs_assign_lines: list[int] = []
+    mem_flag_assigns: list[tuple[int, ast.expr]] = []
+    hdr_flag_assigns: list[tuple[int, ast.expr]] = []
+    for node in ast.walk(gen_fn):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            tgt = node.targets[0]
+            if isinstance(tgt, ast.Name) and tgt.id == "needs_temp_cleanup" and isinstance(node.value, ast.Call):
+                needs_assign_lines.append(node.lineno)
+            elif isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Name):
+                if tgt.slice.id == "TEMPORARY_MEMORY_FLAG_INDEX":
+                    mem_flag_assigns.append((node.lineno, node.value))
+                elif tgt.slice.id == "MODEL_HEADER_TEMPORARY_FLAG_INDEX":
+                    hdr_flag_assigns.append((node.lineno, node.value))
+    assert len(needs_assign_lines) == 1
+    needs_line = needs_assign_lines[0]
+    assert len(mem_flag_assigns) == 1
+    assert len(hdr_flag_assigns) == 1
+    for flag_line, flag_val in (mem_flag_assigns[0], hdr_flag_assigns[0]):
+        assert flag_line > needs_line, "Memory/header temp flags must be assigned after needs_temp_cleanup"
+        assert isinstance(flag_val, ast.IfExp)
+        assert isinstance(flag_val.test, ast.Name) and flag_val.test.id == "needs_temp_cleanup"
+
+    # build_model_header in constants.py must also gate temporary flag on TOOL_FLAG_REQUIRING_TEMP_CLEANUP.
+    const_tree = ast.parse((REPO_ROOT / "vendor/gemini_webapi/constants.py").read_text(encoding="utf-8"))
+    bmh_fn = next(
+        node
+        for node in ast.walk(const_tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "build_model_header"
+    )
+    bmh_names = {n.id for n in ast.walk(bmh_fn) if isinstance(n, ast.Name)}
+    assert "MODEL_TOOL_FLAGS" in bmh_names and "TOOL_FLAG_REQUIRING_TEMP_CLEANUP" in bmh_names
 
     client_head = "\n".join(
         (REPO_ROOT / "vendor/gemini_webapi/client.py").read_text(encoding="utf-8").splitlines()[:15]
@@ -950,3 +1088,9 @@ async def test_hydrogen_control_two_turn_stateless_temp_never_deletes_and_sends_
     assert up.generate_requests[1]["req_cid"] == ""
     assert "SECRET_HYDROGEN_42" in up.generate_requests[1]["prompt"]
     assert diag2.get("stream_exit") in ("context", "eof", "tail_timeout")
+    for req in up.generate_requests:
+        assert req["inner"][45] == 1
+        assert req["inner"][49] is None
+        assert req["inner"][68] == 1
+        assert req["model_header"][7] == 0
+        assert req["model_header"][14] == 1
