@@ -860,18 +860,41 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         t0 = time.monotonic()
         final_usage: dict[str, int] | None = None
 
+        coalescer = getattr(request.app.state, "coalescer", None)
+        coalescible = (
+            coalescer is not None
+            and allowed_aliases is not None
+            and not tools.specs
+            and not bundle.images
+            and float(getattr(service, "batch_coalesce_ms", 0.0) or 0.0) > 0.0
+        )
+
         try:
-            res = await run_generation(
-                service,
-                body["model"],
-                bundle,
-                tools,
-                reasoning_effort=effort,
-                diag=diag,
-                req_id=req_id,
-                allowed_aliases=allowed_aliases,
-                disconnect_check=_is_disconnected,
-            )
+            if coalescible:
+                res = await coalescer.generate(
+                    run_generation,
+                    service,
+                    body["model"],
+                    bundle,
+                    tools,
+                    reasoning_effort=effort,
+                    diag=diag,
+                    req_id=req_id,
+                    allowed_aliases=allowed_aliases,
+                    disconnect_check=_is_disconnected,
+                )
+            else:
+                res = await run_generation(
+                    service,
+                    body["model"],
+                    bundle,
+                    tools,
+                    reasoning_effort=effort,
+                    diag=diag,
+                    req_id=req_id,
+                    allowed_aliases=allowed_aliases,
+                    disconnect_check=_is_disconnected,
+                )
             diag["ttft_s"] = round(time.monotonic() - t0, 2)
             diag["status_code"] = 200
             diag["status"] = "tool_calls" if res.tool_calls else "ok"

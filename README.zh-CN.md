@@ -178,6 +178,9 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 - **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-4-hydrogen`、`gemini-neon`、`gemini-carbon`，支持 `auto` / `default` 回落至 `gemini-auto`）。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-4-hydrogen-deep`）才开启 Deep Think 扩展思考。
 - **绑定账号 / 子池隔离路由**：仅支持配置 `base_url` + `api_key` + `model` 的标准 OpenAI 客户端，直接把 `base_url` 设为 `http://127.0.0.1:48963/a/work/v1`（单号绑定）或 `http://127.0.0.1:48963/a/work,backup/v1`（子池内均衡与切号）即可；支持自定义请求头的客户端也可用 `X-GPool-Account: work` 或 `work,backup` 访问 `/v1/...`（路径与请求头同时给出且不一致时返回 `400`）。如需让默认 `/v1/...` 也避开专职槽位实现双向隔离，可设置 `GPOOL_RESERVED_ACCOUNTS`（例如 `GPOOL_RESERVED_ACCOUNTS=backup`）。
 - **单号路由背压**：绑定单号的路由无法切号，其非流式请求在号忙、冷却、排队超时（上限 `60` 秒），或上游返回过载、错误码 `1095` 时，统一返回 `429` 并附 `Retry-After`（不超过 `60` 秒；错误码为 `account_busy` / `upstream_busy`）。上游吃紧时，该号对单号路由的并发上限减半（`4 -> 2 -> 1`，到 1 仍报错则按 `503` 退避短暂停，最长 `60` 秒）；每连续成功 3 次加回一档。暂停期间到达的请求若能在排队预算内等到暂停结束，就排队等待而不立刻失败。
+- **子池背压**：多号子池（`/a/work,backup/v1`）的非流式请求遇到可切号错误时，在子池内每个号最多各试一次；自上次成功以来没有上游报错的号优先于刚出冷却的带病号。同一个号连续上游 `1095` 时冷却按 `45 -> 180 -> 600 -> 1800` 秒逐级拉长，成功一次即清零。子池全忙、排队超出预算（上限 `60` 秒）或子池内各号均报过载 / `1095` 时，统一返回 `429` 并附 `Retry-After`（`1..60` 秒），不返回 `502` / `503`。任一限定账号的非流式路由上，常规重试后仍为错误卡片或固定错误原话的回复会换号或返回 `429`，不会以 `200` 返回。
+- **后台批量流量**：限定账号的非流式请求视为后台批量流量：在号上距上次发车至少等待 `GPOOL_BATCH_MIN_INTERVAL_S`（叠加该号自身间隔），并把共享号让给正在排队的交互请求（默认 `/v1/...` 与所有流式请求）。交互请求不受批量间隔约束。
+- **微批聚合**：限定账号、无工具、无图片的非流式请求，若在 `GPOOL_BATCH_COALESCE_MS` 窗口内对同一子池与模型并发到达，且提示词有序公共行占比不低于 80%，会合并为一次上游生成：末尾为 JSON 数组 `[{"id": <整数>, "input": "<文本>", ...}]` 的请求按 id 拆回；最后一条用户消息由规则头加一段短正文组成的单段请求（规则头止于提示词累计达到 200 字后的第一个 `...:` 指令行），各自拿回纯文本输出。各请求独有的提示行作为该条的 `context` 一并发送；规则头与正文的分界拿不准时不合并。窗口内只有一条时原样发送。合并回复无法逐条精确拆回时绝不返回，改为对仍在线的请求逐条单独生成。
 - **估算 `usage` 统计**：非流式响应（含 `<1ms` 本地标题快路径）与流式响应均返回本地保守估算的 `usage`（`prompt_tokens`、`completion_tokens`、`total_tokens = prompt_tokens + completion_tokens`，计入正文、`reasoning_content` 与序列化后的 `tool_calls`）。流式模式下默认附在携带 `finish_reason` 的最终分块上，传入 `stream_options: {"include_usage": false}` 可省略。
 
 ### 终端看板 4 视图与快捷键
@@ -225,6 +228,11 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_RETRYABLE_503` | `0` | 控制非流式 HTTP `503` 响应的 `x-should-retry` 与 `Retry-After` 响应头（`0` 为 `false` 并附 `Retry-After` 防 SDK 重试放大；`1` 为 `true`；流式 `503` 在初始 `200 OK` 后通过 SSE 错误事件返回）。 |
 | `GPOOL_RESERVED_ACCOUNTS` | *（未设置）* | 逗号分隔的保留账号别名，自动从默认 `/v1/...` 均衡与切号中排除，但仍可通过 `/a/<scope>/v1` 或 `X-GPool-Account` 显式直达。 |
 | `GPOOL_ACCOUNT_MIN_INTERVAL_S` | *（未设置）* | 可选，逗号分隔的按账号最小发车间隔覆写（`alias=秒数`，别名忽略大小写，如 `batch=35,work=0`；非法、负数或非有限条目记警告并忽略）。 |
+| `GPOOL_BATCH_MIN_INTERVAL_S` | `0` | 后台批量请求（限定账号的非流式请求）在某号上距该号上次发车的最小间隔（秒），实际间隔取它与该号自身间隔的较大值；交互流量不受影响。非法、负数或非有限值记警告并忽略。在 `GET /v1/status` 中显示为 `batch_min_interval_s`。 |
+| `GPOOL_BATCH_COALESCE_MS` | `250` | 限定账号非流式请求的微批聚合窗口（毫秒）。设为 `<= 0` 关闭聚合。 |
+| `GPOOL_BATCH_COALESCE_MAX_CHARS` | `12000` | 合并后提示词的字符上限；窗口达到上限即立即发送。 |
+| `GPOOL_BATCH_COALESCE_MAX_ITEMS` | `48` | 合并条目数上限；窗口达到上限即立即发送。 |
+| `GPOOL_BATCH_TEXT_ANCHOR` | *（未设置）* | 可选，单段请求规则头的结束行（逐字匹配整行，忽略行尾空白），适用于提示词是两层嵌套的客户端。设置后，规则头止于最后一条用户消息里第一次出现的该行，其后全部是正文；不含该行的请求不按单段聚合。未设置时，按启发式寻找规则头结束行。`GET /v1/status` 只报 `batch_text_anchor_set`，不回显该行内容。 |
 | `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` | *（未设置）* | 可选，逗号分隔的按账号并发上限覆写（`alias=1..4`，别名忽略大小写，如 `batch=1`，同时封顶常规调度与单号自适应恢复上限；非法或非正条目记警告并忽略）。 |
 | `GPOOL_TOOL_OUTPUT_KEEP_RECENT` | `3` | 长对话翻译时完整保留的最近工具输出条数；更早的超长工具输出会保留头尾并插入省略标记。设为 `<= 0`（如 `0`）可关闭截断。 |
 | `GPOOL_TOOL_OUTPUT_MAX_CHARS` | `3600` | 超出 `GPOOL_TOOL_OUTPUT_KEEP_RECENT` 的更早工具输出触发头尾截断的字符阈值与长度上限（头尾各最多 1500 字并附省略标记）。设为 `<= 0` 可关闭截断。 |
