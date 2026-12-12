@@ -38,12 +38,16 @@ TABS = (
     (4, "设置"),
 )
 
+# Settings view items: 0=load balance, 1=auto failover, 2=quota sync, 3=add/renew, 4=copy client params
+SETTINGS_COUNT = 5
+SETTING_COPY_CLIENT = 4
+
 
 @dataclass
 class UIState:
     active_tab: int = 1        # 1=Overview, 2=Accounts, 3=Logs, 4=Settings
     selected_account: int = 0  # 0-based index into accounts list
-    selected_setting: int = 0  # 0..3 inside Settings view
+    selected_setting: int = 0  # 0..SETTINGS_COUNT-1 inside Settings view
     log_scroll: int = 0        # 0 = newest at top
     tick: int = 0              # incremented every 120ms for smooth animations
     account_scroll: int = 0    # top visible index for account list viewport
@@ -89,7 +93,7 @@ class UIState:
         else:
             self.selected_account = max(0, min(n_acc - 1, self.selected_account))
             self.account_scroll = max(0, min(n_acc - 1, self.account_scroll))
-        self.selected_setting = max(0, min(3, self.selected_setting))
+        self.selected_setting = max(0, min(SETTINGS_COUNT - 1, self.selected_setting))
         n_logs = len(snap.get("recent_logs") or [])
         self.log_scroll = max(0, min(max(0, n_logs - 1), self.log_scroll))
 
@@ -826,7 +830,10 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
         ("遇限自动切号", f"{pal.MINT}[已开启]{pal.RESET}" if af_on else f"{pal.AMBER}[已关闭]{pal.RESET}", "遇到 429 限流或额度耗尽时自动切至备用号重试"),
         ("立即同步网页额度", f"{pal.CYAN}[回车执行]{pal.RESET}", "向当前活跃账号拉取最新 5 小时与本周算力余量"),
         ("添加或续期账号槽位", f"{pal.CYAN}[回车进入]{pal.RESET}", "打开隔离浏览器录入新号或刷新失效 Cookie"),
+        ("复制客户端接入参数", f"{pal.CYAN}[回车复制]{pal.RESET}", "复制 Base URL 与 API Key 到剪贴板"),
     ]
+    # Narrow/short terminals: drop description rows rather than clipping trailing items.
+    with_desc = body_rows >= len(items) * 2
 
     l_lines = [box_top(pal, "运行设置 | SETTINGS (↑/↓ 选择 · Enter 切换)", left_w)]
     for idx, (title, badge, desc) in enumerate(items):
@@ -835,7 +842,8 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
         ptr = f"{pal.CYAN}{pal.BOLD}>{pal.RESET} " if is_sel else "  "
         title_cell = fit_ansi(f"{pal.WHITE}{pal.BOLD if is_sel else ''}{title}{pal.RESET}", 20, bg=bg)
         l_lines.append(box_row(pal, f"{ptr}{title_cell} {badge}", left_w, bg=bg))
-        l_lines.append(box_row(pal, f"    {pal.DIM}{desc}{pal.RESET}", left_w, bg=bg))
+        if with_desc:
+            l_lines.append(box_row(pal, f"    {pal.DIM}{desc}{pal.RESET}", left_w, bg=bg))
     while len(l_lines) < body_rows + 1:
         l_lines.append(box_row(pal, "", left_w))
     l_lines.append(box_bottom(pal, left_w))
@@ -851,6 +859,7 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
         f"{pal.CYAN}C / Q{pal.RESET}           {pal.TEXT}清空界面请求流 / 安全退出网关{pal.RESET}",
         "",
         f"{pal.DIM}监听地址: http://127.0.0.1:{snap.get('port', 48963)}/v1{pal.RESET}",
+        f"{pal.DIM}客户端填 127.0.0.1 非 localhost{pal.RESET}",
         f"{pal.DIM}代理出口: {snap.get('proxy', '直连')} | 凭据存储: 本机 DPAPI 加密{pal.RESET}",
     ]
     r_lines = [box_top(pal, "快捷键速查与安全状态 | HELP", right_w)]

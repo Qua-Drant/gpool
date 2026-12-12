@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import subprocess
 import sys
 import time
+from typing import Callable
 
 from .theme import Palette, sanitize_glyphs
-from .views import UIState, render_frame
+from .views import SETTING_COPY_CLIENT, SETTINGS_COUNT, UIState, render_frame
 
 # Windows Virtual-Key Codes (immune to VT escape sequences & RedirectStandardInput pipes)
 VK_TAB = 0x09
@@ -39,6 +41,37 @@ _CONIN_SET_MASK = 0x0088    # WINDOW_INPUT(0x08) | EXTENDED_FLAGS(0x80)
 _CTRL_ALT_MASK = 0x000F     # RIGHT_ALT(0x01) | LEFT_ALT(0x02) | RIGHT_CTRL(0x04) | LEFT_CTRL(0x08)
 _SYNC_BEGIN = "\x1b[?2026h"
 _SYNC_END = "\x1b[?2026l"
+
+
+ClipboardWriter = Callable[[str], bool]
+
+
+def _windows_clipboard_writer(text: str) -> bool:
+    """Pipe text into the system clip.exe via stdin: no shell, no temp file, absolute System32 path."""
+    if os.name != "nt":
+        return False
+    system_root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    clip_exe = os.path.join(system_root, "System32", "clip.exe")
+    if not os.path.isfile(clip_exe):
+        return False
+    try:
+        proc = subprocess.run(
+            [clip_exe],
+            input=text.encode("ascii"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def build_client_params(port: int, token: str) -> str:
+    """Clipboard payload for OpenAI-compatible clients (always 127.0.0.1, never localhost)."""
+    return f"Base URL: http://127.0.0.1:{int(port)}/v1\r\nAPI Key: {token}\r\n"
 
 
 def _enable_windows_vt() -> bool:
@@ -215,9 +248,11 @@ class _Win32ConsoleReader:
 class DashboardTUI:
     """Alternate-screen TUI with native Win32 input and on-demand routing animations."""
 
-    def __init__(self, pool, server):
+    def __init__(self, pool, server, *, token: str = "", clipboard_writer: ClipboardWriter | None = None):
         self.pool = pool
         self.server = server
+        self._token = str(token or "")
+        self._clipboard_writer: ClipboardWriter = clipboard_writer or _windows_clipboard_writer
         self.exit_action: str = "quit"  # "quit" | "add_refresh"
         self.exit_target_alias: str = ""
         self.ui = UIState()
@@ -584,7 +619,7 @@ class DashboardTUI:
         elif self.ui.active_tab == 3:
             self.ui.log_scroll = max(0, min(self._max_log_scroll(), self.ui.log_scroll + delta))
         elif self.ui.active_tab == 4:
-            self.ui.selected_setting = (self.ui.selected_setting + delta) % 4
+            self.ui.selected_setting = (self.ui.selected_setting + delta) % SETTINGS_COUNT
 
     def _activate_selected(self, *, from_space: bool = False) -> None:
         if self.ui.active_tab in (1, 2):
@@ -614,6 +649,26 @@ class DashboardTUI:
                     self._mark_interactive_notice("添加或续期账号请按 Enter 确认 (Space 仅用于切换开关)")
                     return
                 self._request_exit("add_refresh")
+            elif idx == SETTING_COPY_CLIENT:
+                self._clear_pending_exit()
+                if from_space:
+                    self._mark_interactive_notice("复制接入参数请按 Enter 确认 (Space 仅用于切换开关)")
+                    return
+                self._copy_client_params()
+
+    def _copy_client_params(self) -> None:
+        """Copy Base URL + API Key via the injected writer; the token itself never reaches the screen."""
+        if not self._token:
+            self._mark_interactive_notice("复制失败: 未获取到本机 API Token (可用 -CopyToken 单独复制)", ttl_s=4.0)
+            return
+        try:
+            ok = bool(self._clipboard_writer(build_client_params(self.pool.port, self._token)))
+        except Exception:
+            ok = False
+        if ok:
+            self._mark_interactive_notice("已复制接入参数到剪贴板，客户端请填 127.0.0.1 勿填 localhost", ttl_s=5.0)
+        else:
+            self._mark_interactive_notice("复制失败: 剪贴板不可用 (可用 -CopyToken 单独复制 Token)", ttl_s=4.0)
 
     def _dispatch_vt_seq(self, seq: str) -> bool:
         """Fallback parser if a terminal emits ANSI VT escape sequences instead of Win32 VK codes."""
