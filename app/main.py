@@ -4,6 +4,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from .coalesce import BatchCoalescer
 from .errors import UpstreamError, retryable_503_enabled
 from .gemini_service import GeminiService
 from .openai_api import router
@@ -25,6 +26,7 @@ def create_app(
     )
     app.state.token = token
     app.state.gemini = service if service is not None else GeminiService(fixture_port)
+    app.state.coalescer = BatchCoalescer()
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:

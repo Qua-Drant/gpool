@@ -19,7 +19,17 @@ import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .main import create_app
-from .pool import AccountPool, parse_account_concurrency_overrides, parse_account_min_intervals
+from .pool import (
+    BATCH_COALESCE_DEFAULT_MAX_CHARS,
+    BATCH_COALESCE_DEFAULT_MAX_ITEMS,
+    BATCH_COALESCE_DEFAULT_MS,
+    AccountPool,
+    parse_account_concurrency_overrides,
+    parse_account_min_intervals,
+    parse_batch_min_interval,
+    parse_float_setting,
+    parse_int_setting,
+)
 from .tui import DashboardTUI
 
 HOST = "127.0.0.1"
@@ -282,6 +292,29 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
         os.environ.get("GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES", ""),
         warn=config_warnings.append,
     )
+    batch_min_interval = parse_batch_min_interval(
+        os.environ.get("GPOOL_BATCH_MIN_INTERVAL_S", ""),
+        warn=config_warnings.append,
+    )
+    coalesce_ms = parse_float_setting(
+        os.environ.get("GPOOL_BATCH_COALESCE_MS", ""),
+        env_name="GPOOL_BATCH_COALESCE_MS",
+        default=BATCH_COALESCE_DEFAULT_MS,
+        allow_negative=True,
+        warn=config_warnings.append,
+    )
+    coalesce_max_chars = parse_int_setting(
+        os.environ.get("GPOOL_BATCH_COALESCE_MAX_CHARS", ""),
+        env_name="GPOOL_BATCH_COALESCE_MAX_CHARS",
+        default=BATCH_COALESCE_DEFAULT_MAX_CHARS,
+        warn=config_warnings.append,
+    )
+    coalesce_max_items = parse_int_setting(
+        os.environ.get("GPOOL_BATCH_COALESCE_MAX_ITEMS", ""),
+        env_name="GPOOL_BATCH_COALESCE_MAX_ITEMS",
+        default=BATCH_COALESCE_DEFAULT_MAX_ITEMS,
+        warn=config_warnings.append,
+    )
     has_pacing = min_interval > 0.0 or any(v > 0.0 for v in account_min_intervals.values())
     pool = AccountPool(
         fixture_port=None,
@@ -298,6 +331,10 @@ def _build_pool_from_payload(port: int, payload: dict) -> tuple[AccountPool, str
         reserved_accounts=_env_reserved_accounts(),
         account_min_interval_s=account_min_intervals,
         account_concurrency_overrides=account_concurrency,
+        batch_min_interval_s=batch_min_interval,
+        batch_coalesce_ms=coalesce_ms,
+        batch_coalesce_max_chars=coalesce_max_chars,
+        batch_coalesce_max_items=coalesce_max_items,
     )
     accounts = payload.get("accounts")
     preferred = str(payload.get("active") or "").strip()

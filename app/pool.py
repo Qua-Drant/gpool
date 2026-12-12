@@ -57,12 +57,20 @@ PINNED_MAX_WAIT_S = float(PINNED_RETRY_AFTER_MAX_S)
 PINNED_RECOVER_SUCCESSES = 3
 PINNED_RETRY_AFTER_S = 5.0
 PINNED_PAUSE_REASON = "降并发"
+# Multi-account sub-pools fail over instead: repeated 1095 on one account cools it for longer each time,
+# until one successful generation clears the count.
+SUBPOOL_1095_COOLDOWN_STEPS_S = (45.0, 180.0, 600.0, 1800.0)
+SUBPOOL_1095_COOLDOWN_REASON = "1095 阶梯冷却"
+BATCH_COALESCE_DEFAULT_MS = 250.0
+BATCH_COALESCE_DEFAULT_MAX_CHARS = 12000
+BATCH_COALESCE_DEFAULT_MAX_ITEMS = 48
 RENEW_TRIGGER_CODES = frozenset({"session_expired", "auth_error"})
 UPSTREAM_COOLDOWN_REASONS = frozenset({
     "连续1155·需续期",
     "连续上游报错",
     UPSTREAM_503_COOLDOWN_REASON,
     PINNED_PAUSE_REASON,
+    SUBPOOL_1095_COOLDOWN_REASON,
 })
 _DISCONNECT_POLL_S = 0.2
 _logger = logging.getLogger("gpool.pool")
@@ -167,6 +175,57 @@ def parse_account_concurrency_overrides(
             val = 4
         out[alias.lower()] = val
     return out
+
+
+def parse_float_setting(
+    raw: str,
+    *,
+    env_name: str,
+    default: float,
+    allow_negative: bool = False,
+    warn: Callable[[str], None] | None = None,
+) -> float:
+    """Parse one float setting; an invalid, non-finite or (unless allowed) negative value keeps the default."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return default
+    try:
+        val = float(text)
+    except ValueError:
+        val = math.nan
+    if not math.isfinite(val) or (val < 0.0 and not allow_negative):
+        _emit_config_warning(
+            f"{env_name}: 值 '{_safe_config_token(text)}' 必须为{'有限数' if allow_negative else '非负有限数'}，已忽略",
+            warn,
+        )
+        return default
+    return 0.0 if val == 0.0 else val
+
+
+def parse_int_setting(
+    raw: str,
+    *,
+    env_name: str,
+    default: int,
+    warn: Callable[[str], None] | None = None,
+) -> int:
+    """Parse one positive integer setting; anything else keeps the default."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text:
+        return default
+    try:
+        val = int(text)
+    except ValueError:
+        val = 0
+    if val <= 0:
+        _emit_config_warning(f"{env_name}: 值 '{_safe_config_token(text)}' 必须为正整数，已忽略", warn)
+        return default
+    return val
+
+
+def parse_batch_min_interval(raw: str, *, warn: Callable[[str], None] | None = None) -> float:
+    """Parse GPOOL_BATCH_MIN_INTERVAL_S (seconds); invalid, negative or non-finite values mean 0 with a warning."""
+    return parse_float_setting(raw, env_name="GPOOL_BATCH_MIN_INTERVAL_S", default=0.0, warn=warn)
 
 
 def format_safe_upstream_error(error_code: int | None = None, http_status: int | None = None) -> str:
@@ -309,6 +368,11 @@ class AccountSlot:
         return "CLOSED"
 
 
+def _slot_is_healthy(slot: AccountSlot) -> bool:
+    """No upstream error since the last success: a cooled-down account with errors is still unproven."""
+    return slot.consecutive_upstream_errors == 0 and slot.consecutive_503 == 0 and not slot.needs_renew
+
+
 class AccountPool:
     """Drop-in facade compatible with GeminiService while managing multiple isolated Google accounts."""
 
@@ -330,6 +394,10 @@ class AccountPool:
         reserved_accounts: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
         account_min_interval_s: Mapping[str, float] | None = None,
         account_concurrency_overrides: Mapping[str, int] | None = None,
+        batch_min_interval_s: float = 0.0,
+        batch_coalesce_ms: float = BATCH_COALESCE_DEFAULT_MS,
+        batch_coalesce_max_chars: int = BATCH_COALESCE_DEFAULT_MAX_CHARS,
+        batch_coalesce_max_items: int = BATCH_COALESCE_DEFAULT_MAX_ITEMS,
     ):
         self.fixture_port = fixture_port
         self.auto_failover = auto_failover
@@ -382,8 +450,20 @@ class AccountPool:
                     _logger.warning("account_concurrency_overrides: 忽略账号 '%s' 的非正并发值", alias)
                     continue
                 self.account_concurrency_overrides[alias.lower()] = min(4, cval)
+        batch_interval = float(batch_min_interval_s) if isinstance(batch_min_interval_s, (int, float)) else math.nan
+        if not math.isfinite(batch_interval) or batch_interval < 0.0:
+            _logger.warning("batch_min_interval_s: 忽略负值或非有限间隔")
+            batch_interval = 0.0
+        # Minimum gap before a background batch dispatch on any account; interactive traffic ignores it.
+        self.batch_min_interval_s = batch_interval
+        # JSON array micro-batch coalescing window for scoped non-streaming requests (<= 0 disables it).
+        self.batch_coalesce_ms = float(batch_coalesce_ms)
+        self.batch_coalesce_max_chars = max(1, int(batch_coalesce_max_chars))
+        self.batch_coalesce_max_items = max(1, int(batch_coalesce_max_items))
         self._reserved_fallback_warned = False
         self._sched_waiters: list[asyncio.Event] = []
+        # Interactive requests queued per account: background batch requests leave these accounts to them.
+        self._interactive_waiting: dict[str, int] = {}
         self._queued_by_scope: dict[str, int] = {}
         self._queued_total = 0
 
@@ -812,26 +892,60 @@ class AccountPool:
         queue_scope_key: str | None = None,
         disconnect_check: Callable[[], Awaitable[bool]] | None = None,
         pinned: bool = False,
+        batch: bool = False,
+        bounded: bool = False,
+        exclude: frozenset[str] = frozenset(),
+        deadline_at: float | None = None,
     ) -> SlotLease:
         """Centralized pool scheduler: atomically select, reserve, pace, queue, or fast-fail within scope.
 
         ``pinned`` marks a single-account route: it honors the account's adaptive concurrency limit,
         always queues through cooldowns that end within its budget (at most PINNED_MAX_WAIT_S), and
         reports busy, cooling and queue limits as 429 instead of 503.
+
+        ``bounded`` gives a multi-account sub-pool the same 429 budget (``deadline_at`` when given) and
+        prefers healthy accounts: one still recovering from upstream errors is used only when no healthy
+        account can dispatch within the budget. ``exclude`` skips accounts that already failed this request.
+
+        ``batch`` marks background batch traffic: it also waits ``batch_min_interval_s`` after the account's
+        last dispatch and leaves an account to interactive requests already queued for it.
         """
         is_scoped = allowed_aliases is not None
+        limited = pinned or bounded
         if queue_scope_key is not None:
             scope_key = queue_scope_key
         else:
             scope_key = "" if not is_scoped else ",".join(sorted(allowed_aliases))
         start_mono = time.monotonic()
-        if pinned:
+        if deadline_at is not None:
+            deadline = deadline_at
+        elif limited:
             deadline = start_mono + self.pinned_queue_budget_s()
         else:
             deadline = (start_mono + self.queue_timeout_s) if self.queue_timeout_s > 0.0 else None
         enqueued = False
         pacing_wait_s = 0.0
         woken_attempted: set[str] = set()
+        interactive_hold: tuple[str, ...] = ()
+        batch_gap = self.batch_min_interval_s if batch else 0.0
+
+        def dispatch_at(slot: AccountSlot) -> float:
+            at = self.slot_earliest_dispatch_at(slot)
+            if batch_gap > 0.0:
+                svc = slot.service
+                if getattr(svc, "_has_dispatched", False) or svc.last_dispatch_at > 0.0:
+                    at = max(at, svc.last_dispatch_at + batch_gap)
+            return at
+
+        def hold_for_interactive(slots: list[AccountSlot]) -> None:
+            nonlocal interactive_hold
+            aliases = tuple(s.alias for s in slots)
+            if aliases == interactive_hold:
+                return
+            self._drop_interactive_hold(interactive_hold)
+            for alias in aliases:
+                self._interactive_waiting[alias] = self._interactive_waiting.get(alias, 0) + 1
+            interactive_hold = aliases
 
         def serves(slot: AccountSlot) -> bool:
             return not model or slot.service.supports_model(model) is not False
@@ -843,12 +957,12 @@ class AccountPool:
             return slot.pinned_capacity() if pinned else slot.service.max_concurrency
 
         def busy(base: UpstreamError, retry_after: float) -> UpstreamError:
-            if pinned:
+            if limited:
                 return pinned_busy_error(ACCOUNT_BUSY, retry_after=retry_after)
             return overload_error(base, retry_after=retry_after)
 
         def slot_ready_at(slot: AccountSlot) -> float:
-            return max(slot.effective_cooldown_until(model), self.slot_earliest_dispatch_at(slot))
+            return max(slot.effective_cooldown_until(model), dispatch_at(slot))
 
         def pinned_hint(slots: list[AccountSlot], now_ts: float) -> float:
             waits = [slot_ready_at(s) - now_ts for s in slots]
@@ -895,6 +1009,10 @@ class AccountPool:
 
                 now = time.monotonic()
                 candidates = self.scoped_slots(allowed_aliases)
+                if exclude:
+                    candidates = [s for s in candidates if s.alias not in exclude]
+                    if not candidates:
+                        raise busy(QUEUE_TIMEOUT, PINNED_RETRY_AFTER_S)
                 if not candidates:
                     return SlotLease(alias=self.active_alias or "main", _released=True)
 
@@ -959,7 +1077,7 @@ class AccountPool:
                     uncooled_tmp = [s for s in active_serving if s.effective_cooldown_until(model) <= now]
                     needs_stagger = (not uncooled_tmp) or all(
                         s.in_flight_load() > 0
-                        or self.slot_earliest_dispatch_at(s) > now
+                        or dispatch_at(s) > now
                         or (s.service.last_used_at > 0 and (now - s.service.last_used_at) < 10.0)
                         for s in uncooled_tmp
                     )
@@ -996,11 +1114,19 @@ class AccountPool:
                     continue
 
                 uncooled_serving = [s for s in active_serving if s.effective_cooldown_until(model) <= now]
+                if bounded and len(uncooled_serving) > 1:
+                    healthy = [s for s in uncooled_serving if _slot_is_healthy(s)]
+                    if 0 < len(healthy) < len(uncooled_serving):
+                        rem = (deadline - now) if deadline is not None else 0.0
+                        if any(s.in_flight_load() < capacity(s) and dispatch_at(s) - now <= rem for s in healthy):
+                            uncooled_serving = healthy
                 ready = [
                     s
                     for s in uncooled_serving
-                    if s.in_flight_load() < capacity(s) and now >= self.slot_earliest_dispatch_at(s)
+                    if s.in_flight_load() < capacity(s) and now >= dispatch_at(s)
                 ]
+                if batch and self._interactive_waiting:
+                    ready = [s for s in ready if not self._interactive_waiting.get(s.alias)]
                 if ready:
                     sticky_match = (
                         next((s for s in ready if s.alias == sticky_alias), None)
@@ -1019,7 +1145,8 @@ class AccountPool:
                     min_cool_s = min(max(0.0, s.effective_cooldown_until(model) - now) for s in active_serving)
                     min_ready_s = min(max(0.0, slot_ready_at(s) - now) for s in active_serving)
                     enforce_cooldown = (
-                        pinned
+                        limited
+                        or batch_gap > 0.0
                         or self.queue_timeout_s > 0.0
                         or self.min_interval_s > 0.0
                         or any(self.effective_min_interval_s(s.alias) > 0.0 for s in active_serving)
@@ -1047,13 +1174,13 @@ class AccountPool:
                         if rem_budget <= 0.0:
                             raise busy(
                                 QUEUE_TIMEOUT,
-                                pinned_hint(active_serving, now) if pinned else non_pinned_hint(active_serving, now),
+                                pinned_hint(active_serving, now) if limited else non_pinned_hint(active_serving, now),
                             )
                         min_det_wait = min(max(0.0, slot_ready_at(s) - now) for s in active_serving)
                         if min_det_wait > rem_budget:
                             raise busy(
                                 QUEUE_TIMEOUT,
-                                pinned_hint(active_serving, now) if pinned else max(1.0, min_det_wait),
+                                pinned_hint(active_serving, now) if limited else max(1.0, min_det_wait),
                             )
                     cooling_waits = [
                         slot_ready_at(s) - now
@@ -1061,9 +1188,9 @@ class AccountPool:
                         if s.effective_cooldown_until(model) > now
                     ]
                     paced_waits = [
-                        self.slot_earliest_dispatch_at(s) - now
+                        dispatch_at(s) - now
                         for s in uncooled_serving
-                        if s.in_flight_load() < capacity(s) and self.slot_earliest_dispatch_at(s) > now
+                        if s.in_flight_load() < capacity(s) and dispatch_at(s) > now
                     ]
                     if paced_waits:
                         min_paced = min(paced_waits)
@@ -1083,7 +1210,7 @@ class AccountPool:
                     if not self._can_enqueue(scope_key):
                         raise busy(
                             QUEUE_FULL,
-                            pinned_hint(active_serving, now) if pinned else non_pinned_hint(active_serving, now),
+                            pinned_hint(active_serving, now) if limited else non_pinned_hint(active_serving, now),
                         )
                     self._queued_total += 1
                     self._queued_by_scope[scope_key] = self._queued_by_scope.get(scope_key, 0) + 1
@@ -1095,12 +1222,14 @@ class AccountPool:
                     if rem <= 0.0:
                         raise busy(
                             QUEUE_TIMEOUT,
-                            pinned_hint(active_serving, now) if pinned else non_pinned_hint(active_serving, now),
+                            pinned_hint(active_serving, now) if limited else non_pinned_hint(active_serving, now),
                         )
                     slice_s = min(slice_s, rem)
                 if disconnect_check is not None:
                     slice_s = min(slice_s, _DISCONNECT_POLL_S)
                 slice_s = max(0.005, slice_s)
+                if not batch:
+                    hold_for_interactive(uncooled_serving)
 
                 wait_ev = asyncio.Event()
                 self._sched_waiters.append(wait_ev)
@@ -1121,6 +1250,17 @@ class AccountPool:
                     self._queued_by_scope[scope_key] = left
                 else:
                     self._queued_by_scope.pop(scope_key, None)
+            if interactive_hold:
+                self._drop_interactive_hold(interactive_hold)
+                self._notify_scheduler()
+
+    def _drop_interactive_hold(self, aliases: tuple[str, ...]) -> None:
+        for alias in aliases:
+            left = self._interactive_waiting.get(alias, 0) - 1
+            if left > 0:
+                self._interactive_waiting[alias] = left
+            else:
+                self._interactive_waiting.pop(alias, None)
 
     async def refresh_active_quota(self, *, force: bool = True) -> dict[str, Any]:
         svc = self.active_service
@@ -1145,7 +1285,10 @@ class AccountPool:
         notice = self.last_notice or ""
         if not alias or alias not in notice:
             return False
-        return any(tag in notice for tag in ("建议续期", "连续1155", "连续 1211", "上游 1211", "连续上游报错", "503 过载"))
+        return any(
+            tag in notice
+            for tag in ("建议续期", "连续1155", "连续 1211", "上游 1211", "连续上游报错", "503 过载", "上游 1095")
+        )
 
     def record_upstream_success(
         self,
@@ -1363,6 +1506,61 @@ class AccountPool:
             return True
 
         return False
+
+    def record_subpool_fault(
+        self,
+        alias: str,
+        code: str,
+        *,
+        error_code: int | None = None,
+        http_status: int | None = None,
+        model: str = "",
+    ) -> None:
+        """Record a failover-eligible error seen by a multi-account sub-pool request on one account only.
+
+        Upstream 1095 cools the account by SUBPOOL_1095_COOLDOWN_STEPS_S, one step further per consecutive
+        upstream error; a successful generation resets the count. Other errors keep their usual bookkeeping.
+        """
+        if code == "upstream_overloaded":
+            self.record_upstream_overloaded(alias)
+            return
+        if code != "upstream_error":
+            self.record_failover_fault(alias, code, model=model)
+            return
+        if error_code != UPSTREAM_ERROR_1095_CODE:
+            self.record_upstream_error(alias, error_code=error_code, http_status=http_status, model=model)
+            return
+        slot = self.get_slot(alias)
+        if slot is None or slot.service.state is not SessionState.ACTIVE:
+            return
+        slot.error_epoch += 1
+        slot.last_error_code = UPSTREAM_ERROR_1095_CODE
+        slot.last_error = format_safe_upstream_error(UPSTREAM_ERROR_1095_CODE)
+        slot.consecutive_upstream_errors += 1
+        slot.consecutive_error_1155 = 0
+        steps = SUBPOOL_1095_COOLDOWN_STEPS_S
+        cool_s = steps[min(slot.consecutive_upstream_errors, len(steps)) - 1]
+        prev_until = slot.service.cooldown_until
+        target_until = time.monotonic() + cool_s
+        slot.service.cooldown_until = max(prev_until, target_until)
+        if slot.needs_renew:
+            if not slot.service.cooldown_reason:
+                slot.service.cooldown_reason = "连续1155·需续期"
+        elif not (prev_until > target_until and slot.service.cooldown_reason):
+            slot.service.cooldown_reason = SUBPOOL_1095_COOLDOWN_REASON
+            self.last_notice = f"{slot.alias} 上游 1095，冷却 {int(cool_s)}s"
+        self._notify_scheduler()
+
+    def subpool_retry_after_s(self, allowed_aliases: tuple[str, ...], *, model: str = "") -> int:
+        """Retry-After (1..60s) for an exhausted sub-pool: when its first account is ready again."""
+        now = time.monotonic()
+        waits = [
+            max(slot.effective_cooldown_until(model), self.slot_earliest_dispatch_at(slot)) - now
+            for slot in self.scoped_slots(allowed_aliases)
+        ]
+        waits = [w for w in waits if w > 0.0]
+        hint = min(waits) if waits else PINNED_RETRY_AFTER_S
+        return min(int(PINNED_MAX_WAIT_S), max(1, math.ceil(hint)))
 
     def record_failover_fault(self, failed_alias: str, error_code: str, *, model: str = "") -> AccountSlot | None:
         """Apply cooldown / renew markers to a failed slot without switching accounts."""
@@ -1836,6 +2034,7 @@ class AccountPool:
             "total_requests": self.total_requests,
             "failed_requests": self.failed_requests,
             "queued_requests": self._queued_total,
+            "batch_min_interval_s": self.batch_min_interval_s,
             "reserved_accounts": sorted(self.reserved_aliases),
             "error_rate": err_rate,
             "success_rate": succ_rate,
