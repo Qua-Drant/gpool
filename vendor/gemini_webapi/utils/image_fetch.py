@@ -4,6 +4,7 @@
 # lh[3-6].googleusercontent.com/rd-gg-dl) using short-lived cookieless AsyncSession objects, a positive
 # host-only cookie allowlist for the single relay hop, per-hop URL validation, bounded streaming, magic-byte
 # checks, and credential-free error mapping that never reuses the restricted SessionTransport endpoints.
+# Modified 2026-12-14: image_dimensions stops at the JPEG end-of-image marker and rejects sides above 65535.
 """Bounded, isolated download of a Gemini generated image (never written to disk)."""
 
 from __future__ import annotations
@@ -306,8 +307,18 @@ def _main_type(headers: Any) -> str:
     return str(headers.get("content-type") or "").split(";", 1)[0].strip().lower()
 
 
+MAX_IMAGE_SIDE = 65535
+
+
 def image_dimensions(data: bytes, mime_type: str) -> tuple[int, int] | None:
-    """Read width and height from PNG IHDR, JPEG SOFn, or WebP VP8/VP8L/VP8X headers in memory."""
+    """Read width and height from PNG IHDR, JPEG SOFn, or WebP VP8/VP8L/VP8X headers; None above 65535 a side."""
+    dims = _raw_image_dimensions(data, mime_type)
+    if dims is None or dims[0] > MAX_IMAGE_SIDE or dims[1] > MAX_IMAGE_SIDE:
+        return None
+    return dims
+
+
+def _raw_image_dimensions(data: bytes, mime_type: str) -> tuple[int, int] | None:
     try:
         if mime_type == "image/png":
             if len(data) >= 24 and data[12:16] == b"IHDR":
@@ -335,6 +346,8 @@ def image_dimensions(data: bytes, mime_type: str) -> tuple[int, int] | None:
                 if marker == 0xFF:
                     i += 1
                     continue
+                if marker == 0xD9:
+                    return None
                 if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
                     i += 2
                     continue

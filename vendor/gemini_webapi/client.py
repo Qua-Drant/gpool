@@ -11,6 +11,8 @@
 # Modified 2026-12-13: added generate_image (temporary chat, generated_images only, in-memory pinned-chain fetch via
 # utils.image_fetch, then shielded bounded GzXR5e cleanup in finally for any returned cid) and the private
 # _generate cleanup_sink/upload_settle_s options; existing chat calls keep their wire protocol and cleanup timing.
+# Modified 2026-12-14: generate_image attaches the returned reply text to ImageGenerationError in memory only
+# (never in its message) so the caller can record a sanitized reply category.
 import asyncio
 import builtins
 import codecs
@@ -813,7 +815,10 @@ class GeminiClient:
             candidate = output.candidates[output.chosen]
             generated = [img for img in (candidate.generated_images or []) if isinstance(img, GeneratedImage)]
             if not generated:
-                raise ImageGenerationError("Gemini returned no generated image.")
+                err = ImageGenerationError("Gemini returned no generated image.")
+                # In-memory only, for the caller's sanitized reply category; never part of the message.
+                err.reply_text = candidate.text or ""
+                raise err
             fetched = await fetch_generated_image(
                 generated[0].url,
                 transport=self._live_client,

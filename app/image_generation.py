@@ -16,6 +16,7 @@ import os
 import re
 import time
 from typing import Any
+import uuid
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -32,6 +33,7 @@ from gemini_webapi.utils.image_fetch import (
 
 from .errors import FAILED, QUEUE_TIMEOUT, UNAVAILABLE, UpstreamError, detached, error_numbers, error_type_name
 from .gemini_service import SessionState
+from .generation import _canon_refusal_text, _is_refusal
 from .local_boundary import (
     CONTENT_TYPE,
     MAX_IMAGES_PER_REQUEST,
@@ -66,6 +68,18 @@ _FAILOVER_CODES = frozenset({
     "gateway_queue_full",
     "gateway_queue_timeout",
 })
+# Generation-stage faults recorded on the failed account before trying the next one, with the chat path's
+# bookkeeping: cooldown / renew markers (record_failover_fault), 503 backoff (record_upstream_overloaded), and
+# the consecutive upstream-error count (record_upstream_error). Image-host fetch faults are never recorded.
+_RECORDED_FAULT_CODES = frozenset({
+    "rate_limited",
+    "usage_limit",
+    "session_expired",
+    "server_verification_required",
+    "session_circuit_open",
+})
+# Recorded canned reply when the model does not see the uploaded reference image (Phase-0 probe sample).
+_NO_ACCESS_PREFIXES = ("normally i can help with things like this, but i don't seem to have access to that content",)
 _RESIDUE_LINE_RE = re.compile(r"(?m)^[ \t]*_\d{1,6}[ \t]*$")
 _BLANK_RUN_RE = re.compile(r"\n{3,}")
 
@@ -222,6 +236,20 @@ def clean_reply_text(service: Any, text: str) -> str:
     return cleaned
 
 
+def classify_no_image_reply(text: str) -> str:
+    """Category of the text that came back without a generated image; the text itself is never kept."""
+    if not text or not text.strip():
+        return "empty"
+    cleaned = _RESIDUE_LINE_RE.sub("", ARTIFACTS_RE.sub("", text)).strip()
+    if not cleaned:
+        return "placeholder_only"
+    if _canon_refusal_text(cleaned).startswith(_NO_ACCESS_PREFIXES):
+        return "no_access_to_content"
+    if _is_refusal(cleaned):
+        return "canned_refusal"
+    return "other_text"
+
+
 def contract_error(exc: UpstreamError) -> UpstreamError:
     """Keep the documented status set (400/401/404/429/502/503) with fixed, credential-free messages."""
     if exc.status_code in CONTRACT_STATUSES:
@@ -246,7 +274,9 @@ def _map_local_fault(exc: BaseException) -> UpstreamError:
 _LOCAL_FAULTS = (ImageFetchError, ImageFetchRateLimited, ImageGenerationError)
 
 
-async def _attempt(service: Any, alias: str, req: ImageRequest, settle_s: float) -> ImageGenerationResult:
+async def _attempt(
+    service: Any, alias: str, req: ImageRequest, settle_s: float, diag: dict[str, Any] | None = None
+) -> ImageGenerationResult:
     """One generation on one account. Image-host faults are re-raised only after the session operation closes."""
     local_fault: BaseException | None = None
     result: ImageGenerationResult | None = None
@@ -263,9 +293,51 @@ async def _attempt(service: Any, alias: str, req: ImageRequest, settle_s: float)
         except _LOCAL_FAULTS as exc:
             local_fault = exc
     if local_fault is not None:
-        raise _map_local_fault(local_fault) from None
+        if isinstance(local_fault, ImageGenerationError) and diag is not None:
+            reply = getattr(local_fault, "reply_text", "")
+            reply = reply if isinstance(reply, str) else ""
+            diag["no_image_reply"] = classify_no_image_reply(reply)
+            diag["no_image_text_chars"] = len(reply)
+        mapped = _map_local_fault(local_fault)
+        mapped.local_fault = True  # image-host or no-image fault: never recorded against the account
+        raise mapped from None
     assert result is not None
     return result
+
+
+def record_generation_fault(service: Any, alias: str, exc: UpstreamError, model: str) -> bool:
+    """Record a generation-stage fault on ``alias`` like the chat path; True when the next account may serve."""
+    if exc.code == "upstream_overloaded":
+        if hasattr(service, "record_upstream_overloaded"):
+            service.record_upstream_overloaded(alias)
+        return True
+    if exc.code == "upstream_error":
+        if not hasattr(service, "record_upstream_error"):
+            return False
+        err_code, http_status = error_numbers(exc)
+        return bool(service.record_upstream_error(alias, error_code=err_code, http_status=http_status, model=model))
+    if exc.code in _RECORDED_FAULT_CODES and hasattr(service, "record_failover_fault"):
+        service.record_failover_fault(alias, exc.code, model=model)
+    return exc.code in _FAILOVER_CODES
+
+
+def next_candidate(service: Any, remaining: list[str], model: str) -> str:
+    """First candidate in order that is not cooling; when every one is cooling, the one ready soonest.
+
+    A cooling account is skipped only while another candidate is left, so a single-account list (``/a/main``)
+    keeps queueing through its cooldown within the pinned budget exactly as before.
+    """
+    if len(remaining) <= 1 or not hasattr(service, "get_slot"):
+        return remaining[0]
+    now = time.monotonic()
+    ready_at: dict[str, float] = {}
+    for alias in remaining:
+        slot = service.get_slot(alias)
+        until = slot.effective_cooldown_until(model) if slot is not None else 0.0
+        if until <= now:
+            return alias
+        ready_at[alias] = until
+    return min(remaining, key=lambda a: ready_at[a])
 
 
 async def generate(
@@ -275,6 +347,7 @@ async def generate(
     allowed_aliases: tuple[str, ...] | None,
     disconnect_check: Callable[[], Awaitable[bool]] | None = None,
     diag: dict[str, Any] | None = None,
+    req_id: str | None = None,
 ) -> tuple[str, ImageGenerationResult]:
     """Try each candidate account at most once; stop at the first image-host fault (no blind replays)."""
     order = parse_account_order(os.environ.get("GPOOL_IMAGE_ACCOUNT_ORDER"))
@@ -284,7 +357,10 @@ async def generate(
     settle_s = upload_settle_s()
     last_error: UpstreamError | None = None
     tried: list[str] = []
-    for alias in aliases:
+    remaining = list(aliases)
+    while remaining:
+        alias = next_candidate(service, remaining, req.model)
+        remaining.remove(alias)
         if hasattr(service, "slots"):
             slot = service.get_slot(alias)
             if slot is None:
@@ -308,6 +384,8 @@ async def generate(
                 continue
         else:
             lease = None
+        if tried and diag is not None:
+            diag["failover_from"] = tried[-1]
         tried.append(alias)
         if diag is not None:
             diag["account"] = alias
@@ -315,11 +393,17 @@ async def generate(
             if lease is not None:
                 diag["queue_wait_ms"] = round(float(getattr(lease, "queue_wait_ms", 0.0) or 0.0), 1)
                 diag["paced_ms"] = round(float(getattr(lease, "paced_ms", 0.0) or 0.0), 1)
+            if hasattr(service, "slot_error_epoch"):
+                diag["error_epoch"] = service.slot_error_epoch(alias)
+        if req_id and hasattr(service, "mark_slot_acquired"):
+            service.mark_slot_acquired(req_id, alias)
         try:
-            result = await _attempt(service, alias, req, settle_s)
+            result = await _attempt(service, alias, req, settle_s, diag)
             return alias, result
         except UpstreamError as exc:
-            if exc.code in _FAILOVER_CODES:
+            if getattr(exc, "local_fault", False):
+                raise
+            if record_generation_fault(service, alias, exc, req.model):
                 last_error = exc
                 continue
             raise
@@ -357,6 +441,10 @@ async def handle(
     allowed_aliases, route_scope, route_source = resolve_scope(request, service, path_scope=path_scope)
     req = await read_image_request(request)
     started = time.monotonic()
+    req_id = uuid.uuid4().hex[:10]
+    track = hasattr(service, "begin_request") and hasattr(service, "finish_request")
+    if track:
+        service.begin_request(req_id, req.model, None)
     diag: dict[str, Any] = {
         "time": time.strftime("%H:%M:%S"),
         "kind": "image",
@@ -394,7 +482,12 @@ async def handle(
             raise detached(QUEUE_TIMEOUT) from None
         try:
             alias, result = await generate(
-                service, req, allowed_aliases=allowed_aliases, disconnect_check=_disconnected, diag=diag
+                service,
+                req,
+                allowed_aliases=allowed_aliases,
+                disconnect_check=_disconnected,
+                diag=diag,
+                req_id=req_id if track else None,
             )
         finally:
             lock.release()
@@ -443,5 +536,46 @@ async def handle(
         raise
     finally:
         diag["total_s"] = round(time.monotonic() - started, 3)
+        epoch = diag.pop("error_epoch", None)
         if diag_log is not None:
             diag_log.append(diag)
+        if track:
+            _finish_request(service, req_id, diag, error_epoch=epoch)
+
+
+def history_note(diag: dict[str, Any]) -> str:
+    """Request-history note from counts and sizes only: never the prompt, image bytes, URLs or reply text."""
+    parts = ["生图"]
+    if diag.get("route_scope"):
+        parts.insert(0, f"[{diag['route_scope']}]")
+    if diag.get("images"):
+        parts.append(f"参考图{int(diag['images'])}")
+    if diag.get("image_bytes"):
+        parts.append(f"{int(diag['image_bytes'])}B")
+    if diag.get("failover_from"):
+        parts.append(f"切号成功<-{diag['failover_from']}" if diag.get("status") == "ok" else f"切号<-{diag['failover_from']}")
+    if diag.get("status") not in ("ok", "pending") and diag.get("error_type"):
+        parts.append(str(diag["error_type"]))
+    if diag.get("no_image_reply"):
+        parts.append(f"无图:{diag['no_image_reply']}/{int(diag.get('no_image_text_chars') or 0)}字")
+    return " ".join(parts)
+
+
+def _finish_request(service: Any, req_id: str, diag: dict[str, Any], *, error_epoch: int | None) -> None:
+    try:
+        service.finish_request(
+            req_id,
+            path="/v1/images/generations",
+            account=str(diag.get("account") or getattr(service, "active_alias", "") or "main"),
+            model=str(diag.get("model") or ""),
+            status_code=int(diag.get("status_code") or (499 if diag.get("status") == "cancelled" else 500)),
+            status_text=str(diag.get("status") if diag.get("status") != "pending" else "error"),
+            ttft_s=None,
+            total_s=diag.get("total_s"),
+            note=history_note(diag),
+            tokens_est=0,
+            expected_error_epoch=error_epoch,
+        )
+    except Exception:
+        # Bookkeeping must never mask the request's own result.
+        pass

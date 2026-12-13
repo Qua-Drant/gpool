@@ -29,13 +29,14 @@ from curl_cffi.requests.cookies import CurlMorsel
 import httpx
 import pytest
 
-from app import image_generation
+from app import image_generation, openai_api
 from app.gemini_service import GeminiService, SessionState
 from app.main import create_app
 from app.pool import AccountPool
 from gemini_webapi.constants import COOKIE_1PSID as PSID, COOKIE_1PSIDTS as PSIDTS, GRPC, Endpoint
 from gemini_webapi.exceptions import (
     APIError,
+    ImageGenerationError,
     AuthError,
     ServerVerificationRequired,
     TemporarilyBlockedError,
@@ -1248,6 +1249,184 @@ async def test_image_route_does_not_use_coalescer(monkeypatch):
     assert resp.status_code == 200 and called == []
 
 
+# ---- R1 review fixes: fault cooldown before failover, skip cooling slots, request history ----
+
+
+async def test_failover_cools_limited_account_so_next_request_skips_it(monkeypatch):
+    """Counterexample 1: ultra hits its usage limit; the second request must not hit ultra again."""
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "ultra,main")
+    pool, log = _pool(["main", "ultra"], scripts={"ultra": [UsageLimitExceededError("limit")]}, reserved=("ultra",))
+    first = await _post(pool)
+    second = await _post(pool)
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json()["text"] == "from main" and second.json()["text"] == "from main"
+    assert log == ["ultra", "main", "main"]
+    ultra = pool.get_slot("ultra")
+    assert ultra.service.cooldown_until - time.monotonic() > 250.0
+    assert ultra.service.state is SessionState.ACTIVE
+    assert pool.get_slot("main").service.cooldown_until <= time.monotonic()
+
+
+@pytest.mark.parametrize(
+    ("exc", "min_cool", "max_cool"),
+    [
+        (TemporarilyBlockedError("429"), 40.0, 46.0),
+        (UsageLimitExceededError("limit"), 290.0, 301.0),
+    ],
+)
+async def test_failover_records_fault_with_chat_semantics(monkeypatch, exc, min_cool, max_cool):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main,alt1")
+    pool, log = _pool(["main", "alt1"], scripts={"main": [exc]})
+    resp = await _post(pool)
+    assert resp.status_code == 200 and log == ["main", "alt1"]
+    remaining = pool.get_slot("main").service.cooldown_until - time.monotonic()
+    assert min_cool < remaining <= max_cool
+    assert pool.get_slot("alt1").service.cooldown_until <= time.monotonic()
+
+
+async def test_failover_on_overload_uses_upstream_overloaded_backoff(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main,alt1")
+    pool, log = _pool(["main", "alt1"], scripts={"main": [APIError("busy", status_code=503)]})
+    resp = await _post(pool)
+    assert resp.status_code == 200 and log == ["main", "alt1"]
+    main = pool.get_slot("main")
+    assert main.consecutive_503 == 1
+    assert main.service.cooldown_until > time.monotonic()
+    assert main.needs_renew is False
+
+
+async def test_upstream_error_is_counted_like_chat_and_fails_over_once_cooling(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main,alt1")
+    pool, log = _pool(["main", "alt1"], scripts={"main": [APIError("x", status_code=500)]})
+    resp = await _post(pool)
+    # Below the chat path's consecutive-error threshold: counted, no cooldown, no replay on another account.
+    assert resp.status_code == 502 and log == ["main"]
+    main = pool.get_slot("main")
+    assert main.consecutive_upstream_errors == 1
+    assert main.service.cooldown_until <= time.monotonic()
+    main.consecutive_upstream_errors = 2
+    main.service.client.script = [APIError("x", status_code=500)]
+    resp = await _post(pool)
+    assert resp.status_code == 200 and log == ["main", "main", "alt1"]
+    assert main.service.cooldown_until > time.monotonic()
+
+
+async def test_short_cooldown_on_first_candidate_goes_straight_to_idle_slot(monkeypatch):
+    """Counterexample 2: ultra cools for a few seconds, main is idle; the request uses main without waiting."""
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "ultra,main")
+    pool, log = _pool(["main", "ultra"], reserved=("ultra",))
+    pool.get_slot("ultra").service.cooldown_until = time.monotonic() + 2.0
+    started = time.monotonic()
+    resp = await _post(pool)
+    elapsed = time.monotonic() - started
+    assert resp.status_code == 200 and resp.json()["text"] == "from main"
+    assert log == ["main"] and elapsed < 1.0
+
+
+async def test_cooling_first_candidate_is_still_tried_after_healthy_ones_fail(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "ultra,main")
+    pool, log = _pool(["main", "ultra"], scripts={"main": [TemporarilyBlockedError("429")]}, reserved=("ultra",))
+    pool.get_slot("ultra").service.cooldown_until = time.monotonic() + 0.3
+    resp = await _post(pool)
+    assert resp.status_code == 200 and resp.json()["text"] == "from ultra"
+    assert log == ["main", "ultra"]
+
+
+async def test_all_candidates_cooling_waits_for_the_earliest(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "ultra,main")
+    pool, log = _pool(["main", "ultra"], reserved=("ultra",))
+    now = time.monotonic()
+    pool.get_slot("ultra").service.cooldown_until = now + 30.0
+    pool.get_slot("main").service.cooldown_until = now + 0.3
+    started = time.monotonic()
+    resp = await _post(pool)
+    assert resp.status_code == 200 and log == ["main"]
+    assert 0.2 < time.monotonic() - started < 5.0
+
+
+async def test_all_candidates_cooling_past_budget_returns_429(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "ultra,main")
+    pool, log = _pool(["main", "ultra"], reserved=("ultra",))
+    now = time.monotonic()
+    pool.get_slot("ultra").service.cooldown_until = now + 300.0
+    pool.get_slot("main").service.cooldown_until = now + 300.0
+    started = time.monotonic()
+    resp = await _post(pool)
+    assert resp.status_code == 429 and log == []
+    assert time.monotonic() - started < 5.0
+
+
+async def test_single_candidate_still_queues_through_short_cooldown(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "ultra,main")
+    pool, log = _pool(["main", "ultra"], reserved=("ultra",))
+    pool.get_slot("main").service.cooldown_until = time.monotonic() + 0.3
+    started = time.monotonic()
+    resp = await _post(pool, "/a/main/v1/images/generations")
+    assert resp.status_code == 200 and log == ["main"]
+    assert time.monotonic() - started >= 0.25
+
+
+async def test_fetch_faults_leave_fault_bookkeeping_untouched(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main,alt1")
+    for exc in (ImageFetchError("x", status_code=403), ImageFetchRateLimited("x"), ImageFetchCookieRewrite("x")):
+        pool, log = _pool(["main", "alt1"], scripts={"main": [exc]})
+        main = pool.get_slot("main")
+        before = (main.service.cooldown_until, main.consecutive_503, main.consecutive_upstream_errors,
+                  main.error_epoch, main.last_error, main.needs_renew, main.service.cooldown_reason)
+        resp = await _post(pool)
+        assert resp.status_code in (429, 502) and log == ["main"]
+        assert (main.service.cooldown_until, main.consecutive_503, main.consecutive_upstream_errors,
+                main.error_epoch, main.last_error, main.needs_renew, main.service.cooldown_reason) == before
+
+
+_SECRET_PROMPT = "SECRET-PROMPT-7f3a draw a lighthouse"
+
+
+async def test_request_history_records_sanitized_image_entry(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main")
+    pool, log = _pool(["main"])
+    ref = "data:image/png;base64," + base64.b64encode(_png(64, 64)).decode()
+    before_total = pool.total_requests
+    resp = await _post(pool, body={"prompt": _SECRET_PROMPT, "images": [ref]})
+    assert resp.status_code == 200
+    assert pool.total_requests == before_total + 1 and pool.in_flight == {}
+    entries = [e for e in pool.event_log if e["path"] == "/v1/images/generations"]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["account"] == "main" and entry["model"] == "gemini-4-hydrogen"
+    assert entry["status_code"] == 200 and entry["total_s"] is not None
+    dumped = json.dumps(list(pool.event_log), ensure_ascii=False, default=str)
+    for leak in ("SECRET-PROMPT", "lighthouse", "googleusercontent", "https://", "base64", "b64",
+                 resp.json()["data"][0]["b64_json"][:32], ref[22:54]):
+        assert leak not in dumped
+    assert f"{len(JPEG_2048)}" in entry["note"] and "1" in entry["note"]
+
+
+async def test_request_history_records_failures_and_clears_in_flight(monkeypatch):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main")
+    pool, log = _pool(["main"], scripts={"main": [ImageGenerationError("none")]})
+    before_failed = pool.failed_requests
+    resp = await _post(pool, body={"prompt": _SECRET_PROMPT})
+    assert resp.status_code == 502
+    assert pool.failed_requests == before_failed + 1 and pool.in_flight == {}
+    entry = [e for e in pool.event_log if e["path"] == "/v1/images/generations"][-1]
+    assert entry["status_code"] == 502
+    assert "SECRET-PROMPT" not in json.dumps(list(pool.event_log), ensure_ascii=False, default=str)
+
+
+def test_jpeg_dimensions_stop_at_end_of_image_marker():
+    sof = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, 300, 400, 1) + b"\x01\x11\x00"
+    assert image_dimensions(b"\xff\xd8\xff\xd9\x00\x02" + sof + b"\x00" * 40, "image/jpeg") is None
+    assert image_dimensions(_jpeg(400, 300), "image/jpeg") == (400, 300)
+
+
+def test_image_dimensions_reject_sizes_above_65535():
+    assert image_dimensions(_png(70_000, 64), "image/png") is None
+    assert image_dimensions(_png(64, 70_000), "image/png") is None
+    assert image_dimensions(_webp(70_000, 64), "image/webp") is None
+    assert image_dimensions(_png(65_535, 64), "image/png") == (65_535, 64)
+
+
 # --------------------------------------------------------------------------------------------------
 # 5. Static guards: isolation from SessionTransport, forbidden options, AGPL notices
 # --------------------------------------------------------------------------------------------------
@@ -1339,3 +1518,48 @@ def test_agpl_notices_for_2026_12_13():
         assert "2026-12-13" in head and ("AGPL-3.0 §5(a)" in head or "AGPL-3.0" in head), rel
     notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert "2026-12-13" in notices and "image_fetch.py" in notices
+
+
+_NO_ACCESS_REPLY = (
+    "Normally I can help with things like this, but I don't seem to have access to that content. "
+    "You can try again or ask me for something else."
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "category"),
+    [
+        (_NO_ACCESS_REPLY, "no_access_to_content"),
+        ("I'm unable to fulfill this request.", "canned_refusal"),
+        ("\n\n_1156\n\n", "placeholder_only"),
+        ("", "empty"),
+        ("Here is a description of a red circle instead.", "other_text"),
+    ],
+)
+async def test_no_image_502_records_sanitized_reply_category(monkeypatch, text, category):
+    monkeypatch.setenv("GPOOL_IMAGE_ACCOUNT_ORDER", "main")
+    err = ImageGenerationError("Gemini returned no generated image.")
+    err.reply_text = text
+    pool, log = _pool(["main"], scripts={"main": [err]})
+    app = create_app(token=TOKEN, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000), raise_app_exceptions=False)
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {TOKEN}"}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as client:
+        resp = await client.post("/v1/images/generations", json={"prompt": _SECRET_PROMPT}, headers=headers)
+    assert resp.status_code == 502 and resp.json()["error"]["code"] == "no_image_generated"
+    assert text[:20] not in resp.text or not text
+    diag = [d for d in openai_api._DIAG_LOG if d.get("kind") == "image"][-1]
+    assert diag["no_image_reply"] == category and diag["no_image_text_chars"] == len(text)
+    dumped = json.dumps([list(openai_api._DIAG_LOG), list(pool.event_log)], ensure_ascii=False, default=str)
+    assert "SECRET-PROMPT" not in dumped
+    if text.strip() and category != "placeholder_only":
+        assert text[:24] not in dumped
+    entry = [e for e in pool.event_log if e["path"] == "/v1/images/generations"][-1]
+    assert category in entry["note"]
+
+
+def test_vendor_no_image_error_carries_reply_text_without_message_leak():
+    src = (REPO_ROOT / "vendor/gemini_webapi/client.py").read_text(encoding="utf-8")
+    assert "reply_text" in src
+    err = ImageGenerationError("Gemini returned no generated image.")
+    assert str(err) == "Gemini returned no generated image."

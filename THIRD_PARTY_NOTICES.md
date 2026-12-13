@@ -46,9 +46,9 @@ SOFTWARE.
 - **Original License**: GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`); full text included in [`LICENSE`](LICENSE) and [`vendor/LICENSE`](vendor/LICENSE).
 - **Affected Paths**: `vendor/gemini_webapi/`
 
-### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-13)
+### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-14)
 
-Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, **2026-12-12**, and **2026-12-13** for `gpool`:
+Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, **2026-12-12**, **2026-12-13**, and **2026-12-14** for `gpool`:
 
 #### 2026-12-09 — Transport Hardening, Credential Isolation & Fail-Closed Stubs
 1. **Restricted Endpoint Allowlist & Verification Guards** (`vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/exceptions.py`):
@@ -104,3 +104,8 @@ Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, **202
 15. **Image Generation Entry Point & Redacted Image Repr** (`vendor/gemini_webapi/client.py`, `vendor/gemini_webapi/types/image.py`):
     - Added `GeminiClient.generate_image`, which runs a temporary-chat generation, reads only `candidate.generated_images`, fetches the bytes before any cleanup, and then deletes the temporary chat (`GzXR5e`) in `finally` under `asyncio.shield` with the existing 10 s bound for any returned `cid`; added private `_generate` options (`cleanup_sink`, `upload_settle_s`) whose defaults keep existing chat calls unchanged.
     - `Image.__repr__` / `__str__` now print only the link host and length; `save` / `_perform_save` remain fail-closed `PermissionError` stubs.
+
+#### 2026-12-14 — Image Generation Review Fixes
+16. **Image Header Bounds & No-Image Reply Category** (`vendor/gemini_webapi/utils/image_fetch.py`, `vendor/gemini_webapi/client.py`):
+    - `image_dimensions` stops at the JPEG end-of-image marker (`0xFFD9`) and rejects any width or height above 65535.
+    - When a reply carries no generated image, `generate_image` attaches the reply text to `ImageGenerationError` in memory only (the exception message stays fixed) so the gateway can record a sanitized reply category and length.
