@@ -46,9 +46,9 @@ SOFTWARE.
 - **Original License**: GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`); full text included in [`LICENSE`](LICENSE) and [`vendor/LICENSE`](vendor/LICENSE).
 - **Affected Paths**: `vendor/gemini_webapi/`
 
-### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-12)
+### Summary of Modifications (AGPL-3.0 §5(a) — 2026-12-09 to 2026-12-13)
 
-Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, and **2026-12-12** for `gpool`:
+Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, **2026-12-12**, and **2026-12-13** for `gpool`:
 
 #### 2026-12-09 — Transport Hardening, Credential Isolation & Fail-Closed Stubs
 1. **Restricted Endpoint Allowlist & Verification Guards** (`vendor/gemini_webapi/utils/local_transport.py`, `vendor/gemini_webapi/exceptions.py`):
@@ -95,3 +95,12 @@ Modified by `Qua-Drant` on **2026-12-09**, **2026-12-10**, **2026-12-11**, and *
     - Replaced generic `check_response(response)` in `upload_file_bytes` with dedicated cookieless upload validation: `HTTP 429` raises `TemporarilyBlockedError`, all other non-`200` statuses raise `APIError(..., status_code=status)` (never `ServerVerificationRequired` or `AuthError`), and `HTTP 200` accepts plain-text handles even under `Content-Type: text/html; charset=UTF-8` while rejecting `_HTML_START`/`_VERIFICATION` bodies, empty handles, or handles containing internal `\r`, `\n`, `\x00`, or `<` with `APIError(..., status_code=200)`.
     - Updated `upload_file_bytes`, `GeminiClient._generate`, and `GeminiClient._batch_execute` to catch `curl_cffi.requests.exceptions.Timeout` instead of unused `ReadTimeout`.
     - Hardened `Endpoint.UPLOAD` header filtering in `SessionTransport.request` to decode `(bytes, bytearray)` header keys via `latin-1` before `.strip().lower()` `Cookie` comparison.
+
+#### 2026-12-13 — Controlled Image Generation With Isolated In-Memory Image Fetch
+14. **Pinned Three-Hop Generated-Image Fetch** (new file `vendor/gemini_webapi/utils/image_fetch.py`):
+    - Added `fetch_generated_image`, which downloads one generated image into memory over a fixed chain (`lh[3-6].googleusercontent.com/gg-dl/` → `work.fife.usercontent.google.com/rd-gg-dl/` → `lh[3-6].googleusercontent.com/rd-gg-dl/`, at most two redirects) using a new short-lived `AsyncSession` per hop (`allow_redirects=False`, `max_redirects=0`, `retry=0`, `verify=True`, `trust_env=False`, `discard_cookies=True`, empty-jar assertions before and after each hop, cleared and closed in `finally`), never through `SessionTransport` and without changing `_ALLOWED`.
+    - Only the relay hop carries cookies: a positive allowlist (`__Secure-1PSID`, `__Secure-1PSIDTS`, non-empty values read from the live client jar) written as true host-only, secure cookies for `work.fife.usercontent.google.com`; `Set-Cookie` is never written back and an attempt to set either allowlisted cookie aborts the download.
+    - Added per-hop URL/`Location` validation (https only; no userinfo, `@`, backslash, control or whitespace characters, non-default ports, IP literals, trailing dots, non-ASCII/IDNA hosts, protocol-relative or dot-segment paths), a fixed size-suffix allowlist (`""`, `=s512`, `=s2048`, `=s0`), direct-mode DNS checks against private/loopback/link-local/reserved answers, a 20 s per-hop and 30 s per-chain deadline, a 16 MiB cap, PNG/JPEG/WebP magic and `Content-Type` agreement, and credential-free error mapping (challenge → `ServerVerificationRequired`, `401` → `AuthError`, `429` → `TemporarilyBlockedError` subclass, other statuses → `APIError` subclass).
+15. **Image Generation Entry Point & Redacted Image Repr** (`vendor/gemini_webapi/client.py`, `vendor/gemini_webapi/types/image.py`):
+    - Added `GeminiClient.generate_image`, which runs a temporary-chat generation, reads only `candidate.generated_images`, fetches the bytes before any cleanup, and then deletes the temporary chat (`GzXR5e`) in `finally` under `asyncio.shield` with the existing 10 s bound for any returned `cid`; added private `_generate` options (`cleanup_sink`, `upload_settle_s`) whose defaults keep existing chat calls unchanged.
+    - `Image.__repr__` / `__str__` now print only the link host and length; `save` / `_perform_save` remain fail-closed `PermissionError` stubs.

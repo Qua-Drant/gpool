@@ -16,6 +16,7 @@ import orjson
 from .auth import require_api_key
 from .errors import ClientDisconnectedError, MISSING, UpstreamError, detached, error_numbers, error_type_name
 from .gemini_service import SessionState
+from . import image_generation
 from .generation import ToolContext, _build_neutral_tool_catalog, run_generation, stream_generation
 from .local_boundary import NAME, fail, validated_body
 from .prompt_filter import drain_warnings, filter_message
@@ -988,3 +989,17 @@ async def chat_completions(request: Request):
 @router.post("/a/{scope}/v1/chat/completions")
 async def chat_completions_scoped(scope: str, request: Request):
     return await _chat_completions_impl(request, path_scope=scope)
+
+
+@router.post("/v1/images/generations")
+async def images_generations(request: Request):
+    return await image_generation.handle(
+        request, path_scope=None, resolve_scope=_resolve_request_scope, diag_log=_DIAG_LOG
+    )
+
+
+@router.post("/a/{scope}/v1/images/generations")
+async def images_generations_scoped(scope: str, request: Request):
+    return await image_generation.handle(
+        request, path_scope=scope, resolve_scope=_resolve_request_scope, diag_log=_DIAG_LOG
+    )

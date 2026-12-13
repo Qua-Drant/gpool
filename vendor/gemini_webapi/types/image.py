@@ -1,9 +1,10 @@
 # Modified 2026-12-09 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Disabled media download and local file saving in Image.save, Image._perform_save,
 # and GeneratedImage._perform_save with fail-closed PermissionError stubs.
+# Modified 2026-12-13: Image.__repr__/__str__ redacted to the link host and length only (never the signed URL).
 from pathlib import Path
-from textwrap import shorten
 from typing import Any
+from urllib.parse import urlsplit
 
 from curl_cffi.requests import AsyncSession
 from pydantic import BaseModel, ConfigDict
@@ -41,9 +42,14 @@ class Image(BaseModel):
         return self.url
 
     def __repr__(self) -> str:
-        return (
-            f"Image(title={self.title!r}, alt={shorten(self.alt, width=100)!r}, url={self.url!r})"
-        )
+        try:
+            host = urlsplit(self.url).hostname or ""
+        except ValueError:
+            host = ""
+        return f"{type(self).__name__}(host={host!r}, url_len={len(self.url)})"
+
+    def __str__(self) -> str:
+        return self.__repr__()
 
     async def save(
         self,
