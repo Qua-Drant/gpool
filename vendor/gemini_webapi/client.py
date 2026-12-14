@@ -8,6 +8,11 @@
 # upload_file_bytes into StreamGenerate req_file_data while keeping path-based files fail-closed.
 # Modified 2026-12-12: Scoped inner[68]=2 and model_header[7]=1 strictly to field 49=40 (needs_temp_cleanup) temporary chats;
 # catch curl_cffi.requests.exceptions.Timeout instead of unused ReadTimeout.
+# Modified 2026-12-13: added generate_image (temporary chat, generated_images only, in-memory pinned-chain fetch via
+# utils.image_fetch, then shielded bounded GzXR5e cleanup in finally for any returned cid) and the private
+# _generate cleanup_sink/upload_settle_s options; existing chat calls keep their wire protocol and cleanup timing.
+# Modified 2026-12-14: generate_image attaches the returned reply text to ImageGenerationError in memory only
+# (never in its message) so the caller can record a sanitized reply category.
 import asyncio
 import builtins
 import codecs
@@ -60,6 +65,7 @@ from .exceptions import (
     APIError,
     AuthError,
     GeminiError,
+    ImageGenerationError,
     ModelInvalidError,
     ServerVerificationRequired,
     TemporarilyBlockedError,
@@ -88,6 +94,12 @@ from .utils import (
     logger,
     rotate_1psidts,
     upload_file_bytes,
+)
+from .utils.image_fetch import (
+    DEFAULT_SIZE_SUFFIX,
+    SIZE_SUFFIXES,
+    ImageGenerationResult,
+    fetch_generated_image,
 )
 from .utils.local_transport import check_response, check_stream_fragment
 
@@ -769,6 +781,66 @@ class GeminiClient:
             async for output in gen:
                 yield output
 
+    async def generate_image(
+        self,
+        prompt: str,
+        model: AvailableModel | str | dict | None = None,
+        images: Sequence[tuple[bytes, str] | tuple[bytes, str, str]] | None = None,
+        *,
+        size_suffix: str = DEFAULT_SIZE_SUFFIX,
+        upload_settle_s: float = 0.0,
+        stream_diag: dict[str, Any] | None = None,
+    ) -> ImageGenerationResult:
+        """Generate one image in a temporary chat, fetch its bytes into memory, then delete the chat."""
+        if size_suffix not in SIZE_SUFFIXES:
+            raise ValueError("Unsupported image size suffix.")
+        cleanup: dict[str, str] = {}
+        try:
+            output = None
+            async with contextlib.aclosing(
+                self._generate(
+                    prompt=prompt,
+                    model=model,
+                    temporary=True,
+                    stream_diag=stream_diag,
+                    images=images,
+                    upload_settle_s=upload_settle_s,
+                    cleanup_sink=cleanup,
+                )
+            ) as gen:
+                async for chunk in gen:
+                    output = chunk
+            if output is None or not output.candidates:
+                raise GeminiError("Failed to generate contents. No output data found in response.")
+            candidate = output.candidates[output.chosen]
+            generated = [img for img in (candidate.generated_images or []) if isinstance(img, GeneratedImage)]
+            if not generated:
+                err = ImageGenerationError("Gemini returned no generated image.")
+                # In-memory only, for the caller's sanitized reply category; never part of the message.
+                err.reply_text = candidate.text or ""
+                raise err
+            fetched = await fetch_generated_image(
+                generated[0].url,
+                transport=self._live_client,
+                source_cookies=self.cookies,
+                size_suffix=size_suffix,
+            )
+            return ImageGenerationResult(image=fetched, text=candidate.text or "")
+        finally:
+            cid = cleanup.get("cid")
+            if cid:
+                await self._delete_temporary_chat_shielded(cid)
+
+    async def _delete_temporary_chat_shielded(self, cid: str) -> None:
+        """Delete a temporary chat after its image was fetched; cancellation of the caller never stops it."""
+        if not self._running or self.client is None or not self.access_token:
+            return
+        task = asyncio.ensure_future(self._delete_temporary_chat(cid))
+        key = f"image:{cid}"
+        self._temp_cleanup_tasks[key] = task
+        task.add_done_callback(lambda done_task, _key=key: self._on_temp_cleanup_done(_key, done_task))
+        await asyncio.shield(task)
+
     async def _generate(
         self,
         prompt: str,
@@ -777,8 +849,15 @@ class GeminiClient:
         extended_thinking: bool = False,
         stream_diag: dict[str, Any] | None = None,
         images: Sequence[tuple[bytes, str] | tuple[bytes, str, str]] | None = None,
+        *,
+        upload_settle_s: float = 0.0,
+        cleanup_sink: dict[str, str] | None = None,
     ) -> AsyncGenerator[ModelOutput, None]:
-        """Send a StreamGenerate request and yield incrementally parsed ModelOutput frames."""
+        """Send a StreamGenerate request and yield incrementally parsed ModelOutput frames.
+
+        ``cleanup_sink`` (image generation only) hands the returned cid to the caller instead of scheduling the
+        49=40 cleanup on exit, so the caller deletes the chat only after it has fetched the image bytes.
+        """
         if not self.access_token or not self._check_account_status():
             raise AuthError("There is no authenticated Google session.")
         assert prompt, "Prompt cannot be empty."
@@ -832,6 +911,8 @@ class GeminiClient:
                 uploaded.append([[uri], img_name])
             if uploaded:
                 req_file_data = uploaded
+                if upload_settle_s > 0:
+                    await asyncio.sleep(upload_settle_s)
 
         _reqid = self._reqid
         self._reqid += 100000
@@ -1200,7 +1281,10 @@ class GeminiClient:
         except Exception:
             raise APIError("Google response parsing failed.") from None
         finally:
-            if needs_temp_cleanup and cleanup_cid:
+            if cleanup_sink is not None:
+                if cleanup_cid:
+                    cleanup_sink["cid"] = cleanup_cid
+            elif needs_temp_cleanup and cleanup_cid:
                 self._schedule_temporary_chat_cleanup(cleanup_cid)
 
     def _parse_candidate(

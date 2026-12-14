@@ -1311,6 +1311,9 @@ async def test_path_based_upload_stubs_and_zero_disk_ast_guards():
         "vendor/gemini_webapi/utils/upload_file.py",
         "vendor/gemini_webapi/utils/__init__.py",
         "vendor/gemini_webapi/client.py",
+        "vendor/gemini_webapi/utils/image_fetch.py",
+        "vendor/gemini_webapi/types/image.py",
+        "app/image_generation.py",
     )
     for rel in checked_files:
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
