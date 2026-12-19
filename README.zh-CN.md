@@ -167,7 +167,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 
 - 交互终端会列出本次将删除的路径，并要求**逐字输入槽位别名全名**确认；空回车或输入不符即取消，不做任何改动。非交互终端必须显式加 `-Yes`。
 - 网关正在运行（端口在线）时 `-Remove` 会拒绝执行，请在运行中的看板内按 `Delete` / `F8` 移除，或先按 `Q` 停止网关。
-- 先删除凭据（以及指向该别名的 `.renew_target` / `.remove_target`），确保槽位先出池，再删除隔离浏览器目录；`.sessions`、凭据、`profiles` 或浏览器目录（含其内部任何子目录）只要存在符号链接/联接就整体拒绝，删除时也绝不跟随。
+- 先删除凭据（以及指向该别名的 `.renew_target` / `.remove_target`），确保槽位先出池，再删除隔离浏览器目录；gpool 目录本身、`.sessions`、凭据、`profiles` 或浏览器目录（含其内部任何子目录）只要存在符号链接/联接就整体拒绝，删除时也绝不跟随。
 - 该槽位的隔离浏览器仍在运行时会先优雅关闭（不影响日常浏览器）；超时仍占用则不会强删，只提示「凭据已移除、浏览器目录因占用未删」，关闭窗口后重跑 `-Remove <别名>` 即可清理残余（只剩浏览器目录的孤立槽位也可这样清理）。
 - `.sessions\.token.sec`、`.sessions\config.json`、其他槽位与手工备份 `<别名>.sec.bak-*` 一律不动（检测到同别名备份只提示路径）。若 `GPOOL_RESERVED_ACCOUNTS`、`GPOOL_ACCOUNT_MIN_INTERVAL_S`、`GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES`、`GPOOL_IMAGE_ACCOUNT_ORDER` 仍引用已删别名，只打印一次提醒，不会改 `$PROFILE` 或 `opencode.json`。
 - 退出码：`0` 已移除；`1` 拒绝、取消或删除凭据失败（零改动）；`2` 参数错误或非交互缺 `-Yes`；`3` 凭据已移除但浏览器目录未能删除。

@@ -843,14 +843,16 @@ function Test-GPoolPortOnline([int] $Port, [int] $TimeoutMs = 250) {
 
 function Find-GPoolReparseInTree([string] $Root) {
     # 不跟随任何重解析点地遍历整棵目录树，返回第一个符号链接/联接/重解析点的完整路径；没有则返回空串。
+    # 每一项都按磁盘现状重新判定（Test-GPoolReparsePoint），不信任枚举时缓存的属性；目录不存在不会被误报为重解析点。
     $rootInfo = New-Object System.IO.DirectoryInfo($Root)
-    if ($rootInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $rootInfo.FullName }
+    if (Test-GPoolReparsePoint $rootInfo.FullName) { return $rootInfo.FullName }
     $stack = New-Object System.Collections.Stack
     $stack.Push($rootInfo)
     while ($stack.Count -gt 0) {
         $dir = $stack.Pop()
+        if (Test-GPoolReparsePoint $dir.FullName) { return $dir.FullName }
         foreach ($item in $dir.GetFileSystemInfos()) {
-            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $item.FullName }
+            if (Test-GPoolReparsePoint $item.FullName) { return $item.FullName }
             if ($item -is [System.IO.DirectoryInfo]) { $stack.Push($item) }
         }
     }
@@ -868,9 +870,13 @@ function Remove-GPoolTreeNoFollow([string] $Root) {
     $stack.Push($rootInfo)
     while ($stack.Count -gt 0) {
         $dir = $stack.Pop()
+        # 入栈到出栈之间目录可能被替换为联接：出栈后按磁盘现状复检，再枚举其内容（绝不穿越）。
+        if (Test-GPoolReparsePoint $dir.FullName) {
+            throw "发现符号链接/重解析点：$($dir.FullName)"
+        }
         $dirs.Add($dir)
         foreach ($item in $dir.GetFileSystemInfos()) {
-            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (Test-GPoolReparsePoint $item.FullName)) {
                 throw "发现符号链接/重解析点：$($item.FullName)"
             }
             if ($item -is [System.IO.DirectoryInfo]) {
@@ -948,6 +954,11 @@ function Get-GPoolRemovePlan([string] $PoolRoot, [string] $Alias, [bool] $KeepPr
         $profilesDir = Join-Path $root "profiles"
         $plan.PoolRoot = $root
         $plan.SessionsDir = $sessions
+        # 与 Test-GPoolProfileDirSafe 一致：gpool 目录本身（chrome-profile\ 的直接父目录）不得为重解析点，删除前即拒绝。
+        if (Test-GPoolReparsePoint $root) {
+            $plan.Error = "gpool 目录本身为符号链接/重解析点，拒绝删除。"
+            return $plan
+        }
         if (Test-GPoolReparsePoint $sessions) {
             $plan.Error = ".sessions 目录为符号链接/重解析点，拒绝删除。"
             return $plan

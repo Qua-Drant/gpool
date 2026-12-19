@@ -468,6 +468,134 @@ Out-Result @{{ threw = $threw; msg = $msg; hit = (Find-GPoolReparseInTree {_ps_q
     assert (outside / "sentinel.txt").read_bytes() == b"keep"
 
 
+# Deterministic TOCTOU harness: the first enumeration of ``__ROOT__`` returns the real (attribute-cached)
+# entries and then swaps ``__ROOT__\__NAME__`` for a junction to ``__OUTSIDE__`` before the walker sees the
+# result -- i.e. the entry is already queued with stale "plain directory/file" attributes when it turns
+# into a reparse point. Implemented as an ETS ScriptMethod so the launcher functions run unmodified.
+_SWAP_AFTER_ENUM_HOOK = r"""
+$script:SwapRoot = (New-Object System.IO.DirectoryInfo('__ROOT__')).FullName.TrimEnd('\')
+$script:SwapPath = Join-Path $script:SwapRoot '__NAME__'
+$script:SwapOutside = '__OUTSIDE__'
+$script:SwapDone = $false
+$script:RealEnum = [System.IO.DirectoryInfo].GetMethod('GetFileSystemInfos', [Type[]]@())
+Update-TypeData -TypeName System.IO.DirectoryInfo -MemberType ScriptMethod -MemberName GetFileSystemInfos -Force -Value {
+    $items = $script:RealEnum.Invoke($this, @())
+    if ((-not $script:SwapDone) -and ($this.FullName.TrimEnd('\') -ieq $script:SwapRoot)) {
+        $script:SwapDone = $true
+        if ([System.IO.Directory]::Exists($script:SwapPath)) {
+            [System.IO.Directory]::Delete($script:SwapPath, $true)
+        } else {
+            [System.IO.File]::SetAttributes($script:SwapPath, [System.IO.FileAttributes]::Normal)
+            [System.IO.File]::Delete($script:SwapPath)
+        }
+        & cmd.exe /d /c mklink /J "$script:SwapPath" "$script:SwapOutside" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'mklink /J failed' }
+    }
+    return ,$items
+}
+"""
+
+
+def _swap_hook(root: Path, name: str, outside: Path) -> str:
+    return (_SWAP_AFTER_ENUM_HOOK.replace("__ROOT__", str(root).replace("'", "''"))
+            .replace("__NAME__", name).replace("__OUTSIDE__", str(outside).replace("'", "''")))
+
+
+@needs_windows_ps
+def test_tree_delete_rechecks_dir_swapped_for_junction_after_it_was_queued(tmp_path: Path):
+    """Probe D: a queued subdirectory that becomes a junction is never traversed; outside data survives."""
+    profile = tmp_path / "profiles" / "work"
+    (profile / "Victim").mkdir(parents=True)
+    (profile / "Victim" / "inner.txt").write_bytes(b"inner")
+    (profile / "Cookies").write_bytes(b"x")
+    outside = tmp_path / "victim-d"
+    outside.mkdir()
+    (outside / "precious.txt").write_bytes(b"precious")
+    (outside / "sub").mkdir()
+    (outside / "sub" / "deep.txt").write_bytes(b"deep")
+    outside_before = _snapshot(outside)
+    body = _swap_hook(profile, "Victim", outside) + f"""
+$threw = $false; $msg = ''
+try {{ Remove-GPoolTreeNoFollow {_ps_quote(profile)} }} catch {{ $threw = $true; $msg = $_.Exception.Message }}
+Out-Result @{{ threw = $threw; msg = $msg; swapped = $script:SwapDone }}
+"""
+    (res,), _ = _run_ps(tmp_path, body)
+    assert res["swapped"] is True
+    assert res["threw"] is True
+    assert "重解析点" in res["msg"] and "Victim" in res["msg"]
+    # Nothing behind the junction was touched, byte for byte.
+    assert _snapshot(outside) == outside_before
+    assert (profile / "Victim").is_junction()
+
+
+@needs_windows_ps
+def test_tree_delete_rechecks_file_swapped_for_junction_before_attr_change_or_delete(tmp_path: Path):
+    """Probe D variant: a queued read-only file that turns into a junction is neither re-attributed nor deleted."""
+    profile = tmp_path / "profiles" / "work"
+    profile.mkdir(parents=True)
+    (profile / "swap.dat").write_bytes(b"x")
+    os.chmod(profile / "swap.dat", stat.S_IREAD)
+    outside = tmp_path / "victim-f"
+    outside.mkdir()
+    (outside / "precious.txt").write_bytes(b"precious")
+    os.chmod(outside / "precious.txt", stat.S_IREAD)
+    outside_before = _snapshot(outside)
+    attrs_before = os.stat(outside).st_file_attributes
+    body = _swap_hook(profile, "swap.dat", outside) + f"""
+$threw = $false; $msg = ''
+try {{ Remove-GPoolTreeNoFollow {_ps_quote(profile)} }} catch {{ $threw = $true; $msg = $_.Exception.Message }}
+Out-Result @{{ threw = $threw; msg = $msg; swapped = $script:SwapDone }}
+"""
+    (res,), _ = _run_ps(tmp_path, body)
+    assert res["swapped"] is True
+    assert res["threw"] is True
+    assert "重解析点" in res["msg"] and "swap.dat" in res["msg"]
+    assert _snapshot(outside) == outside_before
+    assert os.stat(outside).st_file_attributes == attrs_before
+    assert not os.access(outside / "precious.txt", os.W_OK)
+    os.chmod(outside / "precious.txt", stat.S_IWRITE)
+
+
+@needs_windows_ps
+def test_find_reparse_rechecks_queued_dir_and_does_not_misreport_missing_dirs(tmp_path: Path):
+    """P2-3: the pre-scan re-checks queued dirs and never reports a missing directory as a reparse point."""
+    profile = tmp_path / "profiles" / "work"
+    (profile / "Victim").mkdir(parents=True)
+    outside = tmp_path / "victim-s"
+    outside.mkdir()
+    (outside / "precious.txt").write_bytes(b"precious")
+    missing = tmp_path / "profiles" / "gone"
+    body = _swap_hook(profile, "Victim", outside) + f"""
+$hit = Find-GPoolReparseInTree {_ps_quote(profile)}
+$missHit = ''; $missErr = ''
+try {{ $missHit = Find-GPoolReparseInTree {_ps_quote(missing)} }} catch {{
+    $e = $_.Exception; while ($e.InnerException) {{ $e = $e.InnerException }}; $missErr = $e.GetType().Name
+}}
+Out-Result @{{ hit = $hit; swapped = $script:SwapDone; missHit = $missHit; missErr = $missErr }}
+"""
+    (res,), _ = _run_ps(tmp_path, body)
+    assert res["swapped"] is True
+    assert res["hit"].endswith("Victim")
+    assert res["missHit"] == ""
+    assert res["missErr"] == "DirectoryNotFoundException"
+    assert (outside / "precious.txt").read_bytes() == b"precious"
+
+
+@needs_windows_ps
+@pytest.mark.parametrize("alias", ["main", "work"])
+def test_cli_pool_root_junction_is_refused_with_zero_change(tmp_path: Path, alias: str):
+    """Probe A: when the pool root itself is a junction, main and non-main removals both change nothing (exit 1)."""
+    real = _make_pool(tmp_path / "real_pool")
+    pool = tmp_path / "pool"
+    _make_junction(pool, real)
+    before = _snapshot(real)
+    code, out = _run_launcher(pool, ["-Remove", alias, "-Yes", "-Port", str(_free_port())])
+    assert code == 1, out
+    assert "重解析点" in out and "未做任何改动" in out
+    assert _snapshot(real) == before
+    assert pool.is_junction()
+
+
 # ======================================================================
 # 5. Browser lockfile: graceful stop + release, timeout -> refuse forced delete, rerun cleans
 # ======================================================================
