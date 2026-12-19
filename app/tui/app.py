@@ -642,9 +642,9 @@ class DashboardTUI:
                 slot = self.pool.slots[self.ui.selected_account]
                 alias = slot.alias
                 if slot.effective_renew_state()[0]:
-                    self._mark_interactive_notice(f"已选中需续期账号 [{alias}] (按 F2/A 立即续期, 按 Enter 尝试切换)")
+                    self._mark_interactive_notice(f"已选中需续期账号 [{alias}] (按 F2/A 续期, 按 Enter 尝试切换, Del/F8 移除)")
                 else:
-                    self._mark_interactive_notice(f"已选中账号 [{alias}] (按 Enter 设为当前活跃账号, 按 F2/A 续期)")
+                    self._mark_interactive_notice(f"已选中账号 [{alias}] (按 Enter 设为当前活跃账号, 按 F2/A 续期, Del/F8 移除)")
         elif self.ui.active_tab == 3:
             self.ui.log_scroll = max(0, min(self._max_log_scroll(), self.ui.log_scroll + delta))
         elif self.ui.active_tab == 4:

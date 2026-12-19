@@ -877,15 +877,21 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
 def _render_footer(pal: Palette, snap: dict[str, Any], ui: UIState, w: int) -> list[str]:
     lb_s = f"{pal.MINT}开{pal.RESET}" if snap.get("load_balance", True) else f"{pal.AMBER}关{pal.RESET}"
     af_s = f"{pal.MINT}开{pal.RESET}" if snap.get("auto_failover", True) else f"{pal.AMBER}关{pal.RESET}"
+    # Delete / F8 removal hints are shown on the [1] overview only; other views keep their footer.
+    overview = ui.active_tab == 1
+    del_key = f"{pal.CYAN}Del/F8{pal.RESET} {pal.DIM}删号{pal.RESET} {pal.BORDER}|{pal.RESET} " if overview else ""
 
     if w >= 106:
+        # The full wide bar plus Del/F8 needs 109 columns; below that F6 uses the narrow label.
+        af_label = "切号" if overview and w < 109 else "自动切号"
         hotkeys = (
             f"{pal.CYAN}F1{pal.RESET} {pal.DIM}帮助{pal.RESET} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}F2{pal.RESET} {pal.DIM}添加账号{pal.RESET} {pal.BORDER}|{pal.RESET} "
+            f"{del_key}"
             f"{pal.CYAN}F3{pal.RESET} {pal.DIM}账号池{pal.RESET} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}F4{pal.RESET} {pal.DIM}日志{pal.RESET} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}F5{pal.RESET} {pal.DIM}轮流:{lb_s} {pal.BORDER}|{pal.RESET} "
-            f"{pal.CYAN}F6{pal.RESET} {pal.DIM}自动切号:{af_s} {pal.BORDER}|{pal.RESET} "
+            f"{pal.CYAN}F6{pal.RESET} {pal.DIM}{af_label}:{af_s} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}R{pal.RESET} {pal.DIM}同步额度{pal.RESET} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}Q{pal.RESET} {pal.DIM}退出{pal.RESET}"
         )
@@ -893,6 +899,7 @@ def _render_footer(pal: Palette, snap: dict[str, Any], ui: UIState, w: int) -> l
         hotkeys = (
             f"{pal.CYAN}F1{pal.RESET}{pal.DIM}帮助{pal.RESET} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}F2{pal.RESET}{pal.DIM}增号{pal.RESET} {pal.BORDER}|{pal.RESET} "
+            f"{del_key}"
             f"{pal.CYAN}F5{pal.RESET}{pal.DIM}轮流:{lb_s} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}F6{pal.RESET}{pal.DIM}切号:{af_s} {pal.BORDER}|{pal.RESET} "
             f"{pal.CYAN}R{pal.RESET}{pal.DIM}额度{pal.RESET} {pal.BORDER}|{pal.RESET} "
@@ -902,7 +909,8 @@ def _render_footer(pal: Palette, snap: dict[str, Any], ui: UIState, w: int) -> l
 
     routing = _is_routing_now(snap)
     cursor = f"{pal.CYAN}█{pal.RESET}" if (not routing or (ui.tick // 4) % 2 == 0) else " "
-    notice = str(snap.get("notice") or f"正在监听 :{snap.get('port', 48963)} (↑/↓ 选号, Enter 切换, F2/A 续期)")
+    del_hint = ", Del/F8 移除" if overview else ""
+    notice = str(snap.get("notice") or f"正在监听 :{snap.get('port', 48963)} (↑/↓ 选号, Enter 切换, F2/A 续期{del_hint})")
     now = time.monotonic()
     has_pending_exit = bool(
         ui.pending_exit_action and (ui.pending_exit_until <= 0.0 or now <= ui.pending_exit_until)
