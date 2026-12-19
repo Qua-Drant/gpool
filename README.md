@@ -157,8 +157,20 @@ This merges only the `providers."gemini-web"` entry into `~/.config/opencode/ope
 | `-Port <1024..65535>` | Override the local loopback port. Precedence: explicit `-Port` > valid `port` in `.sessions\config.json` > default `48963`. |
 | `-Proxy <url\|direct>` | Save an upstream proxy (`http`, `https`, `socks5`, `socks5h`, e.g. `http://127.0.0.1:<PROXY_PORT>`) to `.sessions\config.json` and use it for this run; `direct` (or `none`) clears the saved proxy. Proxy precedence: process `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` > saved `proxy` > direct. |
 | `-SetupOpenCode` | Merge the `gemini-web` provider into the OpenCode config (backup `.bak`, other providers kept, token never printed), then exit. |
+| `-Remove <alias>` | Remove an account slot. By default both `.sessions\<alias>.sec` and the slot's isolated browser profile (`chrome-profile\` for `main`, `profiles\<alias>\` otherwise) are deleted; the launcher then exits without starting the gateway. Mutually exclusive with `-Add` / `-Refresh` / `-ManualCookie` / `-SetupOpenCode` and the other actions. |
+| `-KeepProfile` | Only with `-Remove`: delete the credentials but keep the isolated browser profile (its sign-in survives, so `-Add <alias>` can restore the slot quickly). |
+| `-Yes` (alias `-Force`) | Only with `-Remove`: skip the typed-alias confirmation for non-interactive scripts; every other safety check still runs. |
 
 `.sessions\config.json` stores only non-sensitive preferences (`proxy`, `port`, `proxy_prompt_dismissed`), never tokens or cookies; symlinks/reparse points and files over 64 KB are refused.
+
+**Removing an account slot** (`.\gpool -Remove work`, or `Delete` / `F8` in the dashboard):
+
+- In an interactive console the paths to be deleted are listed and you must **type the full slot alias** to confirm; an empty Enter or any other input cancels with no change. Non-interactive consoles must pass `-Yes`.
+- `-Remove` refuses while the gateway port is online: remove the slot from the running dashboard with `Delete` / `F8`, or stop the gateway with `Q` first.
+- Credentials (plus any `.renew_target` / `.remove_target` naming the alias) are deleted first so the slot leaves the pool, then the browser profile. A symlink/junction at `.sessions`, the credential file, `profiles` or anywhere inside the profile tree refuses the whole removal, and deletion never follows links.
+- If the slot's isolated browser is still running it is closed gracefully (your everyday browser is never touched); if the profile stays locked it is not force-deleted. You get "credentials removed, profile kept because it is in use"; close the window and re-run `-Remove <alias>` to clean the residue (this also cleans orphaned profiles without credentials).
+- `.sessions\.token.sec`, `.sessions\config.json`, other slots and manual backups `<alias>.sec.bak-*` are never touched (same-alias backups are only listed). If `GPOOL_RESERVED_ACCOUNTS`, `GPOOL_ACCOUNT_MIN_INTERVAL_S`, `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` or `GPOOL_IMAGE_ACCOUNT_ORDER` still name the removed alias, a one-time reminder is printed; `$PROFILE` and `opencode.json` are never edited.
+- Exit codes: `0` removed; `1` refused, cancelled or the credential could not be deleted (no change); `2` invalid arguments or non-interactive without `-Yes`; `3` credentials removed but the browser profile could not be deleted.
 
 Setup script (`scripts\setup.ps1`): `-Dev` also installs the `dev` test dependencies (needed for `pytest`); `-Recreate` rebuilds `.venv`; `-Python <path>` picks the base interpreter.
 
@@ -190,7 +202,7 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 - **`[1]` Overview (`总览`)** — 3D logo, account pool with 5h usage bars, live telemetry & 60s Braille waveform, and live request stream.
 - **`[2]` Account Pool (`账号池`)** — Expanded dual-window (`5h` + `weekly`) quota bars, reset timestamps, and viewport scrolling.
 - **`[3]` Live Logs (`日志`)** — Scrollable in-memory stream (up to 40 recent entries + active `LIVE` rows).
-- **`[4]` Settings (`设置`)** — Interactive toggles for scheduling, failover, quota sync, account renewal, **copy client params** (Base URL + API key to the clipboard, `Enter` only, token never shown), and hotkey reference.
+- **`[4]` Settings (`设置`)** — Interactive toggles for scheduling, failover, quota sync, account renewal, **copy client params** (Base URL + API key to the clipboard, `Enter` only, token never shown), **remove account slot** (`Enter` only), and hotkey reference.
 
 | Key | Action |
 | --- | --- |
@@ -198,10 +210,11 @@ Canvas scales cleanly across `84×24` to `148×46` with DEC 2026 synchronized re
 | `↑` / `↓` (`k` / `j`) | Move selection cursor (Account Pool / Settings) or scroll Live Logs |
 | `PgUp` / `PgDn` / `Home` / `End` | Page scroll or jump to newest/oldest entry in Live Logs (`[3]`) |
 | `Enter` | Hot-switch to selected account (`[1]`/`[2]`) or run selected setting (`[4]`) |
-| `Space` | Hot-switch selected account (`[1]`/`[2]`) or toggle switches in `[4]` *(does not trigger the account renewal or copy client params items)* |
+| `Space` | Hot-switch selected account (`[1]`/`[2]`) or toggle switches in `[4]` *(does not trigger the account renewal, copy client params or remove account slot items)* |
 | `Esc` | Cancel pending exit confirmation, or return to Overview (`[1]`) |
 | `F1` | Jump to Settings & Hotkey Help (`[4]`) |
 | `F2` / `A` | Add a new account or renew the currently selected slot via the isolated browser *(double-press within 3s if streaming)* |
+| `Delete` / `F8` | Remove the highlighted slot from `[1]`/`[2]`: the gateway stops, the launcher lets you pick the slot, full clean by default or `K` to keep the browser profile, then type the alias to confirm *(double-press within 3s if streaming, `Esc` cancels; removing the active slot switches to the first remaining one, removing the last slot exits cleanly)* |
 | `F3` / `F4` | Jump to Account Pool (`[2]`) or Live Logs (`[3]`) |
 | `F5` / `L` | Toggle staggered multi-account load balancing |
 | `F6` / `F` | Toggle automatic failover on 429 / quota limits |

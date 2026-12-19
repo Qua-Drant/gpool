@@ -8,7 +8,10 @@
     [switch] $SetupOpenCode,
     [switch] $ManualCookie,
     [string] $Proxy = "",
-    [int] $Port = 48963
+    [int] $Port = 48963,
+    [string] $Remove = "",
+    [switch] $KeepProfile,
+    [Alias("Force")] [switch] $Yes
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,6 +27,24 @@ if ($PortExplicit -and ($Port -lt 1024 -or $Port -gt 65535)) {
     throw "端口必须在 1024..65535 之间（当前: $Port）。"
 }
 
+# -Remove / -KeepProfile / -Yes 参数校验：在任何读写（含 Token 初始化、OpenCode 合并、代理保存）之前完成，
+# 冲突时明确报错并以非零退出码结束，绝不静默吞掉参数。
+$RemoveRequested = $PSBoundParameters.ContainsKey("Remove")
+if ((-not $RemoveRequested) -and ($KeepProfile -or $Yes)) {
+    Write-Host "[参数错误] -KeepProfile 与 -Yes（-Force）只能和 -Remove <别名> 一起使用。" -ForegroundColor Red
+    exit 2
+}
+if ($RemoveRequested) {
+    $removeConflicts = @()
+    foreach ($name in @("Add", "Refresh", "ManualCookie", "SetupOpenCode", "Account", "CopyToken", "ShowToken", "Proxy", "NoTui")) {
+        if ($PSBoundParameters.ContainsKey($name)) { $removeConflicts += "-$name" }
+    }
+    if ($removeConflicts.Count -gt 0) {
+        Write-Host "[参数错误] -Remove 不能与 $($removeConflicts -join ' / ') 同时使用（只允许搭配 -KeepProfile、-Yes、-Port）。" -ForegroundColor Red
+        exit 2
+    }
+}
+
 $PoolRoot     = $PSScriptRoot
 $PythonExe    = Join-Path $PoolRoot ".venv\Scripts\python.exe"
 $LegacyChrome = Join-Path $PoolRoot "chrome-profile"
@@ -31,6 +52,7 @@ $ProfilesDir  = Join-Path $PoolRoot "profiles"
 $SessionsDir     = Join-Path $PoolRoot ".sessions"
 $TokenFile       = Join-Path $SessionsDir ".token.sec"
 $RenewTargetFile = Join-Path $SessionsDir ".renew_target"
+$RemoveTargetFile = Join-Path $SessionsDir ".remove_target"
 $EscChar         = [char]27
 $TokenPattern    = '^[0-9a-f]{64}$'
 $ReservedDeviceNames = @(
@@ -789,9 +811,489 @@ function Wait-GPoolPhase1Login($Proc, [string] $ProfileDir, [int] $PollMs = 150)
     }
 }
 
+# ---------------- 移除账号槽位：删除计划 / 不跟随重解析点的安全删除 / 全名确认 / 悬空引用提醒 ----------------
+# 只依赖显式参数（PoolRoot、别名），便于在临时目录中离线单测；删除路径一律锚定 PoolRoot 下的受管位置，
+# 只会删除 .sessions\<别名>.sec、指向该别名的 .renew_target / .remove_target，以及该槽位的隔离浏览器目录。
+
+function Get-CleanAlias([string] $Raw) {
+    $a = if ($null -ne $Raw) { $Raw.Trim() } else { "" }
+    if (-not $a) { return "" }
+    if ($a -notmatch '^[A-Za-z0-9_-]{1,20}$') { return "" }
+    if ($ReservedDeviceNames -contains $a.ToUpperInvariant()) { return "" }
+    return $a
+}
+
+function Get-GPoolProfileDirPath([string] $PoolRoot, [string] $Alias) {
+    # 纯路径计算：main -> chrome-profile\，其余 -> profiles\<别名>\；不像 Get-ChromeProfileDir 那样顺带创建 profiles\。
+    if ($Alias -eq "main") { return (Join-Path $PoolRoot "chrome-profile") }
+    return (Join-Path (Join-Path $PoolRoot "profiles") $Alias)
+}
+
+function Test-GPoolPortOnline([int] $Port, [int] $TimeoutMs = 250) {
+    $tcp = New-Object System.Net.Sockets.TcpClient
+    try {
+        $iar = $tcp.BeginConnect("127.0.0.1", $Port, $null, $null)
+        return [bool] ($iar.AsyncWaitHandle.WaitOne($TimeoutMs) -and $tcp.Connected)
+    } catch {
+        return $false
+    } finally {
+        $tcp.Close()
+    }
+}
+
+function Find-GPoolReparseInTree([string] $Root) {
+    # 不跟随任何重解析点地遍历整棵目录树，返回第一个符号链接/联接/重解析点的完整路径；没有则返回空串。
+    $rootInfo = New-Object System.IO.DirectoryInfo($Root)
+    if ($rootInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $rootInfo.FullName }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($rootInfo)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        foreach ($item in $dir.GetFileSystemInfos()) {
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $item.FullName }
+            if ($item -is [System.IO.DirectoryInfo]) { $stack.Push($item) }
+        }
+    }
+    return ""
+}
+
+function Remove-GPoolTreeNoFollow([string] $Root) {
+    # 自底向上逐项删除；删除每一项前都重新检查属性，遇到任何重解析点立即抛错（绝不删除或穿越联接/符号链接）。
+    $rootInfo = New-Object System.IO.DirectoryInfo($Root)
+    if ($rootInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "发现符号链接/重解析点：$($rootInfo.FullName)"
+    }
+    $dirs = New-Object System.Collections.Generic.List[System.IO.DirectoryInfo]
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($rootInfo)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $dirs.Add($dir)
+        foreach ($item in $dir.GetFileSystemInfos()) {
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "发现符号链接/重解析点：$($item.FullName)"
+            }
+            if ($item -is [System.IO.DirectoryInfo]) {
+                $stack.Push($item)
+            } else {
+                if ($item.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+                    $item.Attributes = [System.IO.FileAttributes]::Normal
+                }
+                $item.Delete()
+            }
+        }
+    }
+    for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
+        $d = $dirs[$i]
+        $d.Refresh()
+        if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "发现符号链接/重解析点：$($d.FullName)"
+        }
+        if ($d.Attributes -band [System.IO.FileAttributes]::ReadOnly) {
+            $d.Attributes = [System.IO.FileAttributes]::Directory
+        }
+        [System.IO.Directory]::Delete($d.FullName, $false)
+    }
+}
+
+function Read-GPoolTargetAlias([string] $Path) {
+    # 读取 .renew_target / .remove_target：非重解析点、1..64 字节、首行须通过 Get-CleanAlias；任何异常都返回空串。
+    try {
+        if (-not $Path) { return "" }
+        if (Test-GPoolReparsePoint $Path) { return "" }
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+        $info = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return "" }
+        if ($info.Length -lt 1 -or $info.Length -gt 64) { return "" }
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::ASCII)
+        if ($null -eq $raw -or $raw.Length -gt 64) { return "" }
+        return (Get-CleanAlias (($raw -split "`r?`n", 2)[0]))
+    } catch {
+        return ""
+    }
+}
+
+function Remove-GPoolTargetFile([string] $Path) {
+    # 只删除普通文件；重解析点原样保留（绝不跟随），返回是否删除。
+    try {
+        if (-not $Path) { return $false }
+        if (Test-GPoolReparsePoint $Path) { return $false }
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        [System.IO.File]::Delete($Path)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-GPoolRemovePlan([string] $PoolRoot, [string] $Alias, [bool] $KeepProfile = $false) {
+    # 只读：校验并列出本次将删除的目标；任何不安全或不存在的情况都返回 Ok=$false 与中文原因，不做任何改动。
+    $plan = @{
+        Ok = $false; Error = ""; Alias = ""; PoolRoot = ""; SessionsDir = ""; SecFile = ""; SecExists = $false
+        ProfileDir = ""; ProfileRel = ""; ProfileExists = $false; RemoveProfile = $false; KeepProfile = $KeepProfile
+        TargetFiles = @(); BackupFiles = @()
+    }
+    $clean = Get-CleanAlias $Alias
+    if (-not $clean) {
+        $plan.Error = "别名非法：仅支持 1-20 位字母、数字、下划线或连字符，且不能是 Windows 保留设备名。"
+        return $plan
+    }
+    if (-not $PoolRoot) {
+        $plan.Error = "未指定 gpool 目录。"
+        return $plan
+    }
+    try {
+        $root = Resolve-GPoolFullPath $PoolRoot
+        $sessions = Join-Path $root ".sessions"
+        $profilesDir = Join-Path $root "profiles"
+        $plan.PoolRoot = $root
+        $plan.SessionsDir = $sessions
+        if (Test-GPoolReparsePoint $sessions) {
+            $plan.Error = ".sessions 目录为符号链接/重解析点，拒绝删除。"
+            return $plan
+        }
+        $canonical = $clean
+        $sec = Join-Path $sessions "$clean.sec"
+        if (Test-GPoolReparsePoint $sec) {
+            $plan.Error = ".sessions\$clean.sec 为符号链接/重解析点，拒绝删除。"
+            return $plan
+        }
+        if (Test-Path -LiteralPath $sec) {
+            if (-not (Test-Path -LiteralPath $sec -PathType Leaf)) {
+                $plan.Error = ".sessions\$clean.sec 不是普通文件，拒绝删除。"
+                return $plan
+            }
+            $onDisk = @(Get-ChildItem -LiteralPath $sessions -File -Force -Filter "$clean.sec" -ErrorAction Stop |
+                Where-Object { $_.Name -ieq "$clean.sec" })
+            if ($onDisk.Count -eq 1) { $canonical = $onDisk[0].BaseName }
+            $sec = Join-Path $sessions "$canonical.sec"
+            $plan.SecExists = $true
+        }
+        $plan.Alias = $canonical
+        $plan.SecFile = $sec
+
+        if (Test-GPoolReparsePoint $profilesDir) {
+            $plan.Error = "profiles 目录为符号链接/重解析点，拒绝删除。"
+            return $plan
+        }
+        $profileDir = Get-GPoolProfileDirPath -PoolRoot $root -Alias $canonical
+        if ($canonical -eq "main") { $plan.ProfileRel = "chrome-profile\" } else { $plan.ProfileRel = "profiles\$canonical\" }
+        $plan.ProfileDir = $profileDir
+        if (Test-GPoolReparsePoint $profileDir) {
+            $plan.Error = "隔离浏览器目录 $($plan.ProfileRel) 为符号链接/重解析点，拒绝删除。"
+            return $plan
+        }
+        if (Test-Path -LiteralPath $profileDir) {
+            if (-not (Test-Path -LiteralPath $profileDir -PathType Container)) {
+                $plan.Error = "$($plan.ProfileRel) 不是目录，拒绝删除。"
+                return $plan
+            }
+            $plan.ProfileExists = $true
+        }
+        if ((-not $plan.SecExists) -and (-not $plan.ProfileExists)) {
+            $plan.Error = "槽位 [$canonical] 不存在：既没有 .sessions\$canonical.sec，也没有隔离浏览器目录 $($plan.ProfileRel)。"
+            return $plan
+        }
+        if ((-not $plan.SecExists) -and $KeepProfile) {
+            $plan.Error = "槽位 [$canonical] 只残留隔离浏览器目录 $($plan.ProfileRel)；如需清理请去掉 -KeepProfile 重试。"
+            return $plan
+        }
+        $plan.RemoveProfile = ($plan.ProfileExists -and (-not $KeepProfile))
+        if ($plan.RemoveProfile) {
+            $hit = Find-GPoolReparseInTree $profileDir
+            if ($hit) {
+                $plan.Error = "隔离浏览器目录 $($plan.ProfileRel) 内含符号链接/联接（$hit），为防越界删除已拒绝；请先手动移除该链接后重试。"
+                return $plan
+            }
+        }
+        foreach ($name in @(".renew_target", ".remove_target")) {
+            $tp = Join-Path $sessions $name
+            $ta = Read-GPoolTargetAlias $tp
+            if ($ta -and ($ta -ieq $canonical)) { $plan.TargetFiles += $tp }
+        }
+        if (Test-Path -LiteralPath $sessions -PathType Container) {
+            $plan.BackupFiles = @(Get-ChildItem -LiteralPath $sessions -File -Force -Filter "$canonical.sec.bak-*" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name.StartsWith("$canonical.sec.bak-", [System.StringComparison]::OrdinalIgnoreCase) } |
+                ForEach-Object { $_.FullName })
+        }
+    } catch {
+        $plan.Error = "检查槽位文件时出错：$($_.Exception.Message)"
+        return $plan
+    }
+    $plan.Ok = $true
+    return $plan
+}
+
+function Show-GPoolRemovePlan($Plan) {
+    $a = $Plan.Alias
+    Write-Host "[移除账号] 槽位 [$a] 将删除以下内容：" -ForegroundColor Yellow
+    if ($Plan.SecExists) {
+        Write-Host "  - 凭据文件：.sessions\$a.sec"
+    } else {
+        Write-Host "  - 凭据文件：不存在（按孤立浏览器目录清理）"
+    }
+    foreach ($t in $Plan.TargetFiles) {
+        Write-Host "  - 临时靶文件：.sessions\$(Split-Path -Leaf $t)"
+    }
+    if ($Plan.RemoveProfile) {
+        Write-Host "  - 隔离浏览器目录：$($Plan.ProfileRel)（含该槽位的浏览器登录状态）"
+    } elseif ($Plan.ProfileExists) {
+        Write-Host "  - 保留隔离浏览器目录：$($Plan.ProfileRel)（-KeepProfile）" -ForegroundColor DarkGray
+    }
+    Write-Host "  不会改动：.sessions\.token.sec、.sessions\config.json、手工备份、其他槽位的凭据与浏览器目录。" -ForegroundColor DarkGray
+}
+
+function Read-GPoolRemoveConfirm([string] $Alias) {
+    # 必须逐字输入目标别名全名；空回车、输错或读取失败一律视为取消（刻意不复用空回车默认 Yes 的 Read-GPoolYesNo）。
+    try {
+        $ans = Read-Host "请输入要移除的槽位别名全名 [$Alias] 确认删除（直接回车或输入其他内容取消）"
+    } catch {
+        return $false
+    }
+    if ($null -eq $ans) { return $false }
+    return ([string] $ans).Trim() -ceq $Alias
+}
+
+function Invoke-GPoolRemovePlan($Plan, [int] $ReleaseTimeoutMs = 8000) {
+    # 执行顺序：先删 .sec 与指向该别名的靶文件（确保槽位先出池），再删隔离浏览器目录；目录占用超时绝不强删。
+    $res = @{ Code = "ok"; SecRemoved = $false; TargetsRemoved = @(); ProfileStatus = "absent"; Message = "" }
+    if ($Plan.SecExists) {
+        try {
+            if ((Test-GPoolReparsePoint $Plan.SessionsDir) -or (Test-GPoolReparsePoint $Plan.SecFile)) {
+                throw "目标或 .sessions 目录变成了符号链接/重解析点"
+            }
+            $fi = New-Object System.IO.FileInfo($Plan.SecFile)
+            if ($fi.Exists) {
+                if ($fi.Attributes -band [System.IO.FileAttributes]::ReadOnly) { $fi.Attributes = [System.IO.FileAttributes]::Normal }
+                $fi.Delete()
+            }
+            $res.SecRemoved = $true
+        } catch {
+            $res.Code = "sec_failed"
+            $res.Message = $_.Exception.Message
+            return $res
+        }
+    }
+    foreach ($t in $Plan.TargetFiles) {
+        if (Remove-GPoolTargetFile $t) { $res.TargetsRemoved += $t }
+    }
+    if (-not $Plan.RemoveProfile) {
+        if ($Plan.ProfileExists) { $res.ProfileStatus = "kept" }
+        return $res
+    }
+    $dir = $Plan.ProfileDir
+    if (Test-GPoolProfileInUse $dir) {
+        Write-Host "[处理中] 槽位 [$($Plan.Alias)] 的隔离浏览器仍在运行，正在优雅关闭（不影响日常浏览器）..." -ForegroundColor DarkCyan
+        Stop-GPoolProfileBrowser -Proc $null -ProfileDir $dir -GraceMs 4000
+        if (-not (Wait-GPoolProfileReleased -ProfileDir $dir -TimeoutMs $ReleaseTimeoutMs)) {
+            $res.Code = "profile_busy"
+            $res.ProfileStatus = "busy"
+            return $res
+        }
+    }
+    try {
+        if ((Test-GPoolReparsePoint (Split-Path -Parent $dir)) -or (Test-GPoolReparsePoint $dir)) {
+            throw "隔离浏览器目录或其上级变成了符号链接/重解析点"
+        }
+        $hit = Find-GPoolReparseInTree $dir
+        if ($hit) { throw "发现符号链接/重解析点：$hit" }
+        Remove-GPoolTreeNoFollow $dir
+        $res.ProfileStatus = "removed"
+    } catch {
+        $res.Code = "profile_failed"
+        $res.ProfileStatus = "failed"
+        $res.Message = $_.Exception.Message
+    }
+    return $res
+}
+
+function Get-GPoolDanglingEnvRefs([string] $Alias, [hashtable] $EnvValues = $null) {
+    # 只读：返回仍引用该别名的环境变量名（忽略大小写；列表按条目、alias=值 按键精确匹配），绝不修改任何配置。
+    $hits = @()
+    if (-not $Alias) { return ,$hits }
+    $keyed = @("GPOOL_ACCOUNT_MIN_INTERVAL_S", "GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES")
+    foreach ($n in @("GPOOL_RESERVED_ACCOUNTS", "GPOOL_ACCOUNT_MIN_INTERVAL_S", "GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES", "GPOOL_IMAGE_ACCOUNT_ORDER")) {
+        if ($null -ne $EnvValues) {
+            $raw = [string] $EnvValues[$n]
+        } else {
+            $raw = [string] [System.Environment]::GetEnvironmentVariable($n, [System.EnvironmentVariableTarget]::Process)
+        }
+        if (-not $raw) { continue }
+        foreach ($part in $raw.Split(",")) {
+            $entry = $part.Trim()
+            if ($keyed -contains $n) {
+                $eq = $entry.IndexOf("=")
+                if ($eq -lt 1) { continue }
+                $entry = $entry.Substring(0, $eq).Trim()
+            }
+            if ($entry -and ($entry -ieq $Alias)) {
+                $hits += $n
+                break
+            }
+        }
+    }
+    return ,$hits
+}
+
+function Get-GPoolRemoveExitCode($Result) {
+    switch ($Result.Code) {
+        "ok" { return 0 }
+        "sec_failed" { return 1 }
+        default { return 3 }
+    }
+}
+
+function Write-GPoolRemoveResult($Plan, $Result) {
+    $a = $Plan.Alias
+    switch ($Result.Code) {
+        "ok" {
+            $profMsg = switch ($Result.ProfileStatus) {
+                "removed" { "隔离浏览器目录 $($Plan.ProfileRel) 已删除" }
+                "kept" { "隔离浏览器目录 $($Plan.ProfileRel) 已按要求保留" }
+                default { "无隔离浏览器目录需要清理" }
+            }
+            if ($Plan.SecExists) { $secMsg = "凭据已删除" } else { $secMsg = "无凭据文件" }
+            Write-Host "[已移除] 槽位 [$a]：$secMsg，$profMsg。" -ForegroundColor Green
+        }
+        "sec_failed" {
+            Write-Host "[失败] 无法删除 .sessions\$a.sec（$($Result.Message)），未做任何改动。" -ForegroundColor Red
+        }
+        "profile_busy" {
+            Write-Host "[部分完成] 凭据已移除、浏览器目录因占用未删，请关闭窗口后重跑 .\gpool -Remove $a 清理残余（$($Plan.ProfileRel)）。" -ForegroundColor Yellow
+        }
+        default {
+            Write-Host "[部分完成] 凭据已移除，但隔离浏览器目录 $($Plan.ProfileRel) 未能完整删除（$($Result.Message)），请处理后重跑 .\gpool -Remove $a 清理残余。" -ForegroundColor Yellow
+        }
+    }
+    foreach ($b in $Plan.BackupFiles) {
+        Write-Host "[提示] 检测到同别名手工备份 .sessions\$(Split-Path -Leaf $b)（未自动删除，如不再需要请自行处理）。" -ForegroundColor DarkGray
+    }
+    if ($Result.Code -ne "sec_failed") {
+        $refs = Get-GPoolDanglingEnvRefs -Alias $a
+        if ($refs.Count -gt 0) {
+            Write-Host ("[提醒] 环境变量 " + ($refs -join "、") + " 仍引用已移除的槽位 [$a]：请自行从 `$PROFILE 或系统环境变量中删掉该条目（gpool 不会自动修改）；" +
+                "客户端若仍请求 /a/$a/v1 或携带 X-GPool-Account: $a 请求头，也请一并改掉。") -ForegroundColor Yellow
+        }
+    }
+}
+
+function Invoke-GPoolCliRemove {
+    param(
+        [string] $PoolRoot,
+        [string] $Alias,
+        [bool] $KeepProfile = $false,
+        [bool] $AssumeYes = $false,
+        [int] $Port = 48963,
+        [int] $ReleaseTimeoutMs = 8000
+    )
+    # 返回进程退出码：0 已移除；1 拒绝/取消/失败（零改动）；2 参数错误或非交互缺 -Yes；3 凭据已移除但浏览器目录残留。
+    $clean = Get-CleanAlias $Alias
+    if (-not $clean) {
+        Write-Host "[参数错误] -Remove 需要合法别名：1-20 位字母、数字、下划线或连字符（如 alt1），且不能是 Windows 保留设备名。" -ForegroundColor Red
+        return 2
+    }
+    if (Test-GPoolPortOnline -Port $Port) {
+        Write-Host "[拒绝] 检测到 127.0.0.1:$Port 上的网关正在运行，为防止内存与磁盘状态撕裂已拒绝删除（未做任何改动）。" -ForegroundColor Red
+        Write-Host "       请在运行中的看板内按 Delete / F8 移除，或先按 Q 停止网关后再运行 .\gpool -Remove $clean。" -ForegroundColor Yellow
+        return 1
+    }
+    $plan = Get-GPoolRemovePlan -PoolRoot $PoolRoot -Alias $clean -KeepProfile $KeepProfile
+    if (-not $plan.Ok) {
+        Write-Host "[拒绝] $($plan.Error)（未做任何改动）" -ForegroundColor Red
+        return 1
+    }
+    Show-GPoolRemovePlan $plan
+    if (-not $AssumeYes) {
+        if (-not (Test-GPoolInteractiveConsole)) {
+            Write-Host "[拒绝] 当前不是交互终端：非交互脚本请显式加 -Yes（或 -Force）确认移除（未做任何改动）。" -ForegroundColor Red
+            return 2
+        }
+        if (-not (Read-GPoolRemoveConfirm $plan.Alias)) {
+            Write-Host "已取消移除 [$($plan.Alias)]（未做任何改动）。" -ForegroundColor Yellow
+            return 1
+        }
+    }
+    $result = Invoke-GPoolRemovePlan -Plan $plan -ReleaseTimeoutMs $ReleaseTimeoutMs
+    Write-GPoolRemoveResult -Plan $plan -Result $result
+    return (Get-GPoolRemoveExitCode $result)
+}
+
+function Invoke-GPoolDashboardRemove {
+    param(
+        [string] $PoolRoot,
+        [string[]] $Aliases,
+        [string] $DefaultAlias = "",
+        [int] $ReleaseTimeoutMs = 8000
+    )
+    # 看板 Delete / F8 / 设置第 6 项触发（ExitCode=21）后的启动器交互：选槽位 -> 默认全清或保留目录 -> 输入全名确认 -> 删盘。
+    # 返回 @{ Removed = 已出池的别名（未删则空串）; Code = ... }。
+    $out = @{ Removed = ""; Code = "cancel" }
+    $list = @($Aliases | Where-Object { $_ })
+    if ($list.Count -eq 0) { return $out }
+    $default = $list[0]
+    foreach ($a in $list) { if ($a -ieq $DefaultAlias) { $default = $a } }
+    $numbered = for ($i = 0; $i -lt $list.Count; $i++) { "[$($i + 1)] $($list[$i])" }
+    Write-Host "[移除账号] 当前已保存槽位: $($numbered -join '  ')" -ForegroundColor Cyan
+    $pickRaw = ""
+    try { $pickRaw = Read-Host "输入序号或别名选择要移除的槽位（直接回车选择 [$default]，输入 q 返回看板）" } catch { $pickRaw = "q" }
+    $pick = if ($null -ne $pickRaw) { ([string] $pickRaw).Trim() } else { "" }
+    if ($pick -eq "q" -or $pick -eq "Q") {
+        Write-Host "已取消移除，正在返回看板..." -ForegroundColor DarkGray
+        return $out
+    }
+    $target = ""
+    if (-not $pick) {
+        $target = $default
+    } elseif ($pick -match '^\d+$') {
+        $n = [int] $pick
+        if ($n -ge 1 -and $n -le $list.Count) { $target = $list[$n - 1] }
+    } else {
+        $c = Get-CleanAlias $pick
+        foreach ($a in $list) { if ($c -and ($a -ieq $c)) { $target = $a } }
+    }
+    if (-not $target) {
+        Write-Host "[提示] 请输入有效序号或已保存的槽位别名，正在返回看板（未做任何改动）..." -ForegroundColor Yellow
+        $out.Code = "invalid"
+        return $out
+    }
+    $modeRaw = ""
+    try { $modeRaw = Read-Host "[$target] 直接回车 = 全清（删除凭据与隔离浏览器目录，默认）；输入 K = 仅删除凭据、保留浏览器目录；输入 q = 返回看板" } catch { $modeRaw = "q" }
+    $mode = if ($null -ne $modeRaw) { ([string] $modeRaw).Trim() } else { "" }
+    $keep = $false
+    if ($mode -eq "k" -or $mode -eq "K") {
+        $keep = $true
+    } elseif ($mode) {
+        Write-Host "已取消移除 [$target]，正在返回看板（未做任何改动）..." -ForegroundColor DarkGray
+        return $out
+    }
+    $plan = Get-GPoolRemovePlan -PoolRoot $PoolRoot -Alias $target -KeepProfile $keep
+    if (-not $plan.Ok) {
+        Write-Host "[拒绝] $($plan.Error)（未做任何改动）" -ForegroundColor Red
+        $out.Code = "refused"
+        return $out
+    }
+    Show-GPoolRemovePlan $plan
+    if (-not (Read-GPoolRemoveConfirm $plan.Alias)) {
+        Write-Host "已取消移除 [$($plan.Alias)]，正在返回看板（未做任何改动）..." -ForegroundColor Yellow
+        return $out
+    }
+    $result = Invoke-GPoolRemovePlan -Plan $plan -ReleaseTimeoutMs $ReleaseTimeoutMs
+    Write-GPoolRemoveResult -Plan $plan -Result $result
+    $out.Code = $result.Code
+    if ($result.SecRemoved) { $out.Removed = $plan.Alias }
+    return $out
+}
+
 # 端口优先级：命令行显式 -Port > .sessions\config.json 合法 port > 默认 48963
 $GPoolConfig = Read-GPoolConfig -Path $ConfigFile -MaxBytes $ConfigMaxBytes
 $Port = Resolve-GPoolPort -Explicit $PortExplicit -CliPort $Port -Config $GPoolConfig -Default $DefaultPort
+
+# -Remove <别名>：独立的删除流程，在 Token 初始化、运行环境自举与网关启动之前完成并直接退出；
+# 绝不启动网关，也绝不在删空最后一个账号后弹出首启登录引导。
+if ($RemoveRequested) {
+    $removeExit = Invoke-GPoolCliRemove -PoolRoot $PoolRoot -Alias $Remove -KeepProfile ([bool] $KeepProfile) -AssumeYes ([bool] $Yes) -Port $Port
+    exit $removeExit
+}
 
 function Set-GPoolTitle([string] $Sub = "Gemini Web Pool (127.0.0.1:$Port)") {
     $full = "GPool - $Sub"
@@ -919,7 +1421,8 @@ if ($SetupOpenCode) {
     } else {
         Write-Host "[已合并] 已将 gemini-web 增量合并到 $ocPath（原文件已备份为 $($ocResult.Backup)，其余 provider 与自定义字段原样保留，API Key 不回显）。" -ForegroundColor Green
     }
-    if (-not ($Add -or $Refresh -or $Account)) {
+    # -Remove 已在脚本开头判为互斥并提前退出；此处仍显式列出，避免早退条件静默吞掉该参数。
+    if (-not ($Add -or $Refresh -or $Account -or $RemoveRequested)) {
         return
     }
 }
@@ -1032,14 +1535,6 @@ if ($CliProxy) {
 }
 if ($ProxyChoice.Source -eq "config") {
     Write-Host "[代理] 已启用 .sessions\config.json 中保存的上游代理 $(Format-GPoolProxyDisplay $ProxyChoice.Url)（可用 -Proxy direct 清除）。" -ForegroundColor DarkCyan
-}
-
-function Get-CleanAlias([string] $Raw) {
-    $a = if ($null -ne $Raw) { $Raw.Trim() } else { "" }
-    if (-not $a) { return "" }
-    if ($a -notmatch '^[A-Za-z0-9_-]{1,20}$') { return "" }
-    if ($ReservedDeviceNames -contains $a.ToUpperInvariant()) { return "" }
-    return $a
 }
 
 function Get-ChromeProfileDir([string] $Alias) {
@@ -1380,6 +1875,7 @@ while ($true) {
     Show-GPoolBanner "正在激活槽位: $activeAlias (共 $($accounts.Count) 个)"
     Write-Host "[启动中] 正在以 [$activeAlias] 激活 Gemini Web Pool（备用号按需惰性激活）..." -ForegroundColor Cyan
     Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue
+    [void] (Remove-GPoolTargetFile $RemoveTargetFile)
     $code = Start-PoolGateway -AccountsList $accounts -ActiveAlias $activeAlias -ProxyUrl $ProxyChoice.Url
 
     if ($code -eq 0) {
@@ -1439,6 +1935,29 @@ while ($true) {
         if (Acquire-AccountCookie -Alias $target) {
             $activeAlias = $target
         }
+        continue
+    } elseif ($code -eq 21) {
+        # 看板内 Delete / F8 / 设置第 6 项：网关已停服（Python 侧只写 .remove_target，绝不删盘），由启动器确认并删除。
+        $removeDefault = Read-GPoolTargetAlias $RemoveTargetFile
+        [void] (Remove-GPoolTargetFile $RemoveTargetFile)
+        if ((-not $removeDefault) -or ($aliases -notcontains $removeDefault)) { $removeDefault = $activeAlias }
+        try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch {}
+        Set-GPoolTitle "移除账号 (127.0.0.1:$Port)"
+        Show-GPoolBanner "移除账号槽位 | 槽位: $($aliases -join ', ')"
+        $removal = Invoke-GPoolDashboardRemove -PoolRoot $PoolRoot -Aliases $aliases -DefaultAlias $removeDefault
+        if ($removal.Removed) {
+            $remaining = Load-AllSessions
+            if ($remaining.Count -eq 0) {
+                Set-GPoolTitle "已停止"
+                Write-Host "[已退出] 已移除最后一个账号 [$($removal.Removed)]，号池已清空；如需继续使用请运行 .\gpool -Add <别名> 添加账号。" -ForegroundColor DarkGray
+                return
+            }
+            if ($removal.Removed -ieq $activeAlias) {
+                $activeAlias = $remaining[0].alias
+                Write-Host "[切换] 已移除当前活跃槽位，自动切换到剩余首个槽位 [$activeAlias] 并重新进入看板..." -ForegroundColor Cyan
+            }
+        }
+        Start-Sleep -Milliseconds 1200
         continue
     } elseif ($code -eq 10) {
         Remove-Item -LiteralPath $RenewTargetFile -Force -ErrorAction SilentlyContinue

@@ -42,6 +42,8 @@ INTERACTIVE_ENTRY_HINT = (
 )
 EXIT_AUTH_REQUIRED = 10
 EXIT_STARTUP_TRANSIENT = 11
+EXIT_ADD_REFRESH = 20
+EXIT_REMOVE_ACCOUNT = 21
 _AUTH_FAILURE_STATUSES = frozenset({
     "session_expired",
     "missing_psid",
@@ -76,17 +78,17 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     return bool(is_junction and is_junction())
 
 
-def _write_renew_target(alias: str, *, sessions_dir: Path | None = None) -> bool:
-    """Persist validated renew target alias to .sessions/.renew_target without following symlinks."""
+def _write_target_file(name: str, alias: str, *, sessions_dir: Path | None = None) -> bool:
+    """Atomically persist a validated alias to .sessions/<name> (temp file + os.replace) without following symlinks."""
     if not _is_valid_renew_alias(alias):
         return False
     base = Path(".sessions") if sessions_dir is None else Path(sessions_dir)
     if _is_reparse_or_symlink(base) or not base.is_dir():
         return False
-    target = base / ".renew_target"
+    target = base / name
     if _is_reparse_or_symlink(target) or (target.exists() and target.is_dir()):
         return False
-    tmp_path = base / f".renew_target.{os.getpid()}.tmp"
+    tmp_path = base / f"{name}.{os.getpid()}.tmp"
     if _is_reparse_or_symlink(tmp_path):
         return False
     try:
@@ -102,6 +104,16 @@ def _write_renew_target(alias: str, *, sessions_dir: Path | None = None) -> bool
         except OSError:
             pass
         return False
+
+
+def _write_renew_target(alias: str, *, sessions_dir: Path | None = None) -> bool:
+    """Persist validated renew target alias to .sessions/.renew_target without following symlinks."""
+    return _write_target_file(".renew_target", alias, sessions_dir=sessions_dir)
+
+
+def _write_remove_target(alias: str, *, sessions_dir: Path | None = None) -> bool:
+    """Persist the dashboard-selected slot to .sessions/.remove_target; the launcher confirms and deletes, never Python."""
+    return _write_target_file(".remove_target", alias, sessions_dir=sessions_dir)
 
 
 def _parse_cookie_input(raw: str) -> tuple[str, str, dict[str, str]]:
@@ -435,7 +447,12 @@ async def _serve(port: int, payload: dict, *, no_tui: bool = False) -> int:
         if tui is not None and tui.exit_action == "add_refresh":
             if tui.exit_target_alias:
                 _write_renew_target(tui.exit_target_alias)
-            return 20
+            return EXIT_ADD_REFRESH
+        if tui is not None and tui.exit_action == "remove":
+            # Pure in-memory contract: only hand the alias back to the launcher, which confirms and deletes on disk.
+            if tui.exit_target_alias:
+                _write_remove_target(tui.exit_target_alias)
+            return EXIT_REMOVE_ACCOUNT
         return 0
     finally:
         if not prewarm_starter.done():

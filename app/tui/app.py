@@ -11,7 +11,7 @@ import time
 from typing import Callable
 
 from .theme import Palette, sanitize_glyphs
-from .views import SETTING_COPY_CLIENT, SETTINGS_COUNT, UIState, render_frame
+from .views import SETTING_ADD_REFRESH, SETTING_COPY_CLIENT, SETTING_REMOVE_ACCOUNT, SETTINGS_COUNT, UIState, render_frame
 
 # Windows Virtual-Key Codes (immune to VT escape sequences & RedirectStandardInput pipes)
 VK_TAB = 0x09
@@ -26,12 +26,14 @@ VK_LEFT = 0x25
 VK_UP = 0x26
 VK_RIGHT = 0x27
 VK_DOWN = 0x28
+VK_DELETE = 0x2E
 VK_F1 = 0x70
 VK_F2 = 0x71
 VK_F3 = 0x72
 VK_F4 = 0x73
 VK_F5 = 0x74
 VK_F6 = 0x75
+VK_F8 = 0x77
 VK_F9 = 0x78
 
 RECENT_LOGS_LIMIT = 40
@@ -253,7 +255,7 @@ class DashboardTUI:
         self.server = server
         self._token = str(token or "")
         self._clipboard_writer: ClipboardWriter = clipboard_writer or _windows_clipboard_writer
-        self.exit_action: str = "quit"  # "quit" | "add_refresh"
+        self.exit_action: str = "quit"  # "quit" | "add_refresh" | "remove"
         self.exit_target_alias: str = ""
         self.ui = UIState()
         self.pal = Palette()
@@ -390,6 +392,8 @@ class DashboardTUI:
                 self._pending_exit_until = now + 3.0
                 if action == "add_refresh":
                     msg = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 F2/A 确认中断并续期 (按 ESC 取消)"
+                elif action == "remove":
+                    msg = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按一次确认中断并移除账号 (按 ESC 取消)"
                 else:
                     msg = f"当前有 {in_flight_n} 个流式请求进行中，3 秒内再按 Q 确认退出 (按 ESC 取消)"
                 self.pool.last_notice = msg
@@ -402,6 +406,8 @@ class DashboardTUI:
             self._clear_pending_exit()
         if action == "add_refresh":
             self._trigger_add_refresh()
+        elif action == "remove":
+            self._trigger_remove()
         else:
             self._trigger_quit()
 
@@ -414,6 +420,26 @@ class DashboardTUI:
             self.exit_target_alias = ""
         self.server.should_exit = True
         self._stop.set()
+
+    def _trigger_remove(self) -> None:
+        """Stop serving and hand the highlighted slot back to the launcher (ExitCode=21); never touches the disk."""
+        self._clear_pending_exit()
+        self.exit_action = "remove"
+        if 0 <= self.ui.selected_account < len(self.pool.slots):
+            self.exit_target_alias = self.pool.slots[self.ui.selected_account].alias
+        else:
+            self.exit_target_alias = ""
+        self.server.should_exit = True
+        self._stop.set()
+
+    def _request_remove_from_key(self) -> None:
+        """Delete / F8: only on the [1] overview and [2] accounts views, where a slot is highlighted."""
+        if self.ui.active_tab in (1, 2):
+            self._request_exit("remove")
+            return
+        self._clear_pending_exit()
+        self._mark_interactive_notice("移除账号请在 [1]/[2] 页选中槽位后按 Delete/F8，或在设置页选「移除账号槽位」按 Enter")
+        self._dirty.set()
 
     def _trigger_quit(self) -> None:
         self._clear_pending_exit()
@@ -458,6 +484,9 @@ class DashboardTUI:
 
         if vk == VK_F2:
             self._request_exit("add_refresh")
+            return
+        if vk in (VK_DELETE, VK_F8):
+            self._request_remove_from_key()
             return
 
         if vk == VK_UP:
@@ -535,7 +564,7 @@ class DashboardTUI:
         if ext:
             ext_to_vk = {
                 ";": VK_F1, "<": VK_F2, "=": VK_F3, ">": VK_F4,
-                "?": VK_F5, "@": VK_F6, "C": VK_F9,
+                "?": VK_F5, "@": VK_F6, "B": VK_F8, "C": VK_F9, "S": VK_DELETE,
                 "H": VK_UP, "P": VK_DOWN, "K": VK_LEFT, "M": VK_RIGHT,
                 "I": VK_PRIOR, "Q": VK_NEXT, "G": VK_HOME, "O": VK_END,
             }
@@ -643,7 +672,7 @@ class DashboardTUI:
             elif idx == 2:
                 self._clear_pending_exit()
                 self._schedule_quota_refresh()
-            elif idx == 3:
+            elif idx == SETTING_ADD_REFRESH:
                 if from_space:
                     self._clear_pending_exit()
                     self._mark_interactive_notice("添加或续期账号请按 Enter 确认 (Space 仅用于切换开关)")
@@ -655,6 +684,12 @@ class DashboardTUI:
                     self._mark_interactive_notice("复制接入参数请按 Enter 确认 (Space 仅用于切换开关)")
                     return
                 self._copy_client_params()
+            elif idx == SETTING_REMOVE_ACCOUNT:
+                if from_space:
+                    self._clear_pending_exit()
+                    self._mark_interactive_notice("移除账号槽位请按 Enter 确认 (Space 仅用于切换开关)")
+                    return
+                self._request_exit("remove")
 
     def _copy_client_params(self) -> None:
         """Copy Base URL + API Key via the injected writer; the token itself never reaches the screen."""
@@ -686,7 +721,9 @@ class DashboardTUI:
             "\x1bOS": VK_F4, "\x1b[14~": VK_F4,
             "\x1b[15~": VK_F5,
             "\x1b[17~": VK_F6,
+            "\x1b[19~": VK_F8,
             "\x1b[20~": VK_F9,
+            "\x1b[3~": VK_DELETE,
         }
         if seq in vt_map:
             self.handle_vk(vt_map[seq])
