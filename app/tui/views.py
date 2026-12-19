@@ -38,9 +38,11 @@ TABS = (
     (4, "设置"),
 )
 
-# Settings view items: 0=load balance, 1=auto failover, 2=quota sync, 3=add/renew, 4=copy client params
-SETTINGS_COUNT = 5
+# Settings view items: 0=load balance, 1=auto failover, 2=quota sync, 3=add/renew, 4=copy client params, 5=remove slot
+SETTINGS_COUNT = 6
+SETTING_ADD_REFRESH = 3
 SETTING_COPY_CLIENT = 4
+SETTING_REMOVE_ACCOUNT = 5
 
 
 @dataclass
@@ -831,6 +833,7 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
         ("立即同步网页额度", f"{pal.CYAN}[回车执行]{pal.RESET}", "向当前活跃账号拉取最新 5 小时与本周算力余量"),
         ("添加或续期账号槽位", f"{pal.CYAN}[回车进入]{pal.RESET}", "打开隔离浏览器录入新号或刷新失效 Cookie"),
         ("复制客户端接入参数", f"{pal.CYAN}[回车复制]{pal.RESET}", "复制 Base URL 与 API Key 到剪贴板"),
+        ("移除账号槽位", f"{pal.CORAL}[回车移除]{pal.RESET}", "停服后回到启动器，确认后删除凭据与隔离浏览器目录"),
     ]
     # Narrow/short terminals: drop description rows rather than clipping trailing items.
     with_desc = body_rows >= len(items) * 2
@@ -853,6 +856,7 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
         f"{pal.CYAN}↑ / ↓ (j / k){pal.RESET}   {pal.TEXT}在账号池/日志/设置中移动光标{pal.RESET}",
         f"{pal.CYAN}Enter{pal.RESET}           {pal.TEXT}激活选中账号 或 确认当前设置项{pal.RESET}",
         f"{pal.CYAN}F2 / A{pal.RESET}          {pal.TEXT}添加新账号 或 续期已有账号 Cookie{pal.RESET}",
+        f"{pal.CYAN}Delete / F8{pal.RESET}     {pal.TEXT}移除选中账号槽位 (回启动器确认){pal.RESET}",
         f"{pal.CYAN}R{pal.RESET}               {pal.TEXT}立即同步当前账号 5h/本周网页额度{pal.RESET}",
         f"{pal.CYAN}F5 / L{pal.RESET}          {pal.TEXT}开关「多号轮流」错峰调度{pal.RESET}",
         f"{pal.CYAN}F6 / F{pal.RESET}          {pal.TEXT}开关「遇限自动切号」保护{pal.RESET}",

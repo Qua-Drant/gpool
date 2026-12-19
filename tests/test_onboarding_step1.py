@@ -179,15 +179,21 @@ def test_copy_client_params_failure_and_missing_token_are_reported_without_token
     assert "复制失败" in tui2.ui.interactive_notice
 
 
-def test_settings_cursor_wraps_over_five_items_and_add_refresh_unchanged():
+def test_settings_cursor_wraps_over_six_items_and_add_refresh_unchanged():
     writes: list[str] = []
     tui, _pool, server = _make_tui(writes)
-    assert SETTINGS_COUNT == 5
+    # Item [5] "remove slot" was appended after the original five; their indices are unchanged.
+    assert SETTINGS_COUNT == 6
+    assert SETTING_COPY_CLIENT == 4
     tui.ui.selected_setting = 3
     tui.handle_vk(VK_DOWN)
     assert tui.ui.selected_setting == SETTING_COPY_CLIENT
     tui.handle_vk(VK_DOWN)
+    assert tui.ui.selected_setting == 5
+    tui.handle_vk(VK_DOWN)
     assert tui.ui.selected_setting == 0
+    tui.handle_vk(VK_UP)
+    assert tui.ui.selected_setting == 5
     tui.handle_vk(VK_UP)
     assert tui.ui.selected_setting == SETTING_COPY_CLIENT
 
