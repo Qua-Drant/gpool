@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import ctypes
+from ctypes import wintypes
 import os
 import re
 import sys
@@ -21,7 +23,7 @@ VALID_THEMES = (THEME_DARK, THEME_LIGHT)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 _OSC11_RE = re.compile(
-    r"\x1b\]11;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\|$)"
+    r"\x1b\]11;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)"
 )
 _DA1_RE = re.compile(r"\x1b\[[?0-9;]*c")
 _CTRL_WS_RE = re.compile(r"\r\n|[\r\n\t]")
@@ -41,6 +43,13 @@ _SHADOW_RAMP_256 = (24, 25, 61, 61, 60, 60)
 _LIGHT_RAMP_256 = (31, 32, 33, 62, 62, 61)
 _LIGHT_SHADOW_RAMP_256 = (24, 24, 25, 60, 60, 60)
 _ENABLE_EXTENDED_FLAGS = 0x0080
+_ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+_STD_OUTPUT_HANDLE = -11
+_OSC11_QUERY = "\x1b]11;?\x07\x1b[c"
+_OSC11_DRAIN_S = 0.035  # grace after the probe deadline when a reply has started but is not complete
+_ESC_HOLD_S = 0.05      # a lone ESC with nothing after it for this long is a real Escape key press
+_REPLY_IDLE_S = 0.2     # an unterminated reply is abandoned after this long without input
+_REPLY_MAX_LEN = 64     # longest reply body absorbed before input is trusted again
 
 
 def detect_truecolor() -> bool:
@@ -121,63 +130,237 @@ def detect_env_theme(*, env: Mapping[str, str] | None = None) -> str:
     return THEME_DARK
 
 
-def _query_osc11_windows(timeout_s: float = 0.08) -> str:
-    """Send OSC 11 + DA1 sentinel on stdout and read reply via Win32 CONIN$ with strict timeout."""
-    if os.name != "nt":
+class _UChar(ctypes.Union):
+    _fields_ = [("UnicodeChar", wintypes.WCHAR), ("AsciiChar", ctypes.c_char)]
+
+
+class _KeyEventRecord(ctypes.Structure):
+    _fields_ = [
+        ("bKeyDown", wintypes.BOOL),
+        ("wRepeatCount", wintypes.WORD),
+        ("wVirtualKeyCode", wintypes.WORD),
+        ("wVirtualScanCode", wintypes.WORD),
+        ("uChar", _UChar),
+        ("dwControlKeyState", wintypes.DWORD),
+    ]
+
+
+class _EventUnion(ctypes.Union):
+    _fields_ = [("KeyEvent", _KeyEventRecord), ("_pad", ctypes.c_byte * 16)]
+
+
+class _InputRecord(ctypes.Structure):
+    _fields_ = [("EventType", wintypes.WORD), ("Event", _EventUnion)]
+
+
+class _COORD(ctypes.Structure):
+    _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+
+class _SMALL_RECT(ctypes.Structure):
+    _fields_ = [
+        ("Left", ctypes.c_short),
+        ("Top", ctypes.c_short),
+        ("Right", ctypes.c_short),
+        ("Bottom", ctypes.c_short),
+    ]
+
+
+class _CSBIEX(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.ULONG),
+        ("dwSize", _COORD),
+        ("dwCursorPosition", _COORD),
+        ("wAttributes", wintypes.WORD),
+        ("srWindow", _SMALL_RECT),
+        ("dwMaximumWindowSize", _COORD),
+        ("wPopupAttributes", wintypes.WORD),
+        ("bFullscreenSupported", wintypes.BOOL),
+        ("ColorTable", wintypes.DWORD * 16),
+    ]
+
+
+def _win32_kernel32(kernel32=None):
+    """Return the injected kernel32 double, or a private WinDLL instance with exact console prototypes."""
+    if kernel32 is not None:
+        return kernel32
+    DWORD = wintypes.DWORD
+    BOOL = wintypes.BOOL
+    HANDLE = wintypes.HANDLE
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetStdHandle.argtypes = (DWORD,)
+    k32.GetStdHandle.restype = HANDLE
+    k32.CreateFileW.argtypes = (wintypes.LPCWSTR, DWORD, DWORD, wintypes.LPVOID, DWORD, DWORD, HANDLE)
+    k32.CreateFileW.restype = HANDLE
+    k32.GetConsoleMode.argtypes = (HANDLE, ctypes.POINTER(DWORD))
+    k32.GetConsoleMode.restype = BOOL
+    k32.SetConsoleMode.argtypes = (HANDLE, DWORD)
+    k32.SetConsoleMode.restype = BOOL
+    k32.PeekConsoleInputW.argtypes = (HANDLE, ctypes.POINTER(_InputRecord), DWORD, ctypes.POINTER(DWORD))
+    k32.PeekConsoleInputW.restype = BOOL
+    k32.ReadConsoleInputW.argtypes = (HANDLE, ctypes.POINTER(_InputRecord), DWORD, ctypes.POINTER(DWORD))
+    k32.ReadConsoleInputW.restype = BOOL
+    k32.CloseHandle.argtypes = (HANDLE,)
+    k32.CloseHandle.restype = BOOL
+    k32.GetConsoleScreenBufferInfoEx.argtypes = (HANDLE, ctypes.POINTER(_CSBIEX))
+    k32.GetConsoleScreenBufferInfoEx.restype = BOOL
+    return k32
+
+
+def _valid_handle(handle) -> bool:
+    return bool(handle) and handle != wintypes.HANDLE(-1).value
+
+
+def _stdout_console(k32) -> tuple[int, int] | None:
+    """(handle, console mode) of STD_OUTPUT_HANDLE, or None when stdout is not a real console (pipe, file, NUL)."""
+    h_out = k32.GetStdHandle(wintypes.DWORD(_STD_OUTPUT_HANDLE))
+    if not _valid_handle(h_out):
+        return None
+    mode = wintypes.DWORD()
+    if not k32.GetConsoleMode(h_out, ctypes.byref(mode)):
+        return None
+    return h_out, int(mode.value)
+
+
+class _ReplyAbsorber:
+    """Swallow terminal query replies (OSC ... BEL/ST, CSI ? ... final) that arrive as typed keys.
+
+    Feed key characters in arrival order; items that are ordinary input come back from feed() /
+    expire() in the same order. A lone ESC is held until the next key or until _ESC_HOLD_S passes.
+    """
+
+    NORMAL, ESC, ESC_BRACKET, OSC, OSC_ESC, CSI = range(6)
+
+    def __init__(self, state: int = NORMAL):
+        self.state = state
+        self._held: list = []
+        self._since: float | None = None
+        self._absorbed = 0
+
+    def _release(self) -> list:
+        held = self._held
+        self.state = self.NORMAL
+        self._held = []
+        self._since = None
+        self._absorbed = 0
+        return held
+
+    def _absorb(self, state: int, now: float) -> list:
+        self.state = state
+        self._held = []
+        self._since = now
+        self._absorbed = 0
+        return []
+
+    def expire(self, now: float) -> list:
+        """Call when no key arrived: releases a held ESC, or abandons a reply that stopped mid-way."""
+        if self.state == self.NORMAL:
+            return []
+        if self._since is None:
+            self._since = now
+            return []
+        limit = _ESC_HOLD_S if self.state in (self.ESC, self.ESC_BRACKET) else _REPLY_IDLE_S
+        if now - self._since < limit:
+            return []
+        return self._release()
+
+    def feed(self, ch: str, item, now: float) -> list:
+        state = self.state
+        if state == self.NORMAL:
+            if ch == "\x1b":
+                self.state = self.ESC
+                self._held = [item]
+                self._since = now
+                return []
+            return [item]
+        if not ch or ch == "\x00":
+            # Navigation / function keys carry no character and are never part of a reply.
+            return self._release() + [item]
+        if state == self.ESC:
+            if ch == "]":
+                return self._absorb(self.OSC, now)
+            if ch == "[":
+                self.state = self.ESC_BRACKET
+                self._held.append(item)
+                self._since = now
+                return []
+            return self._release() + self.feed(ch, item, now)
+        if state == self.ESC_BRACKET:
+            if ch == "?":
+                return self._absorb(self.CSI, now)
+            return self._release() + self.feed(ch, item, now)
+
+        self._absorbed += 1
+        if self._absorbed > _REPLY_MAX_LEN:
+            self._release()
+            return self.feed(ch, item, now)
+        self._since = now
+        if state == self.OSC:
+            if ch == "\x07":
+                self._release()
+            elif ch == "\x1b":
+                self.state = self.OSC_ESC
+            return []
+        if state == self.OSC_ESC:
+            if ch == "\\":
+                self._release()
+            elif ch == "]":
+                self.state = self.OSC
+            elif ch == "[":
+                self.state = self.CSI
+            else:
+                self._release()
+                return self.feed(ch, item, now)
+            return []
+        code = ord(ch)
+        if 0x20 <= code <= 0x3F:  # CSI parameter / intermediate bytes
+            return []
+        self._release()
+        if 0x40 <= code <= 0x7E:  # CSI final byte ends the reply
+            return []
+        return self.feed(ch, item, now)
+
+
+_pending_reply_state = _ReplyAbsorber.NORMAL
+
+
+def _take_pending_reply_state() -> int:
+    """Hand over (and reset) where an OSC 11 / DA1 reply was cut off when the probe gave up waiting."""
+    global _pending_reply_state
+    state = _pending_reply_state
+    _pending_reply_state = _ReplyAbsorber.NORMAL
+    return state
+
+
+def _query_osc11_windows(
+    timeout_s: float = 0.08,
+    *,
+    kernel32=None,
+    stream=None,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+    drain_s: float = _OSC11_DRAIN_S,
+) -> str:
+    """Send OSC 11 + DA1 sentinel on a VT console stdout and read the reply via Win32 CONIN$ with strict timeout."""
+    global _pending_reply_state
+    if os.name != "nt" and kernel32 is None:
         return ""
-    if not sys.stdout.isatty():
-        return ""
+    out = sys.stdout if stream is None else stream
+    now = time.monotonic if clock is None else clock
+    pause = time.sleep if sleep is None else sleep
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        DWORD = wintypes.DWORD
-        WORD = wintypes.WORD
-        BOOL = wintypes.BOOL
-        WCHAR = wintypes.WCHAR
-        HANDLE = wintypes.HANDLE
-        LPCWSTR = wintypes.LPCWSTR
-        LPVOID = wintypes.LPVOID
-
-        class _UChar(ctypes.Union):
-            _fields_ = [("UnicodeChar", WCHAR), ("AsciiChar", ctypes.c_char)]
-
-        class _KeyEventRecord(ctypes.Structure):
-            _fields_ = [
-                ("bKeyDown", BOOL),
-                ("wRepeatCount", WORD),
-                ("wVirtualKeyCode", WORD),
-                ("wVirtualScanCode", WORD),
-                ("uChar", _UChar),
-                ("dwControlKeyState", DWORD),
-            ]
-
-        class _EventUnion(ctypes.Union):
-            _fields_ = [("KeyEvent", _KeyEventRecord), ("_pad", ctypes.c_byte * 16)]
-
-        class _InputRecord(ctypes.Structure):
-            _fields_ = [("EventType", WORD), ("Event", _EventUnion)]
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateFileW.argtypes = (LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE)
-        k32.CreateFileW.restype = HANDLE
-        k32.GetConsoleMode.argtypes = (HANDLE, ctypes.POINTER(DWORD))
-        k32.GetConsoleMode.restype = BOOL
-        k32.SetConsoleMode.argtypes = (HANDLE, DWORD)
-        k32.SetConsoleMode.restype = BOOL
-        k32.PeekConsoleInputW.argtypes = (HANDLE, ctypes.POINTER(_InputRecord), DWORD, ctypes.POINTER(DWORD))
-        k32.PeekConsoleInputW.restype = BOOL
-        k32.ReadConsoleInputW.argtypes = (HANDLE, ctypes.POINTER(_InputRecord), DWORD, ctypes.POINTER(DWORD))
-        k32.ReadConsoleInputW.restype = BOOL
-        k32.CloseHandle.argtypes = (HANDLE,)
-        k32.CloseHandle.restype = BOOL
-
-        invalid_handle = HANDLE(-1).value
-        h_in = k32.CreateFileW("CONIN$", 0xC0000000, 0x00000003, None, 3, 0, None)
-        if not h_in or h_in == invalid_handle:
+        if not out.isatty():
+            return ""
+        k32 = _win32_kernel32(kernel32)
+        console_out = _stdout_console(k32)
+        if console_out is None or not console_out[1] & _ENABLE_VIRTUAL_TERMINAL_PROCESSING:
             return ""
 
-        orig_mode = DWORD()
+        h_in = k32.CreateFileW("CONIN$", 0xC0000000, 0x00000003, None, 3, 0, None)
+        if not _valid_handle(h_in):
+            return ""
+
+        orig_mode = wintypes.DWORD()
         if not k32.GetConsoleMode(h_in, ctypes.byref(orig_mode)):
             k32.CloseHandle(h_in)
             return ""
@@ -188,15 +371,25 @@ def _query_osc11_windows(timeout_s: float = 0.08) -> str:
         try:
             if not k32.SetConsoleMode(h_in, probe_mode):
                 return ""
-            sys.stdout.write("\x1b]11;?\x07\x1b[c")
-            sys.stdout.flush()
+            out.write(_OSC11_QUERY)
+            out.flush()
 
-            deadline = time.monotonic() + max(0.01, float(timeout_s))
+            deadline = now() + max(0.01, float(timeout_s))
+            grace_end: float | None = None
             chunks: list[str] = []
             buf_arr = (_InputRecord * 64)()
-            count = DWORD(0)
-            read_n = DWORD(0)
-            while time.monotonic() < deadline:
+            count = wintypes.DWORD(0)
+            read_n = wintypes.DWORD(0)
+            while True:
+                t = now()
+                if t >= deadline:
+                    if grace_end is None:
+                        # A reply that has started (ESC seen, DA1 not yet) gets a short grace to finish.
+                        if "\x1b" not in "".join(chunks):
+                            break
+                        grace_end = deadline + max(0.0, float(drain_s))
+                    if t >= grace_end:
+                        break
                 if k32.PeekConsoleInputW(h_in, buf_arr, 64, ctypes.byref(count)) and count.value > 0:
                     if k32.ReadConsoleInputW(h_in, buf_arr, count.value, ctypes.byref(read_n)) and read_n.value > 0:
                         for i in range(read_n.value):
@@ -207,12 +400,17 @@ def _query_osc11_windows(timeout_s: float = 0.08) -> str:
                                     ch = str(ke.uChar.UnicodeChar or "")
                                     if ch and ch != "\x00":
                                         chunks.append(ch * max(1, int(ke.wRepeatCount)))
-                        joined = "".join(chunks)
-                        if _DA1_RE.search(joined):
-                            return joined
+                        if _DA1_RE.search("".join(chunks)):
+                            break
                         continue
-                time.sleep(0.005)
-            return "".join(chunks)
+                pause(0.005)
+            reply = "".join(chunks)
+            absorber = _ReplyAbsorber()
+            for ch in reply:
+                absorber.feed(ch, ch, 0.0)
+            # Whatever is still unterminated will reach the TUI input reader, which must keep absorbing it.
+            _pending_reply_state = absorber.state
+            return reply
         finally:
             try:
                 k32.SetConsoleMode(h_in, orig_val | _ENABLE_EXTENDED_FLAGS)
@@ -228,46 +426,14 @@ def _query_osc11_windows(timeout_s: float = 0.08) -> str:
         return ""
 
 
-def _query_conhost_bg_rgb_windows() -> tuple[float, float, float] | None:
+def _query_conhost_bg_rgb_windows(*, kernel32=None) -> tuple[float, float, float] | None:
     """Inspect classic Windows conhost active background slot RGB via GetConsoleScreenBufferInfoEx."""
-    if os.name != "nt":
+    if os.name != "nt" and kernel32 is None:
         return None
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        class _COORD(ctypes.Structure):
-            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
-
-        class _SMALL_RECT(ctypes.Structure):
-            _fields_ = [
-                ("Left", ctypes.c_short),
-                ("Top", ctypes.c_short),
-                ("Right", ctypes.c_short),
-                ("Bottom", ctypes.c_short),
-            ]
-
-        class _CSBIEX(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", wintypes.ULONG),
-                ("dwSize", _COORD),
-                ("dwCursorPosition", _COORD),
-                ("wAttributes", wintypes.WORD),
-                ("srWindow", _SMALL_RECT),
-                ("dwMaximumWindowSize", _COORD),
-                ("wPopupAttributes", wintypes.WORD),
-                ("bFullscreenSupported", wintypes.BOOL),
-                ("ColorTable", wintypes.DWORD * 16),
-            ]
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.GetStdHandle.argtypes = (wintypes.DWORD,)
-        k32.GetStdHandle.restype = wintypes.HANDLE
-        k32.GetConsoleScreenBufferInfoEx.argtypes = (wintypes.HANDLE, ctypes.POINTER(_CSBIEX))
-        k32.GetConsoleScreenBufferInfoEx.restype = wintypes.BOOL
-
-        h_out = k32.GetStdHandle(wintypes.DWORD(-11))  # STD_OUTPUT_HANDLE
-        if not h_out or h_out == wintypes.HANDLE(-1).value:
+        k32 = _win32_kernel32(kernel32)
+        h_out = k32.GetStdHandle(wintypes.DWORD(_STD_OUTPUT_HANDLE))
+        if not _valid_handle(h_out):
             return None
         info = _CSBIEX()
         info.cbSize = ctypes.sizeof(_CSBIEX)

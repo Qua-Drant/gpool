@@ -14,6 +14,10 @@ from .theme import (
     THEME_DARK,
     THEME_LIGHT,
     Palette,
+    _ReplyAbsorber,
+    _stdout_console,
+    _take_pending_reply_state,
+    _win32_kernel32,
     normalize_theme,
     probe_terminal_theme,
     sanitize_glyphs,
@@ -48,6 +52,7 @@ _ENABLE_EXTENDED_FLAGS = 0x0080
 _CONIN_CLEAR_MASK = 0x0246  # LINE_INPUT(0x02) | ECHO_INPUT(0x04) | QUICK_EDIT(0x40) | VT_INPUT(0x200)
 _CONIN_SET_MASK = 0x0088    # WINDOW_INPUT(0x08) | EXTENDED_FLAGS(0x80)
 _CTRL_ALT_MASK = 0x000F     # RIGHT_ALT(0x01) | LEFT_ALT(0x02) | RIGHT_CTRL(0x04) | LEFT_CTRL(0x08)
+_MODIFIER_VKS = frozenset((0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C))  # Shift/Ctrl/Alt/CapsLock/Win
 _SYNC_BEGIN = "\x1b[?2026h"
 _SYNC_END = "\x1b[?2026l"
 
@@ -83,28 +88,40 @@ def build_client_params(port: int, token: str) -> str:
     return f"Base URL: http://127.0.0.1:{int(port)}/v1\r\nAPI Key: {token}\r\n"
 
 
-def _enable_windows_vt() -> bool:
-    if os.name != "nt":
+def _enable_windows_vt(*, kernel32=None) -> bool:
+    """Turn on VT output for the stdout console; True only if VT processing is actually in effect."""
+    if os.name != "nt" and kernel32 is None:
         return True
     try:
-        import ctypes
-
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
-        mode = ctypes.c_uint32()
-        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        k32 = _win32_kernel32(kernel32)
+        console_out = _stdout_console(k32)
+        if console_out is None:
             return False
-        kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
-        return True
+        h_out, mode = console_out
+        if mode & 0x0004:  # ENABLE_VIRTUAL_TERMINAL_PROCESSING already on
+            return True
+        return bool(k32.SetConsoleMode(h_out, mode | 0x0004))
     except Exception:
         return False
 
 
 class _Win32ConsoleReader:
-    """Reads native Win32 KEY_EVENT records directly from CONIN$, completely unaffected by redirected stdin."""
+    """Reads native Win32 KEY_EVENT records directly from CONIN$, completely unaffected by redirected stdin.
 
-    def __init__(self, *, kernel32=None):
+    Terminal query replies (OSC 11 / DA1) that land in the input buffer after the theme probe are
+    absorbed here so they never reach hotkey dispatch.
+    """
+
+    def __init__(
+        self,
+        *,
+        kernel32=None,
+        clock: Callable[[], float] | None = None,
+        reply_state: int = _ReplyAbsorber.NORMAL,
+    ):
         self._k32_override = kernel32
+        self._clock = time.monotonic if clock is None else clock
+        self._absorber = _ReplyAbsorber(reply_state)
         self._k32 = None
         self._handle = None
         self._orig_mode = None
@@ -233,6 +250,8 @@ class _Win32ConsoleReader:
 
         events: list[tuple[int, str, int]] = []
         resized = False
+        keyed = False
+        now = self._clock()
         buf = (self._InputRecord * 32)()
         count = self._c_uint32(0)
 
@@ -250,7 +269,14 @@ class _Win32ConsoleReader:
                 elif rec.EventType == 0x0001:  # KEY_EVENT
                     ke = rec.Event.KeyEvent
                     if ke.bKeyDown:
-                        events.append((int(ke.wVirtualKeyCode), str(ke.uChar.UnicodeChar or ""), int(ke.dwControlKeyState)))
+                        evt = (int(ke.wVirtualKeyCode), str(ke.uChar.UnicodeChar or ""), int(ke.dwControlKeyState))
+                        if evt[0] in _MODIFIER_VKS:
+                            events.append(evt)
+                            continue
+                        keyed = True
+                        events.extend(self._absorber.feed(evt[1], evt, now))
+        if not keyed:
+            events.extend(self._absorber.expire(now))
         return events, resized
 
 
@@ -353,7 +379,7 @@ class DashboardTUI:
         self._last_alias = ""
         self._last_frame = None
         self._last_animating = False
-        self._reader = _Win32ConsoleReader()
+        self._reader = _Win32ConsoleReader(reply_state=_take_pending_reply_state())
         input_task = asyncio.create_task(self._input_and_resize_loop(self._reader))
         try:
             while not self._stop.is_set() and not self.server.should_exit:
@@ -785,7 +811,7 @@ class DashboardTUI:
                         self._dirty.set()
                     for vk, ch, ctrl_state in evts:
                         # Ignore bare modifier key presses (Shift/Ctrl/Alt)
-                        if vk in (0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C):
+                        if vk in _MODIFIER_VKS:
                             continue
                         self.handle_vk(vk, ch, ctrl_state)
                         if self._stop.is_set() or self.server.should_exit:
