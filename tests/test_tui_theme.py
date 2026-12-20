@@ -303,9 +303,9 @@ _DARK_BASELINE = {
         "BOLD": "\x1b[1m",
     },
 }
-_DARK_GRAD_SHA256 = {
-    True: "6797dab7e95796a5cdcc0ebde97924d15fbcc2cd857f47f4717188da33a56ea4",
-    False: "2063f6ad11fc7b2652fc713aa54735446016e2bb6ed6ae16db7b24250dab2dcb",
+_DARK_GRAD_BLAKE2B_128 = {
+    True: "b01d8a9f9c4537013e4671c9ff724eb9",
+    False: "63170fb8d12220333bc675f3e9645139",
 }
 
 
@@ -315,7 +315,7 @@ def test_dark_palette_and_gradient_match_pre_light_baseline(truecolor: bool):
     assert {name: getattr(pal, name) for name in _DARK_BASELINE[truecolor]} == _DARK_BASELINE[truecolor]
     assert pal.TRACK == pal.DIM
     blob = "|".join(pal.grad_fg(i / 100, shadow=s) for s in (False, True) for i in range(101))
-    assert hashlib.sha256(blob.encode()).hexdigest() == _DARK_GRAD_SHA256[truecolor]
+    assert hashlib.blake2b(blob.encode(), digest_size=16).hexdigest() == _DARK_GRAD_BLAKE2B_128[truecolor]
 
 
 def test_logo_cache_isolated_across_themes():
