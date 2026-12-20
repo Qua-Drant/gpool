@@ -1,6 +1,8 @@
 # Modified 2026-12-10 by Qua-Drant for gpool (derived from HanaokaYuzu/Gemini-API by UZQueen, GNU AGPL-3.0).
 # AGPL-3.0 §5(a) summary: Added part_body[24] chat model policy parsing (parse_policy, policy_flags_for,
 # row_flags_of) and locked / row_flags / policy_flags fields so upgrade-only or unoffered models are marked unavailable.
+# Modified 2026-12-20: a localized (non-ASCII) model label is translated through LOCALIZED_MODEL_LABELS, else the
+# model is named gemini-mode<N>, so model names stay ASCII; ASCII labels keep their names and aliases.
 import contextlib
 import re
 from typing import Any
@@ -8,7 +10,7 @@ from typing import Any
 import orjson as json
 from pydantic import BaseModel
 
-from gemini_webapi.constants import GRPC, MODEL_HEADER_KEY, build_model_header
+from gemini_webapi.constants import GRPC, LOCALIZED_MODEL_LABELS, MODEL_HEADER_KEY, build_model_header
 from gemini_webapi.utils.parsing import extract_json_from_response, get_nested_value
 
 _VERSION_RE = re.compile(r"(\d+)(?:\.\d+)?")
@@ -135,15 +137,38 @@ class AvailableModel(BaseModel):
             (2, 12) if 8 in tier_flags or 19 in capability_flags else (1, 12)
         )  # Pro accounts else Free accounts
 
+    @staticmethod
+    def _english_label(label: str) -> str:
+        """An ASCII label as is; a localized one with each known word replaced by its English name."""
+        if label.isascii():
+            return label
+        return " ".join(LOCALIZED_MODEL_LABELS.get(word, word) for word in label.split())
+
+    @staticmethod
+    def _add_label_aliases(aliases_set: set[str], label: str, major_ver: str | None) -> str:
+        """Add the lookup aliases of a category label and return its slug."""
+        slug = label.lower().replace(" ", "-")
+        aliases_set.add(label.lower())
+        aliases_set.add(slug)
+        aliases_set.add(f"gemini-{slug}")
+        if major_ver:
+            aliases_set.add(f"gemini-{major_ver}-{slug}")
+        return slug
+
     @classmethod
     def _derive_name_and_aliases(
         cls,
         model_id: str,
         category_name: str,
         display_name: str,
+        model_number: int = 1,
     ) -> tuple[str, list[str]]:
         """Derive canonical `model_name` and lookup `aliases` dynamically and generically
         without hardcoded model or category names.
+
+        The name comes from the category label, else the display label, else the model id. A localized
+        label is first translated through `LOCALIZED_MODEL_LABELS`; when neither label yields ASCII the
+        model is named `gemini-mode<model_number>`. Localized labels stay lookup aliases.
         """
         aliases_set: set[str] = set()
 
@@ -155,28 +180,29 @@ class AvailableModel(BaseModel):
 
         match = _VERSION_RE.search(disp_clean)
         major_ver = match.group(1) if match else None
-        if cat_clean:
-            cat_slug = cat_clean.lower().replace(" ", "-")
-            aliases_set.add(cat_clean.lower())
-            aliases_set.add(cat_slug)
-            aliases_set.add(f"gemini-{cat_slug}")
-            if major_ver:
-                aliases_set.add(f"gemini-{major_ver}-{cat_slug}")
+        cat_slug = cls._add_label_aliases(aliases_set, cat_clean, major_ver) if cat_clean else ""
 
+        disp_slug = ""
         if disp_clean:
             disp_slug = disp_clean.lower().replace(" ", "-")
             aliases_set.add(disp_clean.lower())
             aliases_set.add(disp_slug)
             aliases_set.add(f"gemini-{disp_slug}")
 
-        if cat_clean:
-            cat_slug = cat_clean.lower().replace(" ", "-")
-            primary_name = f"gemini-{cat_slug}"
-        elif disp_clean:
-            disp_slug = disp_clean.lower().replace(" ", "-")
-            primary_name = f"gemini-{disp_slug}"
+        if cat_clean.isascii() and disp_clean.isascii():
+            if cat_clean:
+                primary_name = f"gemini-{cat_slug}"
+            elif disp_clean:
+                primary_name = f"gemini-{disp_slug}"
+            else:
+                primary_name = f"gemini-{model_id}"
         else:
-            primary_name = f"gemini-{model_id}"
+            primary_name = f"gemini-mode{model_number}"
+            for label in (cat_clean, disp_clean):
+                english = cls._english_label(label)
+                if english and english.isascii():
+                    primary_name = f"gemini-{cls._add_label_aliases(aliases_set, english, major_ver)}"
+                    break
 
         aliases_set.add(primary_name)
         return primary_name, sorted(aliases_set)
@@ -301,6 +327,7 @@ class AvailableModel(BaseModel):
             model_id=model_id,
             category_name=category_name,
             display_name=display_name,
+            model_number=model_number,
         )
 
         return cls(

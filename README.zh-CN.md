@@ -61,7 +61,7 @@ cd gpool
 
 </details>
 
-后续新增备用号可执行 `.\gpool -Add work`，或在看板内直接按 **`F2`**。首个账号录入成功后，若检测到本机已安装 OpenCode，还会询问一次（`[Y/n]`）是否自动写入 OpenCode 接入配置。
+后续新增备用号可执行 `.\gpool -Add work`，或在看板内直接按 **`F2`**。首个账号录入成功后，若检测到本机已安装 OpenCode，还会提示一次：网关启动后在另一个终端运行 `.\gpool -SetupOpenCode` 同步接入配置（模型列表取自运行中的网关，网关启动前无法写入）。
 
 ### 3. 带本机 Token 的连通自检
 
@@ -79,7 +79,7 @@ $headers = @{ Authorization = "Bearer $token" }
 Invoke-RestMethod -Uri "http://127.0.0.1:48963/v1/status" -Headers $headers | Select-Object status, active_alias, active_accounts, total_accounts
 
 $body = @{
-    model    = "gemini-4-hydrogen"
+    model    = "gemini-helium"
     stream   = $false
     messages = @(@{ role = "user"; content = "只回复 OK。" })
 } | ConvertTo-Json -Depth 4
@@ -94,7 +94,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 .\gpool -SetupOpenCode
 ```
 
-该命令只增量合并 `~/.config/opencode/opencode.json` 中的 `providers."gemini-web"`（Base URL、本机 Token、关闭超时与 4 个标准模型；仅当原文件缺少顶层 `model` / `small_model` 时才补默认值），完整保留其他 provider 与自定义字段，写入前将原文件备份为 `opencode.json.bak`，以 UTF-8 无 BOM 写回，全程不回显 Token。若原文件不是合法 JSON 对象，则报错退出且不做任何修改。可用环境变量 `GPOOL_OPENCODE_CONFIG` 指定其他目标文件。
+请在网关运行期间（另开一个终端）执行。该命令先读取 `GET http://127.0.0.1:<端口>/v1/models` 的实时模型 id，再只增量合并 `~/.config/opencode/opencode.json` 中的 `providers."gemini-web"`：Base URL、本机 Token、关闭超时，并为文件中尚未列出的每个实时模型补一条配置（仅当原文件缺少顶层 `model` / `small_model` 时才设为第一个实时模型）。已有模型条目、其他 provider 与自定义字段原样保留；已不在 `/v1/models` 中的条目只列出提示、绝不删除。写入前将原文件备份为 `opencode.json.bak`（恢复该文件即可撤销），结果无变化时不写入，以 UTF-8 无 BOM 写回，全程不回显 Token。若 `/v1/models` 读取失败（网关未运行、端口或 Token 不对、非 JSON 或空列表）或原文件不是合法 JSON 对象，则报错退出且不做任何修改。可用环境变量 `GPOOL_OPENCODE_CONFIG` 指定其他目标文件。
 
 **其他 OpenAI 兼容客户端**：在看板设置页（`[4]`）选中「复制客户端接入参数」并按 **`Enter`**，即把 `Base URL: http://127.0.0.1:<端口>/v1` 与 `API Key: <Token>` 复制到剪贴板，界面不显示 Token 明文。
 
@@ -107,12 +107,12 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
    ```powershell
    .\gpool -CopyToken
    ```
-2. 编辑 `~/.config/opencode/opencode.json`，将 `<YOUR_GPOOL_TOKEN>` 替换为剪贴板中的 Token：
+2. 编辑 `~/.config/opencode/opencode.json`，将 `<YOUR_GPOOL_TOKEN>` 替换为剪贴板中的 Token，并按 `GET /v1/models` 实际返回的模型 id 填写 `models`（下例仅为示例）：
 
 ```json
 {
-  "model": "gemini-web/gemini-4-hydrogen",
-  "small_model": "gemini-web/gemini-neon",
+  "model": "gemini-web/gemini-helium",
+  "small_model": "gemini-web/gemini-auto",
   "providers": {
     "gemini-web": {
       "name": "Gemini Web",
@@ -125,10 +125,10 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
         "chunkTimeout": false
       },
       "models": {
-        "gemini-4-hydrogen": { "name": "Hydrogen Fast (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
-        "gemini-4-hydrogen-deep": { "name": "Hydrogen Deep Think (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
+        "gemini-auto": { "name": "Auto (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
+        "gemini-helium": { "name": "Helium (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
         "gemini-neon": { "name": "Neon (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
-        "gemini-carbon": { "name": "Carbon Queued (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } }
+        "gemini-carbon": { "name": "Carbon (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } }
       }
     }
   }
@@ -156,7 +156,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `-NoTui` | 关闭交互式 TUI，改为纯文本日志模式运行。 |
 | `-Port <1024..65535>` | 自定义本地回环监听端口。优先级：命令行显式 `-Port` > `.sessions\config.json` 中合法 `port` > 默认 `48963`。 |
 | `-Proxy <url\|direct>` | 将上游代理（`http`、`https`、`socks5`、`socks5h`，如 `http://127.0.0.1:<PROXY_PORT>`）保存到 `.sessions\config.json` 并用于本次运行；`direct`（或 `none`）清除已保存的代理。代理优先级：进程环境变量 `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` > 已保存的 `proxy` > 直连。 |
-| `-SetupOpenCode` | 将 `gemini-web` 增量合并进 OpenCode 配置（生成 `.bak` 备份、保留其他 provider、不回显 Token）后退出。 |
+| `-SetupOpenCode` | 按运行中网关的 `/v1/models` 将 `gemini-web` 与模型列表增量同步进 OpenCode 配置（生成 `.bak` 备份、保留已有条目与其他 provider、不回显 Token）后退出。 |
 | `-Remove <别名>` | 移除账号槽位：默认全清，即删除 `.sessions\<别名>.sec` 与该槽位的隔离浏览器目录（`main` 为 `chrome-profile\`，其余为 `profiles\<别名>\`），完成后直接退出、不启动网关。与 `-Add` / `-Refresh` / `-ManualCookie` / `-SetupOpenCode` 等互斥。 |
 | `-KeepProfile` | 仅与 `-Remove` 合用：只删除凭据，保留隔离浏览器目录（保留登录态，之后可用 `-Add <别名>` 快速恢复）。 |
 | `-Yes`（别名 `-Force`） | 仅与 `-Remove` 合用：供非交互脚本跳过「输入别名全名」确认；其余安全校验照常执行。 |
@@ -187,7 +187,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GET /v1/status` | 实时内存态网关快照（活跃槽位、双窗口额度、P95 延迟、健康率、排队数、近期日志）。 |
 | `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录（含 `route_scope`、`queue_wait_ms`、`paced_ms`、`retry_after_s`），以及最近 50 条固定兜底拒答和错误卡片样本（`recent_refusals`：只记账号、模型、字数、`error_card` 和重试标记，不记提示词正文）。 |
 
-- **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-4-hydrogen`、`gemini-neon`、`gemini-carbon`，支持 `auto` / `default` 回落至 `gemini-auto`）。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-4-hydrogen-deep`）才开启 Deep Think 扩展思考。
+- **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-auto`、`gemini-helium`、`gemini-neon`、`gemini-carbon`，`auto` / `default` 回落至 `gemini-auto`）。模型 id 始终为 ASCII：发现模型时向 Google 请求英文名称，若 Google 仍返回本地化名称，则映射为对应英文名（如 `氦` → `gemini-helium`、`自动` → `gemini-auto`），无法识别的按模型 mode 命名为 `gemini-mode<N>`；`gemini-mode<N>` 也可直接选中当前服务 mode N 的模型（图片接口默认用 `gemini-mode1`）。已下线的旧名 `gemini-4-hydrogen`（及 `gemini-4-hydrogen-deep`）仍可调用，会路由到当前同 mode 的模型（`gemini-helium`），响应中的 `model` 字段返回实际服务的模型 id。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-helium-deep`）才开启 Deep Think 扩展思考。
 - **绑定账号 / 子池隔离路由**：仅支持配置 `base_url` + `api_key` + `model` 的标准 OpenAI 客户端，直接把 `base_url` 设为 `http://127.0.0.1:48963/a/work/v1`（单号绑定）或 `http://127.0.0.1:48963/a/work,backup/v1`（子池内均衡与切号）即可；支持自定义请求头的客户端也可用 `X-GPool-Account: work` 或 `work,backup` 访问 `/v1/...`（路径与请求头同时给出且不一致时返回 `400`）。如需让默认 `/v1/...` 也避开专职槽位实现双向隔离，可设置 `GPOOL_RESERVED_ACCOUNTS`（例如 `GPOOL_RESERVED_ACCOUNTS=backup`）。
 - **单号路由背压**：绑定单号的路由无法切号，其非流式请求在号忙、冷却、排队超时（上限 `60` 秒），或上游返回过载、错误码 `1095` 时，统一返回 `429` 并附 `Retry-After`（不超过 `60` 秒；错误码为 `account_busy` / `upstream_busy`）。上游吃紧时，该号对单号路由的并发上限减半（`4 -> 2 -> 1`，到 1 仍报错则按 `503` 退避短暂停，最长 `60` 秒）；每连续成功 3 次加回一档。暂停期间到达的请求若能在排队预算内等到暂停结束，就排队等待而不立刻失败。
 - **子池背压**：多号子池（`/a/work,backup/v1`）的非流式请求遇到可切号错误时，在子池内每个号最多各试一次；自上次成功以来没有上游报错的号优先于刚出冷却的带病号。同一个号连续上游 `1095` 时冷却按 `45 -> 180 -> 600 -> 1800` 秒逐级拉长，成功一次即清零。子池全忙、排队超出预算（上限 `60` 秒）或子池内各号均报过载 / `1095` 时，统一返回 `429` 并附 `Retry-After`（`1..60` 秒），不返回 `502` / `503`。任一限定账号的非流式路由上，常规重试后仍为错误卡片或固定错误原话的回复会换号或返回 `429`，不会以 `200` 返回。

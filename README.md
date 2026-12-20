@@ -61,7 +61,7 @@ If automatic import is unavailable (for example, browser remote debugging is dis
 
 </details>
 
-To add extra slots later, run `.\gpool -Add work` or press **`F2`** inside the TUI. After your first account is saved, `gpool` also offers once (`[Y/n]`) to write the OpenCode client settings for you when OpenCode is detected on this machine.
+To add extra slots later, run `.\gpool -Add work` or press **`F2`** inside the TUI. After your first account is saved, `gpool` also reminds you once to run `.\gpool -SetupOpenCode` from a second terminal when OpenCode is detected on this machine (the model list is read from the running gateway, so it cannot be written before the gateway starts).
 
 ### 3. Verify Connectivity (with Local Token)
 
@@ -79,7 +79,7 @@ $headers = @{ Authorization = "Bearer $token" }
 Invoke-RestMethod -Uri "http://127.0.0.1:48963/v1/status" -Headers $headers | Select-Object status, active_alias, active_accounts, total_accounts
 
 $body = @{
-    model    = "gemini-4-hydrogen"
+    model    = "gemini-helium"
     stream   = $false
     messages = @(@{ role = "user"; content = "Reply with OK only." })
 } | ConvertTo-Json -Depth 4
@@ -94,7 +94,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 .\gpool -SetupOpenCode
 ```
 
-This merges only the `providers."gemini-web"` entry into `~/.config/opencode/opencode.json` (base URL, your local token, disabled timeouts, and the four standard models; it adds top-level `model` / `small_model` only when they are missing). Every other provider and custom field is kept as-is, the previous file is backed up to `opencode.json.bak`, the result is written as UTF-8 without BOM, and the token is never printed. If the existing file is not a valid JSON object, nothing is changed and the command stops with an error. Set `GPOOL_OPENCODE_CONFIG` to target a different file.
+Run it while the gateway is running (in a second terminal). It reads the live model ids from `GET http://127.0.0.1:<port>/v1/models` and merges only the `providers."gemini-web"` entry into `~/.config/opencode/opencode.json`: base URL, your local token, disabled timeouts, and an entry for every live model the file does not list yet (top-level `model` / `small_model` are set to the first live model only when they are missing). Existing model entries, every other provider and custom field are kept as-is; entries that are no longer in `/v1/models` are listed but never removed. The previous file is backed up to `opencode.json.bak` before writing (restore it to undo), nothing is written when the result would be unchanged, the result is written as UTF-8 without BOM, and the token is never printed. If `/v1/models` cannot be read (gateway not running, wrong port or token, non-JSON or empty list) or the existing file is not a valid JSON object, nothing is changed and the command stops with an error. Set `GPOOL_OPENCODE_CONFIG` to target a different file.
 
 **Other OpenAI-compatible clients:** open the dashboard settings view (`[4]`), select **Copy client params** (`复制客户端接入参数`) and press **`Enter`**; `Base URL: http://127.0.0.1:<port>/v1` and `API Key: <token>` are copied to the clipboard without the token ever being shown on screen.
 
@@ -107,12 +107,12 @@ This merges only the `providers."gemini-web"` entry into `~/.config/opencode/ope
    ```powershell
    .\gpool -CopyToken
    ```
-2. Add the `gemini-web` provider to `~/.config/opencode/opencode.json` and paste your token into `<YOUR_GPOOL_TOKEN>`:
+2. Add the `gemini-web` provider to `~/.config/opencode/opencode.json`, paste your token into `<YOUR_GPOOL_TOKEN>`, and list the model ids your accounts expose in `GET /v1/models` (the ids below are an example):
 
 ```json
 {
-  "model": "gemini-web/gemini-4-hydrogen",
-  "small_model": "gemini-web/gemini-neon",
+  "model": "gemini-web/gemini-helium",
+  "small_model": "gemini-web/gemini-auto",
   "providers": {
     "gemini-web": {
       "name": "Gemini Web",
@@ -125,10 +125,10 @@ This merges only the `providers."gemini-web"` entry into `~/.config/opencode/ope
         "chunkTimeout": false
       },
       "models": {
-        "gemini-4-hydrogen": { "name": "Hydrogen Fast (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
-        "gemini-4-hydrogen-deep": { "name": "Hydrogen Deep Think (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
+        "gemini-auto": { "name": "Auto (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
+        "gemini-helium": { "name": "Helium (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
         "gemini-neon": { "name": "Neon (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } },
-        "gemini-carbon": { "name": "Carbon Queued (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } }
+        "gemini-carbon": { "name": "Carbon (Web)", "capabilities": { "tools": true }, "limit": { "context": 48000, "output": 16384 } }
       }
     }
   }
@@ -156,7 +156,7 @@ This merges only the `providers."gemini-web"` entry into `~/.config/opencode/ope
 | `-NoTui` | Disable the interactive TUI and run in plain-text log mode. |
 | `-Port <1024..65535>` | Override the local loopback port. Precedence: explicit `-Port` > valid `port` in `.sessions\config.json` > default `48963`. |
 | `-Proxy <url\|direct>` | Save an upstream proxy (`http`, `https`, `socks5`, `socks5h`, e.g. `http://127.0.0.1:<PROXY_PORT>`) to `.sessions\config.json` and use it for this run; `direct` (or `none`) clears the saved proxy. Proxy precedence: process `GPOOL_PROXY` / `HTTPS_PROXY` / `HTTP_PROXY` > saved `proxy` > direct. |
-| `-SetupOpenCode` | Merge the `gemini-web` provider into the OpenCode config (backup `.bak`, other providers kept, token never printed), then exit. |
+| `-SetupOpenCode` | Sync the `gemini-web` provider and the running gateway's `/v1/models` list into the OpenCode config (backup `.bak`, existing entries and other providers kept, token never printed), then exit. |
 | `-Remove <alias>` | Remove an account slot. By default both `.sessions\<alias>.sec` and the slot's isolated browser profile (`chrome-profile\` for `main`, `profiles\<alias>\` otherwise) are deleted; the launcher then exits without starting the gateway. Mutually exclusive with `-Add` / `-Refresh` / `-ManualCookie` / `-SetupOpenCode` and the other actions. |
 | `-KeepProfile` | Only with `-Remove`: delete the credentials but keep the isolated browser profile (its sign-in survives, so `-Add <alias>` can restore the slot quickly). |
 | `-Yes` (alias `-Force`) | Only with `-Remove`: skip the typed-alias confirmation for non-interactive scripts; every other safety check still runs. |
@@ -187,7 +187,7 @@ All endpoints bind strictly to `127.0.0.1`, enforce `Host: 127.0.0.1:<port>`, an
 | `GET /v1/status` | Live in-memory pool snapshot (active slot, quotas, P95 latency, health, queue depth, recent logs). |
 | `GET /v1/diag` | Redacted in-memory diagnostics for the last 15 requests (including `route_scope`, `queue_wait_ms`, `paced_ms`, `retry_after_s`), plus the last 50 canned-refusal and error-card samples (`recent_refusals`: account, model, lengths, `error_card` and retry flags only, never prompt text). |
 
-- **Model names & reasoning suffix**: Models are discovered dynamically per account (commonly `gemini-4-hydrogen`, `gemini-neon`, `gemini-carbon`, plus `auto` / `default` fallback to `gemini-auto`). Fast native thinking is the default; append **`-deep`** (e.g. `gemini-4-hydrogen-deep`) to opt into extended Deep Think mode.
+- **Model names & reasoning suffix**: Models are discovered dynamically per account (commonly `gemini-auto`, `gemini-helium`, `gemini-neon`, `gemini-carbon`; `auto` / `default` fall back to `gemini-auto`). Model ids are always ASCII: discovery asks Google for English labels, and a label Google still localizes is mapped to its English name (for example `氦` → `gemini-helium`, `自动` → `gemini-auto`) or, if unknown, named `gemini-mode<N>` after its model mode; `gemini-mode<N>` also selects whichever model serves mode N (the image endpoint defaults to `gemini-mode1`). The retired `gemini-4-hydrogen` name (and `gemini-4-hydrogen-deep`) still resolves, to the model now serving the same mode (`gemini-helium`), and replies report the served model id. Fast native thinking is the default; append **`-deep`** (e.g. `gemini-helium-deep`) to opt into extended Deep Think mode.
 - **Scoped account / sub-pool routing**: Any standard OpenAI client that only configures `base_url` + `api_key` + `model` can pin traffic to a single slot (`http://127.0.0.1:48963/a/work/v1`) or a comma-separated sub-pool (`http://127.0.0.1:48963/a/work,backup/v1`). Clients that support custom headers may alternatively pass `X-GPool-Account: work` or `work,backup` against `/v1/...` (conflicting path and header scopes are rejected with `400`). To keep dedicated batch slots out of default `/v1/...` load balancing, set `GPOOL_RESERVED_ACCOUNTS` (for example `GPOOL_RESERVED_ACCOUNTS=backup`).
 - **Single-account route back-pressure**: A route pinned to one slot cannot fail over, so non-streaming requests on it answer `429` with `Retry-After` (at most `60`s) when the slot is busy, cooling, past its queue wait (capped at `60`s), or when upstream reports overload or error `1095` (`account_busy` / `upstream_busy`). Upstream pressure halves that slot's concurrency for pinned traffic (`4 -> 2 -> 1`, then a short pause using the `503` backoff, capped at `60`s); every 3 consecutive successes add one step back. Requests arriving during a pause wait in the queue when it ends within their budget.
 - **Sub-pool back-pressure**: Non-streaming requests on a multi-account sub-pool (`/a/work,backup/v1`) try every slot in it at most once on failover-eligible errors, preferring slots with no upstream error since their last success over slots that only just left a cooldown. Repeated upstream `1095` on one slot cools it for `45 -> 180 -> 600 -> 1800`s, reset by one success. A busy sub-pool, a wait past the queue budget (capped at `60`s), or a sub-pool whose slots all reported overload or `1095` answers `429` with `Retry-After` in `1..60`s, never `502` / `503`. On any scoped non-streaming route an error card or canned error reply that survives the usual retry moves to another slot or answers `429`; it is never returned with `200`.
