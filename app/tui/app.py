@@ -10,7 +10,14 @@ import sys
 import time
 from typing import Callable
 
-from .theme import Palette, sanitize_glyphs
+from .theme import (
+    THEME_DARK,
+    THEME_LIGHT,
+    Palette,
+    normalize_theme,
+    probe_terminal_theme,
+    sanitize_glyphs,
+)
 from .views import SETTING_ADD_REFRESH, SETTING_COPY_CLIENT, SETTING_REMOVE_ACCOUNT, SETTINGS_COUNT, UIState, render_frame
 
 # Windows Virtual-Key Codes (immune to VT escape sequences & RedirectStandardInput pipes)
@@ -250,7 +257,15 @@ class _Win32ConsoleReader:
 class DashboardTUI:
     """Alternate-screen TUI with native Win32 input and on-demand routing animations."""
 
-    def __init__(self, pool, server, *, token: str = "", clipboard_writer: ClipboardWriter | None = None):
+    def __init__(
+        self,
+        pool,
+        server,
+        *,
+        token: str = "",
+        clipboard_writer: ClipboardWriter | None = None,
+        theme: str | None = None,
+    ):
         self.pool = pool
         self.server = server
         self._token = str(token or "")
@@ -258,7 +273,8 @@ class DashboardTUI:
         self.exit_action: str = "quit"  # "quit" | "add_refresh" | "remove"
         self.exit_target_alias: str = ""
         self.ui = UIState()
-        self.pal = Palette()
+        self._explicit_theme: str | None = normalize_theme(theme)
+        self.pal = Palette(theme=self._explicit_theme)
         self._stop = asyncio.Event()
         self._dirty = asyncio.Event()
         self._pending_exit_action: str | None = None
@@ -326,6 +342,10 @@ class DashboardTUI:
                 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+        if self._explicit_theme is None:
+            detected_theme = probe_terminal_theme()
+            if detected_theme != self.pal.theme:
+                self.pal = Palette(truecolor=self.pal.truecolor, theme=detected_theme)
 
         sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H" + self._title_seq())
         sys.stdout.flush()
@@ -364,6 +384,15 @@ class DashboardTUI:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def toggle_theme(self) -> str:
+        """Switch live between dark and light palettes and force an immediate redraw."""
+        next_theme = THEME_LIGHT if self.pal.theme == THEME_DARK else THEME_DARK
+        self.pal = Palette(truecolor=self.pal.truecolor, theme=next_theme)
+        self._last_frame = None
+        label = "浅色" if next_theme == THEME_LIGHT else "深色"
+        self._mark_interactive_notice(f"已切换为{label}终端配色 (按 T 可随时切换)")
+        return next_theme
 
     def _mark_interactive_notice(self, msg: str | None = None, *, ttl_s: float = 2.5) -> None:
         text = str(self.pool.last_notice if msg is None else msg)
@@ -617,6 +646,11 @@ class DashboardTUI:
             self._clear_pending_exit()
             self.pool.toggle_auto_failover()
             self._mark_interactive_notice()
+            self._dirty.set()
+            return
+        if ch in ("t", "T"):
+            self._clear_pending_exit()
+            self.toggle_theme()
             self._dirty.set()
             return
         if ch in ("c", "C"):

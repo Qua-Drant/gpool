@@ -28,12 +28,12 @@ _BRAILLE_BITS = (
 )
 
 
-_LOGO_CACHE: dict[bool, tuple[str, ...]] = {}
+_LOGO_CACHE: dict[tuple[bool, str], tuple[str, ...]] = {}
 
 
 def render_3d_logo(pal: Palette) -> list[str]:
-    """Render diagonal Electric Cyan -> Nebula Purple 3D shadow GPOOL brand banner (cached by color depth)."""
-    key = bool(pal.truecolor)
+    """Render diagonal cyan -> indigo 3D shadow GPOOL brand banner (cached by color depth and theme)."""
+    key = (bool(pal.truecolor), pal.theme)
     cached = _LOGO_CACHE.get(key)
     if cached is not None:
         return list(cached)
@@ -112,9 +112,9 @@ def progress_bar(pal: Palette, used_pct: float | None, length: int = 10) -> str:
     """Segmented usage bar: solid █ = used, hollow ░ = unused/remaining."""
     filled, _, clamped = quantize_usage_pct(used_pct, length)
     if clamped is None:
-        return f"{pal.BORDER}[{pal.DIM}{'░' * length}{pal.BORDER}]{pal.RESET}"
+        return f"{pal.BORDER}[{pal.TRACK}{'░' * length}{pal.BORDER}]{pal.RESET}"
     color = pal.CORAL if clamped >= 85 else (pal.AMBER if clamped >= 65 else pal.CYAN)
-    return f"{pal.BORDER}[{color}{'█' * filled}{pal.DIM}{'░' * (length - filled)}{pal.BORDER}]{pal.RESET}"
+    return f"{pal.BORDER}[{color}{'█' * filled}{pal.TRACK}{'░' * (length - filled)}{pal.BORDER}]{pal.RESET}"
 
 
 def _resample(values: list[int], target_len: int) -> list[float]:

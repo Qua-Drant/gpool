@@ -860,6 +860,7 @@ def _render_settings_view(pal: Palette, snap: dict[str, Any], ui: UIState, w: in
         f"{pal.CYAN}R{pal.RESET}               {pal.TEXT}立即同步当前账号 5h/本周网页额度{pal.RESET}",
         f"{pal.CYAN}F5 / L{pal.RESET}          {pal.TEXT}开关「多号轮流」错峰调度{pal.RESET}",
         f"{pal.CYAN}F6 / F{pal.RESET}          {pal.TEXT}开关「遇限自动切号」保护{pal.RESET}",
+        f"{pal.CYAN}T{pal.RESET}               {pal.TEXT}实时切换浅色/深色配色{pal.RESET}",
         f"{pal.CYAN}C / Q{pal.RESET}           {pal.TEXT}清空界面请求流 / 安全退出网关{pal.RESET}",
         "",
         f"{pal.DIM}监听地址: http://127.0.0.1:{snap.get('port', 48963)}/v1{pal.RESET}",
