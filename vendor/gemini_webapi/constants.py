@@ -5,6 +5,8 @@
 # support in build_model_header, Endpoint.UPLOAD and Headers.UPLOAD for zero-disk in-memory image
 # uploads, and removed deprecated Model enum, loguru import, and unused RPC/Field/Endpoint constants.
 # Modified 2026-12-12: Scoped inner[68]=2 and build_model_header temporary flag [7]=1 to field 49=40 models only.
+# Modified 2026-12-20: Added MODEL_DISCOVERY_LANGUAGE, LOCALIZED_MODEL_LABELS, RETIRED_MODEL_MODES and MODE_SELECTOR_RE so
+# model discovery yields ASCII model names and a retired name or `gemini-mode<N>` resolves to the model serving that mode.
 import re
 from enum import Enum, IntEnum, StrEnum
 
@@ -54,6 +56,36 @@ DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 MODEL_HEADER_KEY = "x-goog-ext-525001261-jspb"
 
 DEFAULT_LANGUAGE = "en"
+# Model discovery (GET_USER_STATUS) asks for English labels whatever the page language is; chat requests
+# keep the page language so replies follow the account's language.
+MODEL_DISCOVERY_LANGUAGE = "en"
+# Localized model labels Google may still return outside English, mapped token by token to their English
+# names so model names stay ASCII. Observed: zh-CN "自动" (mode 6) and "氦" (mode 1); the rest are their
+# zh-TW / ja / ko spellings and the other element names of the same model family.
+LOCALIZED_MODEL_LABELS: dict[str, str] = {
+    "自动": "auto",
+    "自動": "auto",
+    "자동": "auto",
+    "氢": "hydrogen",
+    "氫": "hydrogen",
+    "水素": "hydrogen",
+    "수소": "hydrogen",
+    "氦": "helium",
+    "ヘリウム": "helium",
+    "헬륨": "helium",
+    "氖": "neon",
+    "ネオン": "neon",
+    "네온": "neon",
+    "碳": "carbon",
+    "炭素": "carbon",
+    "탄소": "carbon",
+}
+# Retired model names (after MODEL_PREFIX_RE normalization) and the model mode that replaced them. A retired
+# name resolves to the account's model serving that mode only when no discovered model matches it by name.
+RETIRED_MODEL_MODES: dict[str, int] = {"hydrogen": 1}
+# `gemini-mode<N>` (after MODEL_PREFIX_RE normalization: `mode<N>`) selects the account's model serving mode N;
+# it is also the name of a model whose localized label has no known English name.
+MODE_SELECTOR_RE = re.compile(r"mode(\d{1,4})")
 DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
 
 COOKIE_1PSID = "__Secure-1PSID"

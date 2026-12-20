@@ -12,6 +12,8 @@ non-existent key only), clipboard, profile or OpenCode config.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -19,6 +21,8 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -516,8 +520,67 @@ def _run_launcher(tmp_path: Path, args: list[str], env_extra: dict[str, str]):
     return proc.returncode, out, err, pool_root
 
 
+LIVE_MODEL_IDS = ("gemini-auto", "gemini-helium", "gemini-neon", "gemini-carbon")
+
+
+class _ModelsHandler(BaseHTTPRequestHandler):
+    """Loopback stand-in for the gateway's GET /v1/models (OpenAI list shape the gateway itself returns)."""
+
+    def log_message(self, format, *args):  # pragma: no cover - quiet test logs
+        return
+
+    def do_GET(self):
+        server = self.server
+        with server.lock:
+            server.requests.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        if server.delay:
+            time.sleep(server.delay)
+        if self.path != "/v1/models":
+            status, ctype, body = 404, "application/json", b"{}"
+        else:
+            status, ctype, body = server.status, server.content_type, server.body
+        try:
+            self.send_response(status)
+            if ctype is not None:
+                self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+
+def models_body(ids) -> bytes:
+    data = [{"id": i, "object": "model", "created": 0, "owned_by": "gemini"} for i in ids]
+    return json.dumps({"object": "list", "data": data}).encode("utf-8")
+
+
+@contextmanager
+def serve_models(ids=LIVE_MODEL_IDS, *, status=200, content_type="application/json", body=None, delay=0.0):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ModelsHandler)
+    server.daemon_threads = True
+    server.lock = threading.Lock()
+    server.requests = []
+    server.status, server.content_type, server.delay = status, content_type, delay
+    server.body = models_body(ids) if body is None else body
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+@pytest.fixture()
+def models_port():
+    with serve_models() as server:
+        yield server.server_address[1]
+
+
 @needs_windows_ps
-def test_ps_setup_opencode_merges_incrementally_with_backup_and_no_token_echo(tmp_path: Path):
+def test_ps_setup_opencode_merges_incrementally_with_backup_and_no_token_echo(tmp_path: Path, models_port: int):
     oc_dir = tmp_path / "home" / ".config" / "opencode"
     oc_dir.mkdir(parents=True)
     oc = oc_dir / "opencode.json"
@@ -541,7 +604,7 @@ def test_ps_setup_opencode_merges_incrementally_with_backup_and_no_token_echo(tm
 
     rc, out, err, pool_root = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc == 0, out + err
@@ -554,27 +617,27 @@ def test_ps_setup_opencode_merges_incrementally_with_backup_and_no_token_echo(tm
     assert not raw.startswith(b"\xef\xbb\xbf")
     merged = json.loads(raw.decode("utf-8"))
     assert merged["model"] == "other/model-x"
-    assert merged["small_model"] == "gemini-web/gemini-neon"
+    assert merged["small_model"] == "gemini-web/gemini-auto"
     for key in ("$schema", "theme", "plugin", "instructions", "custom"):
         assert merged[key] == original[key], key
     assert merged["providers"]["other"] == original["providers"]["other"]
     gw = merged["providers"]["gemini-web"]
     assert gw["settings"] == {
-        "baseURL": f"http://127.0.0.1:{SYNTH_PORT}/v1",
+        "baseURL": f"http://127.0.0.1:{models_port}/v1",
         "apiKey": SYNTH_TOKEN,
         "timeout": False,
         "headerTimeout": False,
         "chunkTimeout": False,
     }
-    assert set(gw["models"]) == {"gemini-4-hydrogen", "gemini-4-hydrogen-deep", "gemini-neon", "gemini-carbon"}
-    assert gw["models"]["gemini-4-hydrogen"]["capabilities"] == {"tools": True}
+    assert list(gw["models"]) == list(LIVE_MODEL_IDS)
+    assert gw["models"]["gemini-helium"]["capabilities"] == {"tools": True}
 
     # Re-running is idempotent and keeps user extras inside gemini-web itself.
     merged["providers"]["gemini-web"]["models"]["my-extra"] = {"name": "Extra"}
     oc.write_text(json.dumps(merged), encoding="utf-8")
     rc2, out2, err2, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc2 == 0, out2 + err2
@@ -585,49 +648,51 @@ def test_ps_setup_opencode_merges_incrementally_with_backup_and_no_token_echo(tm
 
 
 @needs_windows_ps
-def test_ps_setup_opencode_creates_new_file_without_backup(tmp_path: Path):
+def test_ps_setup_opencode_creates_new_file_without_backup(tmp_path: Path, models_port: int):
     oc = tmp_path / "fresh" / "opencode" / "opencode.json"
     rc, out, err, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc == 0, out + err
     assert SYNTH_TOKEN not in out and SYNTH_TOKEN not in err
     assert not (oc.parent / "opencode.json.bak").exists()
     data = json.loads(oc.read_text(encoding="utf-8"))
-    assert data["model"] == "gemini-web/gemini-4-hydrogen"
-    assert data["small_model"] == "gemini-web/gemini-neon"
-    assert data["providers"]["gemini-web"]["settings"]["baseURL"] == f"http://127.0.0.1:{SYNTH_PORT}/v1"
+    assert data["model"] == "gemini-web/gemini-auto"
+    assert data["small_model"] == "gemini-web/gemini-auto"
+    assert list(data["providers"]["gemini-web"]["models"]) == list(LIVE_MODEL_IDS)
+    assert data["providers"]["gemini-web"]["settings"]["baseURL"] == f"http://127.0.0.1:{models_port}/v1"
 
 
 @needs_windows_ps
 @pytest.mark.parametrize("content", ["{not json", "[1, 2]", '"just a string"', ""])
-def test_ps_setup_opencode_refuses_invalid_json_without_touching_file(tmp_path: Path, content: str):
+def test_ps_setup_opencode_refuses_invalid_json_without_touching_file(tmp_path: Path, content: str, models_port: int):
     oc = tmp_path / "oc" / "opencode.json"
     oc.parent.mkdir()
     oc.write_text(content, encoding="utf-8")
     before = oc.read_bytes()
     rc, out, err, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc != 0
+    assert "JSON" in out + err
     assert oc.read_bytes() == before
     assert not (oc.parent / "opencode.json.bak").exists()
     assert SYNTH_TOKEN not in out and SYNTH_TOKEN not in err
 
 
 @needs_windows_ps
-def test_ps_setup_opencode_refuses_reparse_point_directory(tmp_path: Path):
+def test_ps_setup_opencode_refuses_reparse_point_directory(tmp_path: Path, models_port: int):
     real = tmp_path / "real_oc"
     link = tmp_path / "linked_oc"
     _make_junction(link, real)
     oc = link / "opencode.json"
     rc, out, err, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc != 0
@@ -663,18 +728,18 @@ def test_ps_missing_venv_bootstraps_via_setup_and_reports_failure(tmp_path: Path
 
 
 @needs_windows_ps
-def test_ps_proxy_param_persists_and_direct_clears(tmp_path: Path):
+def test_ps_proxy_param_persists_and_direct_clears(tmp_path: Path, models_port: int):
     pool_root = tmp_path / "pool"
     env = {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(tmp_path / "oc" / "opencode.json")}
     # Combine with -SetupOpenCode so the launcher exits before the gateway/bootstrap stage.
     rc, out, err, _ = _run_launcher(
-        tmp_path, ["-Proxy", f"http://127.0.0.1:{SYNTH_PORT}", "-SetupOpenCode", "-Port", str(SYNTH_PORT)], env
+        tmp_path, ["-Proxy", f"http://127.0.0.1:{SYNTH_PORT}", "-SetupOpenCode", "-Port", str(models_port)], env
     )
     assert rc == 0, out + err
     cfg = pool_root / ".sessions" / "config.json"
     assert json.loads(cfg.read_text(encoding="utf-8")) == {"proxy": f"http://127.0.0.1:{SYNTH_PORT}"}
 
-    rc2, out2, err2, _ = _run_launcher(tmp_path, ["-Proxy", "direct", "-SetupOpenCode", "-Port", str(SYNTH_PORT)], env)
+    rc2, out2, err2, _ = _run_launcher(tmp_path, ["-Proxy", "direct", "-SetupOpenCode", "-Port", str(models_port)], env)
     assert rc2 == 0, out2 + err2
     assert json.loads(cfg.read_text(encoding="utf-8")) == {"proxy_prompt_dismissed": True}
 
@@ -744,7 +809,7 @@ def _ps7_module_dir() -> str:
 
 
 @needs_windows_ps_and_pwsh
-def test_g1_gpool_cmd_from_pwsh7_uses_real_dpapi_without_env_token(tmp_path: Path):
+def test_g1_gpool_cmd_from_pwsh7_uses_real_dpapi_without_env_token(tmp_path: Path, models_port: int):
     pool_root = _make_pool_copy(tmp_path)
     oc = tmp_path / "oc" / "opencode.json"
     env = _clean_env({"GPOOL_OPENCODE_CONFIG": str(oc)})
@@ -762,7 +827,7 @@ def test_g1_gpool_cmd_from_pwsh7_uses_real_dpapi_without_env_token(tmp_path: Pat
         )
         return proc.returncode, _decode(proc.stdout) + _decode(proc.stderr)
 
-    rc, out = _run(f"-SetupOpenCode -Port {SYNTH_PORT}")
+    rc, out = _run(f"-SetupOpenCode -Port {models_port}")
     assert rc == 0, out
     assert "CouldNotAutoloadMatchingModule" not in out
     assert (pool_root / ".sessions" / ".token.sec").is_file(), "DPAPI token file must be created"
@@ -905,7 +970,7 @@ def test_g2_launcher_never_writes_process_proxy_env():
 
 
 @needs_windows_ps
-def test_s1_legacy_singular_provider_config_is_refused_untouched(tmp_path: Path):
+def test_s1_legacy_singular_provider_config_is_refused_untouched(tmp_path: Path, models_port: int):
     oc = tmp_path / "oc" / "opencode.json"
     oc.parent.mkdir()
     legacy = {
@@ -917,7 +982,7 @@ def test_s1_legacy_singular_provider_config_is_refused_untouched(tmp_path: Path)
     before = oc.read_bytes()
     rc, out, err, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc != 0
@@ -932,7 +997,7 @@ def test_s1_legacy_singular_provider_config_is_refused_untouched(tmp_path: Path)
     oc.write_text(json.dumps(both), encoding="utf-8")
     rc2, out2, err2, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc2 == 0, out2 + err2
@@ -969,7 +1034,7 @@ def test_s1_has_provider_detects_singular_and_plural_gemini_web(tmp_path: Path):
 
 
 @needs_windows_ps
-def test_s2_relative_opencode_path_resolves_against_ps_location(tmp_path: Path):
+def test_s2_relative_opencode_path_resolves_against_ps_location(tmp_path: Path, models_port: int):
     pool_root = _make_pool_copy(tmp_path)
     sub = tmp_path / "work"
     sub.mkdir()
@@ -977,8 +1042,11 @@ def test_s2_relative_opencode_path_resolves_against_ps_location(tmp_path: Path):
     # PowerShell's location moves to .\work while the process current directory stays at tmp_path.
     body = f"""
 Set-Location -LiteralPath {_ps_quote(sub)}
-& {launcher} -SetupOpenCode -Port {SYNTH_PORT}
-& {launcher} -SetupOpenCode -Port {SYNTH_PORT}
+& {launcher} -SetupOpenCode -Port {models_port}
+$j = Get-Content -LiteralPath rel_oc.json -Raw | ConvertFrom-Json
+$j.providers.'gemini-web'.settings.baseURL = 'http://127.0.0.1:1/v1'
+[System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'rel_oc.json'), (ConvertTo-Json -InputObject $j -Depth 64))
+& {launcher} -SetupOpenCode -Port {models_port}
 Out-Result @{{ pwd = (Get-Location).Path; cwd = [Environment]::CurrentDirectory }}
 """
     results, out = _run_ps_helpers(
@@ -988,26 +1056,28 @@ Out-Result @{{ pwd = (Get-Location).Path; cwd = [Environment]::CurrentDirectory 
     target = sub / "rel_oc.json"
     assert target.is_file(), out
     assert (sub / "rel_oc.json.bak").is_file(), "second run must merge the same resolved file"
+    assert "127.0.0.1:1/v1" in (sub / "rel_oc.json.bak").read_text(encoding="utf-8")
     assert not (tmp_path / "rel_oc.json").exists()
     assert not (tmp_path / "rel_oc.json.gpool.tmp").exists()
     assert not (sub / "rel_oc.json.gpool.tmp").exists()
     data = json.loads(target.read_text(encoding="utf-8"))
-    assert data["providers"]["gemini-web"]["settings"]["baseURL"] == f"http://127.0.0.1:{SYNTH_PORT}/v1"
+    assert data["providers"]["gemini-web"]["settings"]["baseURL"] == f"http://127.0.0.1:{models_port}/v1"
     assert SYNTH_TOKEN not in out
 
 
 @needs_windows_ps
-def test_s2_missing_dirs_under_ancestor_junction_are_refused(tmp_path: Path):
+def test_s2_missing_dirs_under_ancestor_junction_are_refused(tmp_path: Path, models_port: int):
     real = tmp_path / "real_target"
     link = tmp_path / "linked"
     _make_junction(link, real)
     oc = link / "new1" / "new2" / "opencode.json"
     rc, out, err, _ = _run_launcher(
         tmp_path,
-        ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc != 0
+    assert "符号链接" in out + err
     assert list(real.iterdir()) == [], "nothing may be created through the ancestor junction"
     assert SYNTH_TOKEN not in out and SYNTH_TOKEN not in err
 
@@ -1025,7 +1095,7 @@ Out-Result @{{ threw = $threw; plainOk = (Test-Path -LiteralPath $plain -PathTyp
 
 
 @needs_windows_ps
-def test_s2_failed_move_removes_plaintext_temp_file(tmp_path: Path):
+def test_s2_failed_move_removes_plaintext_temp_file(tmp_path: Path, models_port: int):
     oc = tmp_path / "oc" / "opencode.json"
     oc.parent.mkdir()
     original = json.dumps({"providers": {"other": {}}}).encode("utf-8")
@@ -1034,7 +1104,7 @@ def test_s2_failed_move_removes_plaintext_temp_file(tmp_path: Path):
     with open(oc, "rb"):
         rc, out, err, _ = _run_launcher(
             tmp_path,
-            ["-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+            ["-SetupOpenCode", "-Port", str(models_port)],
             {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
         )
     assert rc != 0, out + err

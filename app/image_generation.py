@@ -46,7 +46,8 @@ from .local_boundary import (
 
 SIZE_SUFFIX_BY_NAME: dict[str, str] = {"s2048": "=s2048", "s512": "=s512", "s0": "=s0", "raw": ""}
 DEFAULT_SIZE = "s2048"
-DEFAULT_IMAGE_MODEL = "gemini-4-hydrogen"
+# The account's mode-1 (fast) model, whatever Google currently names it.
+DEFAULT_IMAGE_MODEL = "gemini-mode1"
 MAX_PROMPT_CHARS = 32_000
 _MAX_IMAGE_B64_CHARS = ((8 * 1024 * 1024 + 2) // 3) * 4
 MAX_IMAGE_BODY = MAX_IMAGES_PER_REQUEST * (_MAX_IMAGE_B64_CHARS + 64) + 1024 * 1024

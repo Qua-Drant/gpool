@@ -355,11 +355,102 @@ function Test-GPoolOpenCodeHasProvider([string] $Path) {
     }
 }
 
-function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token) {
-    # 仅增量合并 providers."gemini-web"，完整保留其他 provider 与自定义字段；全程不回显 Token。
+function Test-GPoolModelId($Id) {
+    # 与网关的模型名边界一致：1-128 位 ASCII 字母、数字或 . _ : -
+    return (($Id -is [string]) -and ($Id -cmatch '^[A-Za-z0-9._:-]{1,128}$'))
+}
+
+function Get-GPoolLiveModelIds([int] $Port, [string] $Token, [int] $TimeoutMs = 10000) {
+    # 只读拉取本机网关 GET /v1/models 的模型 id（不经系统代理、不跟随重定向、全程不回显 Token）。
+    # 任一失败都抛出带分类标签的异常，调用方据此中止且不改动任何文件。
+    if ($Port -lt 1024 -or $Port -gt 65535) { throw "[参数] 端口必须在 1024..65535 之间。" }
+    if ($Token -cnotmatch '^[0-9a-f]{64}$') { throw "[参数] 本机 API Token 格式无效。" }
+    $url = "http://127.0.0.1:$Port/v1/models"
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method = "GET"
+    $req.Proxy = $null
+    $req.AllowAutoRedirect = $false
+    $req.Timeout = $TimeoutMs
+    $req.ReadWriteTimeout = $TimeoutMs
+    $req.Accept = "application/json"
+    $req.Headers["Authorization"] = "Bearer $Token"
+    $resp = $null
+    try {
+        try {
+            $resp = $req.GetResponse()
+        } catch [System.Net.WebException] {
+            $ex = $_.Exception
+            while ($null -ne $ex.InnerException -and -not ($ex -is [System.Net.WebException])) { $ex = $ex.InnerException }
+            if ($null -ne $ex.Response) {
+                $resp = $ex.Response
+            } elseif ($ex.Status -eq [System.Net.WebExceptionStatus]::Timeout) {
+                throw "[超时] $url 在 $TimeoutMs ms 内无响应。"
+            } else {
+                throw "[无法连接] 无法连接 $url（$($ex.Status)），请先启动 gpool 网关并等待账号激活后重试。"
+            }
+        }
+        $status = [int] $resp.StatusCode
+        if ($status -ne 200) { throw "[HTTP $status] $url 未返回模型列表（Token 不匹配或会话尚未就绪？）。" }
+        $ctype = [string] $resp.ContentType
+        if ($ctype -notmatch '^\s*application/json\s*(;|$)') { throw "[类型不符] $url 返回的 Content-Type 不是 application/json（$ctype），该端口可能不是 gpool 网关。" }
+        $body = ""
+        try {
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), (New-Object System.Text.UTF8Encoding($false)))
+            try {
+                $buf = New-Object char[] 1048577
+                $n = $reader.ReadBlock($buf, 0, $buf.Length)
+                if ($n -gt 1048576) { throw "[正文畸形] $url 返回的正文超过 1 MB。" }
+                $body = New-Object string($buf, 0, $n)
+            } finally {
+                $reader.Dispose()
+            }
+        } catch {
+            if ("$($_.Exception.Message)".StartsWith("[")) { throw }
+            throw "[超时] 读取 $url 正文超时或连接中断。"
+        }
+        if (-not $body.Trim()) { throw "[空正文] $url 返回了空正文。" }
+        try {
+            $doc = ConvertFrom-Json -InputObject $body -ErrorAction Stop
+        } catch {
+            throw "[正文畸形] $url 返回的正文不是合法 JSON。"
+        }
+        if ($null -eq $doc -or -not ($doc -is [System.Management.Automation.PSCustomObject]) -or
+            -not $doc.PSObject.Properties["data"] -or -not ($doc.data -is [System.Array])) {
+            throw "[正文畸形] $url 返回的 JSON 不含 data 模型数组。"
+        }
+        $ids = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $doc.data) {
+            if (-not ($item -is [System.Management.Automation.PSCustomObject]) -or -not $item.PSObject.Properties["id"]) { continue }
+            $id = $item.id
+            if ((Test-GPoolModelId $id) -and -not $ids.Contains($id)) { $ids.Add($id) }
+            if ($ids.Count -ge 256) { break }
+        }
+        if ($ids.Count -eq 0) { throw "[空列表] $url 未返回任何可用模型（账号可能尚未激活），已中止且未做任何修改。" }
+        return ,$ids.ToArray()
+    } finally {
+        if ($null -ne $resp) { $resp.Close() }
+    }
+}
+
+function Get-GPoolOpenCodeModelLabel([string] $Id) {
+    $words = @(($Id -replace '^gemini-', '') -split '-' | Where-Object { $_ } | ForEach-Object {
+        $_.Substring(0, 1).ToUpperInvariant() + $_.Substring(1)
+    })
+    if ($words.Count -eq 0) { return "$Id (Web)" }
+    return (($words -join ' ') + " (Web)")
+}
+
+function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token, [string[]] $ModelIds) {
+    # 仅增量合并 providers."gemini-web"：刷新接入参数，按 $ModelIds（来自 /v1/models）补齐缺少的模型，
+    # 已有模型条目、其他 provider 与自定义字段原样保留；内容无变化时不写入；全程不回显 Token。
     if (-not $Path) { throw "未指定 OpenCode 配置文件路径。" }
     if ($Token -cnotmatch '^[0-9a-f]{64}$') { throw "本机 API Token 格式无效，已中止写入 OpenCode 配置。" }
     if ($Port -lt 1024 -or $Port -gt 65535) { throw "端口必须在 1024..65535 之间。" }
+    $ModelIds = @($ModelIds)
+    if ($ModelIds.Count -eq 0) { throw "模型列表为空，已中止且未做任何修改。" }
+    foreach ($id in $ModelIds) {
+        if (-not (Test-GPoolModelId $id)) { throw "模型 id 无效，已中止且未做任何修改。" }
+    }
     $Path = Resolve-GPoolFullPath $Path
     $dir = Split-Path -Parent $Path
     if ((Test-GPoolReparsePoint $Path) -or ($dir -and (Test-GPoolReparsePoint $dir))) {
@@ -387,6 +478,7 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
     } else {
         $root = New-Object PSObject
     }
+    $before = ConvertTo-Json -InputObject $root -Depth 64
 
     if ($root.PSObject.Properties["provider"] -and -not $root.PSObject.Properties["providers"]) {
         throw ("检测到 OpenCode 1.x 旧版单数 `"provider`" 配置结构（$Path），为避免写入不兼容字段已中止且未做任何修改。" +
@@ -421,22 +513,32 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
     $mProp = $gw.PSObject.Properties["models"]
     if ($mProp -and ($mProp.Value -is [System.Management.Automation.PSCustomObject])) { $models = $mProp.Value }
     if ($null -eq $models) { $models = New-Object PSObject }
-    $modelDefs = ConvertFrom-Json -InputObject (
-        '{"gemini-4-hydrogen":{"name":"Hydrogen Fast (Web)","capabilities":{"tools":true},"limit":{"context":48000,"output":16384}},' +
-        '"gemini-4-hydrogen-deep":{"name":"Hydrogen Deep Think (Web)","capabilities":{"tools":true},"limit":{"context":48000,"output":16384}},' +
-        '"gemini-neon":{"name":"Neon (Web)","capabilities":{"tools":true},"limit":{"context":48000,"output":16384}},' +
-        '"gemini-carbon":{"name":"Carbon Queued (Web)","capabilities":{"tools":true},"limit":{"context":48000,"output":16384}}}'
-    )
-    foreach ($def in $modelDefs.PSObject.Properties) {
-        Set-GPoolJsonProperty $models $def.Name $def.Value
+    $stale = @($models.PSObject.Properties | ForEach-Object { $_.Name } | Where-Object {
+        ($ModelIds -cnotcontains $_) -and ($ModelIds -cnotcontains ($_ -replace '-(deep|high|medium|low|minimal|none)$', ''))
+    })
+    $added = @()
+    foreach ($id in $ModelIds) {
+        if ($models.PSObject.Properties[$id]) { continue }
+        $def = [pscustomobject]@{
+            name         = (Get-GPoolOpenCodeModelLabel $id)
+            capabilities = [pscustomobject]@{ tools = $true }
+            limit        = [pscustomobject]@{ context = 48000; output = 16384 }
+        }
+        Set-GPoolJsonProperty $models $id $def
+        $added += $id
     }
     Set-GPoolJsonProperty $gw "models" $models
     Set-GPoolJsonProperty $providers "gemini-web" $gw
 
-    if (-not $root.PSObject.Properties["model"]) { Set-GPoolJsonProperty $root "model" "gemini-web/gemini-4-hydrogen" }
-    if (-not $root.PSObject.Properties["small_model"]) { Set-GPoolJsonProperty $root "small_model" "gemini-web/gemini-neon" }
+    if (-not $root.PSObject.Properties["model"]) { Set-GPoolJsonProperty $root "model" "gemini-web/$($ModelIds[0])" }
+    if (-not $root.PSObject.Properties["small_model"]) { Set-GPoolJsonProperty $root "small_model" "gemini-web/$($ModelIds[0])" }
 
     $json = ConvertTo-Json -InputObject $root -Depth 64
+    $result = @{ Path = $Path; Backup = ""; Created = (-not $exists); Changed = $true; Added = $added; Stale = $stale }
+    if ($exists -and ($json -ceq $before)) {
+        $result.Changed = $false
+        return $result
+    }
 
     $backup = ""
     if ($exists) {
@@ -449,7 +551,8 @@ function Merge-GPoolOpenCodeConfig([string] $Path, [int] $Port, [string] $Token)
     $tmp = "$Path.gpool.tmp"
     if (Test-GPoolReparsePoint $tmp) { throw "拒绝写入：临时文件 $tmp 为符号链接/重解析点。" }
     Write-GPoolTempThenMove -TempPath $tmp -Path $Path -Text $json
-    return @{ Path = $Path; Backup = $backup; Created = (-not $exists) }
+    $result.Backup = $backup
+    return $result
 }
 
 # ---------------- 隔离浏览器：寻路 / 启动参数 / 两阶段自动取号辅助函数 ----------------
@@ -1419,23 +1522,43 @@ if ($PSBoundParameters.ContainsKey("Proxy")) {
     $GPoolConfig = Read-GPoolConfig -Path $ConfigFile -MaxBytes $ConfigMaxBytes
 }
 
-# -SetupOpenCode：将 gemini-web 增量合并进 OpenCode 配置（先备份 .bak，零明文回显 Token）
+# -SetupOpenCode：按运行中网关的 /v1/models 将 gemini-web 增量同步进 OpenCode 配置（先备份 .bak，零明文回显 Token）
 if ($SetupOpenCode) {
     $ocPath = Get-GPoolOpenCodeConfigPath
+    # -Remove 已在脚本开头判为互斥并提前退出；此处仍显式列出，避免早退条件静默吞掉该参数。
+    $ocContinue = [bool] ($Add -or $Refresh -or $Account -or $RemoveRequested)
+    $liveIds = $null
     try {
-        $ocResult = Merge-GPoolOpenCodeConfig -Path $ocPath -Port $Port -Token $ApiToken
+        $liveIds = Get-GPoolLiveModelIds -Port $Port -Token $ApiToken
+    } catch {
+        if (-not $ocContinue) { throw "[OpenCode] 同步失败，未做任何修改：$($_.Exception.Message)" }
+        # 与 -Add / -Refresh / -Account 同用时网关通常尚未启动：只提示，不阻断后续账号操作。
+        Write-Host "[OpenCode] 未同步（OpenCode 配置未修改）：$($_.Exception.Message) 网关启动后可另开终端运行 .\gpool -SetupOpenCode。" -ForegroundColor Yellow
+    }
+}
+if ($SetupOpenCode -and $null -ne $liveIds) {
+    try {
+        $ocResult = Merge-GPoolOpenCodeConfig -Path $ocPath -Port $Port -Token $ApiToken -ModelIds $liveIds
     } catch {
         throw "[OpenCode] 写入失败：$($_.Exception.Message)"
     }
-    if ($ocResult.Created) {
+    Write-Host "[模型] 网关 /v1/models 当前提供：$($liveIds -join ', ')" -ForegroundColor Cyan
+    if (-not $ocResult.Changed) {
+        Write-Host "[无变化] $ocPath 中的 gemini-web 已与 /v1/models 一致，未写入，也未生成新备份。" -ForegroundColor Green
+    } elseif ($ocResult.Created) {
         Write-Host "[已写入] 已新建 OpenCode 配置 $ocPath 并接入 gemini-web（Base URL: http://127.0.0.1:$Port/v1，API Key 已写入但不回显）。" -ForegroundColor Green
     } else {
-        Write-Host "[已合并] 已将 gemini-web 增量合并到 $ocPath（原文件已备份为 $($ocResult.Backup)，其余 provider 与自定义字段原样保留，API Key 不回显）。" -ForegroundColor Green
+        Write-Host "[已合并] 已将 gemini-web 增量合并到 $ocPath（原文件已备份为 $($ocResult.Backup)，其余 provider、已有模型条目与自定义字段原样保留，API Key 不回显）。" -ForegroundColor Green
     }
-    # -Remove 已在脚本开头判为互斥并提前退出；此处仍显式列出，避免早退条件静默吞掉该参数。
-    if (-not ($Add -or $Refresh -or $Account -or $RemoveRequested)) {
-        return
+    if (@($ocResult.Added).Count -gt 0) {
+        Write-Host "[新增模型] $(@($ocResult.Added) -join ', ')" -ForegroundColor Green
     }
+    if (@($ocResult.Stale).Count -gt 0) {
+        Write-Host "[提示] gemini-web 下以下模型不在当前 /v1/models 中，已原样保留（已下线的旧名可能仍经兼容别名路由；不再需要可手动删除）：$(@($ocResult.Stale) -join ', ')" -ForegroundColor Yellow
+    }
+}
+if ($SetupOpenCode -and -not $ocContinue) {
+    return
 }
 
 function Show-GPoolBanner([string] $Sub = "Gemini Web Pool v2.0") {
@@ -1788,20 +1911,8 @@ function Invoke-OpenCodeFirstAccountOffer {
     $hasOpenCode = (Test-Path -LiteralPath $ocDir -PathType Container) -or [bool] (Get-Command opencode -ErrorAction SilentlyContinue)
     if (-not $hasOpenCode) { return }
     if (Test-GPoolOpenCodeHasProvider -Path $ocPath) { return }
-    if (-not (Read-GPoolYesNo "检测到本机 OpenCode，是否将 gpool 接入参数（gemini-web）自动合并写入 $ocPath？[Y/n]")) {
-        Write-Host "[跳过] 之后可随时运行 .\gpool -SetupOpenCode 一键写入。" -ForegroundColor DarkGray
-        return
-    }
-    try {
-        $r = Merge-GPoolOpenCodeConfig -Path $ocPath -Port $Port -Token $ApiToken
-        if ($r.Backup) {
-            Write-Host "[已合并] gemini-web 已写入 $ocPath（原文件已备份为 $($r.Backup)，API Key 不回显）。" -ForegroundColor Green
-        } else {
-            Write-Host "[已写入] 已新建 $ocPath 并接入 gemini-web（API Key 不回显）。" -ForegroundColor Green
-        }
-    } catch {
-        Write-Host "[跳过] OpenCode 配置未修改：$($_.Exception.Message)" -ForegroundColor Yellow
-    }
+    # 此时网关尚未启动、/v1/models 不可用，只提示同步命令，不写入 OpenCode 配置。
+    Write-Host "[提示] 检测到本机 OpenCode：网关启动并完成账号激活后，在另一个终端运行 .\gpool -SetupOpenCode，即可按实时 /v1/models 将 gemini-web 接入参数与模型列表同步写入 $ocPath（写入前自动备份）。" -ForegroundColor Cyan
 }
 
 function Start-PoolGateway([array] $AccountsList, [string] $ActiveAlias, [string] $ProxyUrl = "") {

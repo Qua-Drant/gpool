@@ -39,6 +39,7 @@ from test_onboarding_step1 import (
     _ps_quote,
     _run_launcher,
     _run_ps_helpers,
+    models_port,  # noqa: F401 - pytest fixture
     needs_windows_ps,
 )
 
@@ -933,7 +934,7 @@ Out-Result $out
 
 
 @needs_windows_ps
-def test_ps_manual_cookie_switch_binds_and_is_wired(tmp_path: Path):
+def test_ps_manual_cookie_switch_binds_and_is_wired(tmp_path: Path, models_port: int):  # noqa: F811
     # The launcher is a plain script (unknown switches fall into $args), so check its real metadata.
     body = f"""
 $cmd = Get-Command -Name {_ps_quote(LAUNCHER)}
@@ -946,7 +947,7 @@ Out-Result @{{ has = [bool] $p; isSwitch = ($p -and $p.ParameterType -eq [System
     oc = tmp_path / "oc" / "opencode.json"
     rc, out, err, _ = _run_launcher(
         tmp_path,
-        ["-ManualCookie", "-SetupOpenCode", "-Port", str(SYNTH_PORT)],
+        ["-ManualCookie", "-SetupOpenCode", "-Port", str(models_port)],
         {"GPOOL_TOKEN": SYNTH_TOKEN, "GPOOL_OPENCODE_CONFIG": str(oc)},
     )
     assert rc == 0, out + err

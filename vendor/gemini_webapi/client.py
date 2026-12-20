@@ -13,6 +13,8 @@
 # _generate cleanup_sink/upload_settle_s options; existing chat calls keep their wire protocol and cleanup timing.
 # Modified 2026-12-14: generate_image attaches the returned reply text to ImageGenerationError in memory only
 # (never in its message) so the caller can record a sanitized reply category.
+# Modified 2026-12-20: model discovery (GET_USER_STATUS) sends hl=MODEL_DISCOVERY_LANGUAGE while chat keeps the page
+# language; a retired model name (RETIRED_MODEL_MODES) or gemini-mode<N> resolves to the model serving that mode as a last resort.
 import asyncio
 import builtins
 import codecs
@@ -41,12 +43,15 @@ from .constants import (
     GEMINI_ADVANCED_QUOTA_PAYLOAD,
     GEMINI_FLASH_QUOTA_PAYLOAD,
     GRPC,
+    MODEL_DISCOVERY_LANGUAGE,
     MODEL_HEADER_KEY,
     MODEL_HEADER_TEMPORARY_FLAG_DEFAULT,
     MODEL_HEADER_TEMPORARY_FLAG_INDEX,
     MODEL_HEADER_TEMPORARY_FLAG_ISOLATED,
     MODEL_PREFIX_RE,
     MODEL_TOOL_FLAGS,
+    MODE_SELECTOR_RE,
+    RETIRED_MODEL_MODES,
     STREAMING_FLAG_INDEX,
     TEMPORARY_CHAT_FLAG_INDEX,
     TEMPORARY_MEMORY_FLAG_DEFAULT,
@@ -411,7 +416,8 @@ class GeminiClient:
                     rpcid=GRPC.GET_USER_STATUS,
                     payload="[]",
                 )
-            ]
+            ],
+            language=MODEL_DISCOVERY_LANGUAGE,
         )
 
         for part_body in self._parse_rpc_results(response.text, GRPC.GET_USER_STATUS):
@@ -685,6 +691,15 @@ class GeminiClient:
             norm_model = MODEL_PREFIX_RE.sub("", m.model_name.lower()).replace("_", "-")
             if norm_target == norm_model or norm_target in norm_model.split("-"):
                 return m
+
+        # 4th priority: a retired model name or `mode<N>` resolves to the model serving that mode
+        mode = RETIRED_MODEL_MODES.get(norm_target)
+        if mode is None and (selector := MODE_SELECTOR_RE.fullmatch(norm_target)):
+            mode = int(selector.group(1))
+        if mode is not None:
+            same_mode = [m for m in self._model_registry.values() if m.model_number == mode]
+            if same_mode:
+                return next((m for m in same_mode if m.is_available), same_mode[0])
 
         available_names = [m.model_name for m in self._model_registry.values()]
         raise ValueError(
@@ -1429,15 +1444,16 @@ class GeminiClient:
         self,
         payloads: list[RPCData],
         source_path: str = "/app",
+        language: str | None = None,
     ) -> Response:
-        """Execute a batch of RPC calls against Gemini's batchexecute endpoint."""
+        """Execute a batch of RPC calls against Gemini's batchexecute endpoint (`hl` defaults to the page language)."""
         _reqid = self._reqid
         self._reqid += 100000
 
         try:
             params: dict[str, Any] = {
                 "rpcids": ",".join([p.rpcid for p in payloads]),
-                "hl": self.language,
+                "hl": language or self.language,
                 "_reqid": _reqid,
                 "rt": "c",
                 "source-path": source_path,

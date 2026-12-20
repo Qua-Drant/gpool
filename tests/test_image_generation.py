@@ -1105,7 +1105,7 @@ class _ImgClient:
         self.client = None
         self.cookies = Cookies()
         self.access_token = "tok"
-        self._models = [SimpleNamespace(model_name="gemini-4-hydrogen", is_available=True, locked=False, capacity=2)]
+        self._models = [SimpleNamespace(model_name=image_generation.DEFAULT_IMAGE_MODEL, is_available=True, locked=False, capacity=2)]
 
     def list_models(self):
         return list(self._models)
@@ -1393,7 +1393,7 @@ async def test_request_history_records_sanitized_image_entry(monkeypatch):
     entries = [e for e in pool.event_log if e["path"] == "/v1/images/generations"]
     assert len(entries) == 1
     entry = entries[0]
-    assert entry["account"] == "main" and entry["model"] == "gemini-4-hydrogen"
+    assert entry["account"] == "main" and entry["model"] == image_generation.DEFAULT_IMAGE_MODEL
     assert entry["status_code"] == 200 and entry["total_s"] is not None
     dumped = json.dumps(list(pool.event_log), ensure_ascii=False, default=str)
     for leak in ("SECRET-PROMPT", "lighthouse", "googleusercontent", "https://", "base64", "b64",
