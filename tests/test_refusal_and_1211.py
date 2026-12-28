@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from datetime import datetime, timedelta
 import json
 import secrets
 import time
@@ -1091,6 +1093,7 @@ async def test_diag_keeps_refusal_samples_without_prompt_text(stream: bool):
     transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
     headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
     before = len(openai_api._REFUSAL_LOG)
+    earliest = datetime.now().astimezone() - timedelta(seconds=1)
 
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
         for _ in range(2):
@@ -1107,13 +1110,92 @@ async def test_diag_keeps_refusal_samples_without_prompt_text(stream: bool):
     assert sample["account"] == "main"
     assert sample["model"] == MODEL_PRO
     assert sample["wire_chars"] > 0
+    assert sample["refusal_rules"] == ["sentence:14", "sentence:11"]
+    started_at = datetime.fromisoformat(sample["started_at"])
+    assert earliest <= started_at <= datetime.now().astimezone()
+    assert started_at.strftime("%H:%M:%S") == sample["time"]
     assert secret_words not in json.dumps(payload["recent_refusals"], ensure_ascii=False)
     assert CANNED_SEEM not in json.dumps(payload["recent_refusals"], ensure_ascii=False)
 
 
-def test_refusal_sample_ring_keeps_the_newest_50_first_in_first_out(monkeypatch):
-    from collections import deque
+@pytest.mark.parametrize(
+    ("reply", "rule"),
+    [
+        (CANNED_HARD_TIME, "sentence:1"),
+        ("I’m a text-based AI and can’t help with that.", "sentence:13"),
+        ("我只是一个语言模型，无法提供这方面的帮助。", "zh_stem:1"),
+        ("我只会生成文本，这个问题超出了我的能力范围。", "zh_stem:4"),
+        ("我是一个文本 AI，这超出了我的能力范围。", "zh_text_ai_stem:2"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_diag_names_the_rule_behind_a_retried_canned_reply(stream: bool, reply: str, rule: str):
+    pool, _ = _make_pool([("main", [[reply], ["recovered"]], PRO_MODELS)])
+    diag: dict = {}
+    assert await _run(pool, MODEL_PRO, stream=stream, diag=diag) == "recovered"
+    assert diag["refusal_rules"] == [rule]
 
+
+def test_every_refusal_opening_has_its_own_rule_name():
+    openings = (
+        generation._REFUSAL_PREFIXES + generation._REFUSAL_ZH_STEMS + generation._REFUSAL_ZH_TEXT_AI_STEMS
+    )
+    names = [generation._refusal_rule(generation.GenerationResult(text, None)) for text in openings]
+    assert len(set(names)) == len(openings)
+    assert "unknown" not in names
+
+
+_TITLE_MESSAGES = [
+    {"role": "system", "content": "You name conversations so the user can find them later."},
+    {"role": "user", "content": "Reply with only the title.\n<message>PRIVATE-WORDS title</message>"},
+]
+
+
+async def _diag_payload_after(messages: list[dict], monkeypatch) -> dict:
+    from app import openai_api
+
+    monkeypatch.setattr(openai_api, "_DIAG_LOG", deque(maxlen=openai_api._DIAG_LOG.maxlen))
+    pool, _ = _make_pool([("main", [["plain answer"]], PRO_MODELS)])
+    token = secrets.token_hex(32)
+    app = create_app(token=token, service=pool)
+    transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50000))
+    headers = {"Host": "127.0.0.1:48963", "Authorization": f"Bearer {token}"}
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:48963") as http:
+        body = {"model": MODEL_PRO, "stream": False, "messages": messages}
+        assert (await http.post("/v1/chat/completions", headers=headers, json=body)).status_code == 200
+        return (await http.get("/v1/diag", headers=headers)).json()
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "off"])
+@pytest.mark.parametrize("messages", [[{"role": "user", "content": "PRIVATE-WORDS body"}], _TITLE_MESSAGES])
+async def test_diag_keeps_no_prompt_preview_by_default(monkeypatch, messages: list[dict], value: str | None):
+    if value is None:
+        monkeypatch.delenv("GPOOL_DIAG_PREVIEW", raising=False)
+    else:
+        monkeypatch.setenv("GPOOL_DIAG_PREVIEW", value)
+    payload = await _diag_payload_after(messages, monkeypatch)
+    assert payload["count"] == 1
+    assert not {"prompt_head", "prompt_tail"} & set(payload["recent_requests"][0])
+    assert "PRIVATE-WORDS" not in json.dumps(payload, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("value", ["1", " TRUE "])
+async def test_diag_preview_opt_in_stays_redacted_and_capped(monkeypatch, value: str):
+    monkeypatch.setenv("GPOOL_DIAG_PREVIEW", value)
+    secret = secrets.token_hex(32)
+    content = f"HEAD-WORDS {secret} " + "x" * 600 + f" {secret} TAIL-WORDS"
+    record = (await _diag_payload_after([{"role": "user", "content": content}], monkeypatch))["recent_requests"][0]
+    assert "HEAD-WORDS" in record["prompt_head"] and "TAIL-WORDS" in record["prompt_tail"]
+    assert len(record["prompt_head"]) <= 220 and len(record["prompt_tail"]) <= 220
+    assert "<redacted>" in record["prompt_head"] and "<redacted>" in record["prompt_tail"]
+    assert secret not in json.dumps(record)
+
+    title = (await _diag_payload_after(_TITLE_MESSAGES, monkeypatch))["recent_requests"][0]
+    assert title["prompt_head"] == "[local-title-fastpath]"
+    assert title["prompt_tail"] == "PRIVATE-WORDS title"
+
+
+def test_refusal_sample_ring_keeps_the_newest_50_first_in_first_out(monkeypatch):
     from app import openai_api
 
     assert openai_api._REFUSAL_LOG.maxlen == 50

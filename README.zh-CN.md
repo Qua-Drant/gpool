@@ -185,7 +185,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GET /a/<scope>/v1/models` | 返回指定单号（`/a/work/v1/models`）或逗号分隔子池（`/a/work,backup/v1/models`）的可用模型并集。 |
 | `POST /a/<scope>/v1/chat/completions` | 按单号或子池隔离的对话补全（标准 OpenAI `base_url` 零改动兼容；绝不改写全局活跃槽位，也绝不跨出 `<scope>` 切号）。 |
 | `GET /v1/status` | 实时内存态网关快照（活跃槽位、双窗口额度、P95 延迟、健康率、排队数、近期日志）。 |
-| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录（含 `route_scope`、`queue_wait_ms`、`paced_ms`、`retry_after_s`），以及最近 50 条固定兜底拒答和错误卡片样本（`recent_refusals`：只记账号、模型、字数、`error_card` 和重试标记，不记提示词正文）。 |
+| `GET /v1/diag` | 最近 15 条已脱敏的纯内存请求诊断记录（含 `route_scope`、`queue_wait_ms`、`paced_ms`、`retry_after_s`），以及最近 50 条固定兜底拒答和错误卡片样本（`recent_refusals`：只记 `started_at` 日期时间、账号、模型、字数、`error_card`、重试标记和 `refusal_rules`，不记提示词和回复正文）。`refusal_rules` 依次列出每次固定拒答命中的规则：`error_card`，或规则组加它在 `app/generation.py` 中的序号，例如 `zh_stem:2`。 |
 
 - **模型名与深度思考后缀**：模型按各账号实际发现结果暴露（常见 `gemini-auto`、`gemini-helium`、`gemini-neon`、`gemini-carbon`，`auto` / `default` 回落至 `gemini-auto`）。模型 id 始终为 ASCII：发现模型时向 Google 请求英文名称，若 Google 仍返回本地化名称，则映射为对应英文名（如 `氦` → `gemini-helium`、`自动` → `gemini-auto`），无法识别的按模型 mode 命名为 `gemini-mode<N>`；`gemini-mode<N>` 也可直接选中当前服务 mode N 的模型（图片接口默认用 `gemini-mode1`）。已下线的旧名 `gemini-4-hydrogen`（及 `gemini-4-hydrogen-deep`）仍可调用，会路由到当前同 mode 的模型（`gemini-helium`），响应中的 `model` 字段返回实际服务的模型 id。默认走快速原生思考，显式追加 **`-deep`** 后缀（如 `gemini-helium-deep`）才开启 Deep Think 扩展思考。
 - **绑定账号 / 子池隔离路由**：仅支持配置 `base_url` + `api_key` + `model` 的标准 OpenAI 客户端，直接把 `base_url` 设为 `http://127.0.0.1:48963/a/work/v1`（单号绑定）或 `http://127.0.0.1:48963/a/work,backup/v1`（子池内均衡与切号）即可；支持自定义请求头的客户端也可用 `X-GPool-Account: work` 或 `work,backup` 访问 `/v1/...`（路径与请求头同时给出且不一致时返回 `400`）。如需让默认 `/v1/...` 也避开专职槽位实现双向隔离，可设置 `GPOOL_RESERVED_ACCOUNTS`（例如 `GPOOL_RESERVED_ACCOUNTS=backup`）。
@@ -249,6 +249,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:48963/v1/chat/completions"
 | `GPOOL_ACCOUNT_CONCURRENCY_OVERRIDES` | *（未设置）* | 可选，逗号分隔的按账号并发上限覆写（`alias=1..4`，别名忽略大小写，如 `batch=1`，同时封顶常规调度与单号自适应恢复上限；非法或非正条目记警告并忽略）。 |
 | `GPOOL_TOOL_OUTPUT_KEEP_RECENT` | `3` | 长对话翻译时完整保留的最近工具输出条数；更早的超长工具输出会保留头尾并插入省略标记。设为 `<= 0`（如 `0`）可关闭截断。 |
 | `GPOOL_TOOL_OUTPUT_MAX_CHARS` | `3600` | 超出 `GPOOL_TOOL_OUTPUT_KEEP_RECENT` 的更早工具输出触发头尾截断的字符阈值与长度上限（头尾各最多 1500 字并附省略标记）。设为 `<= 0` 可关闭截断。 |
+| `GPOOL_DIAG_PREVIEW` | `0` | 仅供排障：设为 `1` 并重启后，`GET /v1/diag` 的 `recent_requests` 会附带已遮蔽的 `prompt_head` / `prompt_tail` 首尾预览（各最多 220 字）。默认不保留任何提示词原文。 |
 | `GPOOL_PROMPT_FILTER` | *（未设置）* | 可选，指向本机一个 `.py` 提示词过滤插件文件路径。 |
 
 <details>

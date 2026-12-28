@@ -93,6 +93,12 @@ _REFUSAL_ZH_ALTERNATIVE_RE = re.compile(
     r"[,;](?:(?:但(?:是)?|不过|然而),?)?(?:我(?:们)?|你(?:们)?)?(?:也|还|仍然?)?(?:可以|能够)(?![不没无])"
 )
 _REFUSAL_ZH_MAX_CHARS = 80
+# Rule names reported by /v1/diag, in the order `_is_refusal` checks them.
+_REFUSAL_RULE_GROUPS = (
+    ("sentence", _REFUSAL_PREFIXES),
+    ("zh_stem", _REFUSAL_ZH_STEMS),
+    ("zh_text_ai_stem", _REFUSAL_ZH_TEXT_AI_STEMS),
+)
 _REFUSAL_APOSTROPHES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
 _REFUSAL_SPACE_RE = re.compile(r"\s+")
 _REFUSAL_CJK_SPACE_RE = re.compile(r"(?<=[\u3000-\u9fff]) | (?=[\u3000-\u9fff])")
@@ -255,9 +261,25 @@ def _is_canned_reply(result: GenerationResult, thoughts: str | None = None) -> b
     return _is_refusal(result.text, result.thoughts if thoughts is None else thoughts)
 
 
+def _refusal_rule(result: GenerationResult) -> str:
+    """Name what marked a canned reply: `error_card` or `<group>:<1-based position>`, never any reply text."""
+    if result.error_card:
+        return "error_card"
+    sample = _canon_refusal_text(result.text)
+    for group, openings in _REFUSAL_RULE_GROUPS:
+        for position, opening in enumerate(openings, 1):
+            if sample.startswith(opening):
+                return f"{group}:{position}"
+    return "unknown"
+
+
 def _note_canned_reply(diag: dict[str, Any] | None, result: GenerationResult) -> None:
-    if diag is not None and result.error_card:
+    """Record one canned reply; `refusal_rules` lists the rule behind each of them in call order."""
+    if diag is None:
+        return
+    if result.error_card:
         diag["error_card"] = True
+    diag.setdefault("refusal_rules", []).append(_refusal_rule(result))
 
 
 def _note_refusal_retry(diag: dict[str, Any] | None) -> None:
@@ -679,10 +701,6 @@ def _client_gen_kwargs(
     images: tuple[InboundImage, ...] = (),
 ) -> dict[str, Any]:
     extra_kw: dict[str, Any] = {}
-    if _supports_kwarg(fn, "compute_deltas"):
-        extra_kw["compute_deltas"] = False
-    if _supports_kwarg(fn, "expect_context_token"):
-        extra_kw["expect_context_token"] = False
     if stream_diag is not None and _supports_kwarg(fn, "stream_diag"):
         extra_kw["stream_diag"] = stream_diag
     if images:

@@ -1,4 +1,4 @@
-"""Stage 1A regression tests: startup exit codes, PS1 credential safety, prompt_filter LRU cache, loguru silence, fence tail, and dead-code guard."""
+"""Stage 1A regression tests: startup exit codes, PS1 credential safety, prompt_filter LRU cache, stderr silence without loguru, fence tail, and dead-code guard."""
 
 from __future__ import annotations
 
@@ -610,3 +610,11 @@ def test_removed_micro_dead_code_symbols_stay_absent():
     assert not hasattr(gemini_service, "_SECRET_CACHE_EPOCH")
     assert not hasattr(AccountPool(fixture_port=None), "_guard_max_secret_len")
     assert not hasattr(_Win32ConsoleReader(), "_vt_buf")
+
+
+def test_client_gen_kwargs_sends_no_retired_options():
+    async def generate(prompt, **kwargs):
+        return None
+
+    stream_diag: dict = {}
+    assert generation._client_gen_kwargs(generate, stream_diag) == {"stream_diag": stream_diag}
