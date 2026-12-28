@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import aclosing, suppress
+from datetime import datetime
+import os
 import re
 import time
 import uuid
@@ -41,10 +43,11 @@ _SCOPE_ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$", re.ASCII)
 _SCOPE_MAX_LEN = 128
 _SCOPE_MAX_ITEMS = 16
 _DIAG_LOG: deque[dict] = deque(maxlen=15)
-# Canned-refusal samples outlive the short request ring; memory only, counters and lengths only (never prompt text).
+# Canned-refusal samples outlive the short request ring; memory only, never prompt or reply text.
 _REFUSAL_LOG: deque[dict] = deque(maxlen=50)
 _REFUSAL_SAMPLE_KEYS = (
     "time",
+    "started_at",
     "account",
     "refusal_retry_from",
     "failover_from",
@@ -57,6 +60,7 @@ _REFUSAL_SAMPLE_KEYS = (
     "tool_quota_retried",
     "refusal_retried",
     "refusal_unresolved",
+    "refusal_rules",
     "error_card",
     "status_code",
     "status",
@@ -259,6 +263,13 @@ def _safe_diag_preview(service, snippet: str) -> str:
     except Exception:
         return "[redacted]"
     return cleaned
+
+
+def _diag_preview(service, head: str, tail: str) -> dict[str, str]:
+    """Redacted prompt previews for /v1/diag. Off unless GPOOL_DIAG_PREVIEW is set, so none are kept by default."""
+    if os.environ.get("GPOOL_DIAG_PREVIEW", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return {}
+    return {"prompt_head": _safe_diag_preview(service, head), "prompt_tail": _safe_diag_preview(service, tail)}
 
 
 @router.get("/v1/diag")
@@ -764,6 +775,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             "tools": [],
             "refusal_retried": False,
             "refusal_unresolved": False,
+            "refusal_rules": [],
             "error_card": False,
             "tool_quota_retried": False,
             "ttft_s": 0.0,
@@ -771,8 +783,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
             "status_code": 200,
             "status": "local_title",
             "error_type": "",
-            "prompt_head": "[local-title-fastpath]",
-            "prompt_tail": _safe_diag_preview(service, local_title),
+            **_diag_preview(service, "[local-title-fastpath]", local_title),
         })
         if hasattr(service, "finish_request"):
             service.begin_request(req_id, body["model"], active_alias)
@@ -818,8 +829,10 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
     if hasattr(service, "begin_request"):
         service.begin_request(req_id, body["model"], active_alias)
 
+    now = datetime.now().astimezone()
     diag = {
-        "time": time.strftime("%H:%M:%S"),
+        "time": now.strftime("%H:%M:%S"),
+        "started_at": now.isoformat(timespec="seconds"),
         "account": active_alias,
         "route_scope": route_scope,
         "route_source": route_source,
@@ -839,6 +852,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "tools": [s.name for s in tools.specs[:32]],
         "refusal_retried": False,
         "refusal_unresolved": False,
+        "refusal_rules": [],
         "error_card": False,
         "tool_quota_retried": False,
         "ttft_s": None,
@@ -849,8 +863,7 @@ async def _chat_completions_impl(request: Request, *, path_scope: str | None = N
         "error_code": None,
         "http_status": None,
         "stream_exit": "",
-        "prompt_head": _safe_diag_preview(service, bundle.prompt[:220]),
-        "prompt_tail": _safe_diag_preview(service, bundle.prompt[-220:]),
+        **_diag_preview(service, bundle.prompt[:220], bundle.prompt[-220:]),
     }
     effort = body.get("reasoning_effort")
 

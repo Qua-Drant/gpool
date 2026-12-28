@@ -122,6 +122,7 @@ async def test_error_card_with_unlisted_notice_is_retried_on_another_account(car
     assert diag["refusal_retried"] is True
     assert diag["refusal_retry_from"] == "main"
     assert diag["refusal_unresolved"] is False
+    assert diag["refusal_rules"] == ["error_card"]
     assert not any(UNLISTED_NOTICE in chunk for chunk in chunks)
     assert pool.get_slot("main").consecutive_upstream_errors == 0
 
@@ -154,6 +155,7 @@ async def test_repeated_error_card_is_marked_unresolved(card_outputs, stream: bo
     assert len(calls) == 2
     assert diag["error_card"] is True
     assert diag["refusal_unresolved"] is True
+    assert diag["refusal_rules"] == ["error_card", "error_card"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -167,6 +169,7 @@ async def test_normal_reply_never_sets_error_card(card_outputs, stream: bool):
     assert len(calls) == 1
     assert diag["error_card"] is False
     assert diag["refusal_retried"] is False
+    assert "refusal_rules" not in diag
 
 
 def test_diag_samples_and_history_flag_carry_error_card():
