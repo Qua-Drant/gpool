@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app import generation, openai_api
+from app import generation, openai_api, refusal
 from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, prompt_with_tools, run_generation, stream_generation
 from app.main import create_app
@@ -152,7 +152,7 @@ def test_tool_protocol_explicitly_decouples_from_builtin_search_limits():
     ],
 )
 def test_false_tool_quota_refusal_detector_matches_real_refusals(sample: str):
-    assert generation._is_false_tool_quota_refusal(sample) is True
+    assert refusal._is_false_tool_quota_refusal(sample) is True
 
 
 @pytest.mark.parametrize(
@@ -169,7 +169,7 @@ def test_false_tool_quota_refusal_detector_matches_real_refusals(sample: str):
     ],
 )
 def test_false_tool_quota_refusal_detector_does_not_false_positive(sample: str):
-    assert generation._is_false_tool_quota_refusal(sample) is False
+    assert refusal._is_false_tool_quota_refusal(sample) is False
 
 
 # ---- 3. Non-streaming & streaming auto-retry and zero loss ----
