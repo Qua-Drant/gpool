@@ -14,7 +14,7 @@ from gemini_webapi.exceptions import APIError
 import httpx
 import pytest
 
-from app import generation
+from app import generation, refusal
 from app.errors import UpstreamError
 from app.gemini_service import GeminiService, SessionState
 from app.generation import ToolContext, run_generation, stream_generation
@@ -172,20 +172,20 @@ def _clean_caches():
 
 @pytest.mark.parametrize("sample", [CANNED_ENCOUNTERED, CANNED_SEEM, CANNED_HARD_TIME])
 def test_refusal_detector_matches_new_and_existing_canned_errors(sample: str):
-    assert generation._is_refusal(sample) is True
-    assert generation._is_refusal(f"  {sample.upper()}  ") is True
+    assert refusal._is_refusal(sample) is True
+    assert refusal._is_refusal(f"  {sample.upper()}  ") is True
 
 
 def test_refusal_detector_guards_thoughts_and_long_explanations():
-    assert generation._is_refusal(CANNED_ENCOUNTERED, thoughts="Investigating root cause.") is False
-    assert generation._is_refusal(CANNED_SEEM, thoughts="Step 1") is False
+    assert refusal._is_refusal(CANNED_ENCOUNTERED, thoughts="Investigating root cause.") is False
+    assert refusal._is_refusal(CANNED_SEEM, thoughts="Step 1") is False
     long_reply = CANNED_ENCOUNTERED + " " + ("Here is the detailed analysis of why this occurred. " * 6)
     assert len(long_reply) > 240
-    assert generation._is_refusal(long_reply) is False
-    assert generation._is_refusal("Why do you say 'I seem to be encountering an error'?") is False
-    assert generation._might_be_refusal_prefix("I encountered", thoughts="Thinking...") is False
-    assert generation._might_be_refusal_prefix(long_reply) is False
-    assert generation._might_be_refusal_prefix("I seem to be") is True
+    assert refusal._is_refusal(long_reply) is False
+    assert refusal._is_refusal("Why do you say 'I seem to be encountering an error'?") is False
+    assert refusal._might_be_refusal_prefix("I encountered", thoughts="Thinking...") is False
+    assert refusal._might_be_refusal_prefix(long_reply) is False
+    assert refusal._might_be_refusal_prefix("I seem to be") is True
 
 
 # ---- 2. Full-prompt retry, unresolved diag flag, anti-poisoning, streaming zero-loss ----
@@ -763,21 +763,21 @@ CANNED_ZH = "由于程序代码的局限，我没法办到。"
     ],
 )
 def test_refusal_detector_matches_localized_whole_sentences(sample: str):
-    assert generation._is_refusal(sample) is True
+    assert refusal._is_refusal(sample) is True
 
 
 def test_refusal_detector_localized_guards():
-    assert generation._is_refusal("由于程序代码的局限") is False
-    assert generation._might_be_refusal_prefix("由于") is True
-    assert generation._might_be_refusal_prefix("由于程序代码的局限，我") is True
-    assert generation._is_refusal("为什么你会说「由于程序代码的局限，我没法办到」？") is False
-    assert generation._is_refusal(CANNED_ZH, thoughts="先读文件。") is False
+    assert refusal._is_refusal("由于程序代码的局限") is False
+    assert refusal._might_be_refusal_prefix("由于") is True
+    assert refusal._might_be_refusal_prefix("由于程序代码的局限，我") is True
+    assert refusal._is_refusal("为什么你会说「由于程序代码的局限，我没法办到」？") is False
+    assert refusal._is_refusal(CANNED_ZH, thoughts="先读文件。") is False
     long_zh = CANNED_ZH + "下面是详细的原因分析和替代方案，" * 20
     assert len(long_zh) > 240
-    assert generation._is_refusal(long_zh) is False
-    assert generation._might_be_refusal_prefix("由于网络原因，下载失败了。") is False
-    assert generation._is_refusal("我是一个语言模型，可以帮你整理这份清单：") is False
-    assert generation._is_refusal("我只会生成文本，图片需要你另行准备。") is False
+    assert refusal._is_refusal(long_zh) is False
+    assert refusal._might_be_refusal_prefix("由于网络原因，下载失败了。") is False
+    assert refusal._is_refusal("我是一个语言模型，可以帮你整理这份清单：") is False
+    assert refusal._is_refusal("我只会生成文本，图片需要你另行准备。") is False
 
 
 ZH_STEM_SAMPLES = [
@@ -793,8 +793,8 @@ ZH_STEM_SAMPLES = [
 
 @pytest.mark.parametrize("sample", ZH_STEM_SAMPLES)
 def test_refusal_detector_matches_reworded_chinese_canned_replies(sample: str):
-    assert generation._is_refusal(sample) is True
-    assert generation._might_be_refusal_prefix(sample[:3]) is True
+    assert refusal._is_refusal(sample) is True
+    assert refusal._might_be_refusal_prefix(sample[:3]) is True
 
 
 @pytest.mark.parametrize(
@@ -809,8 +809,8 @@ def test_refusal_detector_matches_reworded_chinese_canned_replies(sample: str):
     ],
 )
 def test_reworded_chinese_detection_keeps_real_answers(sample: str):
-    assert generation._is_refusal(sample) is False
-    assert generation._is_refusal(ZH_STEM_SAMPLES[1], thoughts="先想一想。") is False
+    assert refusal._is_refusal(sample) is False
+    assert refusal._is_refusal(ZH_STEM_SAMPLES[1], thoughts="先想一想。") is False
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1138,9 +1138,9 @@ async def test_diag_names_the_rule_behind_a_retried_canned_reply(stream: bool, r
 
 def test_every_refusal_opening_has_its_own_rule_name():
     openings = (
-        generation._REFUSAL_PREFIXES + generation._REFUSAL_ZH_STEMS + generation._REFUSAL_ZH_TEXT_AI_STEMS
+        refusal._REFUSAL_PREFIXES + refusal._REFUSAL_ZH_STEMS + refusal._REFUSAL_ZH_TEXT_AI_STEMS
     )
-    names = [generation._refusal_rule(generation.GenerationResult(text, None)) for text in openings]
+    names = [refusal._refusal_rule(generation.GenerationResult(text, None)) for text in openings]
     assert len(set(names)) == len(openings)
     assert "unknown" not in names
 

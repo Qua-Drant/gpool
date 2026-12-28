@@ -14,7 +14,7 @@ import pytest
 
 import test_chat_context_token as fixture_server
 import test_refusal_and_1211 as scripted
-from app import generation
+from app import generation, refusal
 from app.generation import run_generation, stream_generation
 from test_chat_context_token import _drain, service, upstream  # noqa: F401 - pytest fixtures
 
@@ -107,7 +107,7 @@ def _diag() -> dict:
 
 @pytest.mark.parametrize("stream", [False, True])
 async def test_error_card_with_unlisted_notice_is_retried_on_another_account(card_outputs, stream: bool):
-    assert generation._is_refusal(UNLISTED_NOTICE) is False
+    assert refusal._is_refusal(UNLISTED_NOTICE) is False
     pool, calls = scripted._make_pool([
         ("main", [[CARD_PREFIX + UNLISTED_NOTICE], ["never"]], scripted.PRO_MODELS),
         ("alt1", [["answered-on-alt1"]], scripted.PRO_MODELS),

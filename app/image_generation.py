@@ -33,7 +33,6 @@ from gemini_webapi.utils.image_fetch import (
 
 from .errors import FAILED, QUEUE_TIMEOUT, UNAVAILABLE, UpstreamError, detached, error_numbers, error_type_name
 from .gemini_service import SessionState
-from .generation import _canon_refusal_text, _is_refusal
 from .local_boundary import (
     CONTENT_TYPE,
     MAX_IMAGES_PER_REQUEST,
@@ -43,6 +42,7 @@ from .local_boundary import (
     parse_image_data_url,
     reject_constant,
 )
+from .refusal import _canon_refusal_text, _is_refusal
 
 SIZE_SUFFIX_BY_NAME: dict[str, str] = {"s2048": "=s2048", "s512": "=s512", "s0": "=s0", "raw": ""}
 DEFAULT_SIZE = "s2048"

@@ -306,8 +306,6 @@ async def bench_offline_e2e_44kb_150_frames() -> dict[str, float]:
             model,
             temporary=True,
             extended_thinking=False,
-            compute_deltas=False,
-            expect_context_token=False,
             stream_diag=None,
         ):
             parser = StreamingFrameParser()

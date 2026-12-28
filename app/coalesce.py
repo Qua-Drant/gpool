@@ -29,7 +29,8 @@ import re
 from typing import Any, Awaitable, Callable
 
 from .errors import ClientDisconnectedError, UpstreamError, detached
-from .generation import GenerationResult, ToolContext, _is_canned_reply, _is_refusal
+from .generation import GenerationResult, ToolContext
+from .refusal import _is_canned_reply, _is_refusal
 from .tools import ToolChoice
 from .translation import PromptBundle
 
